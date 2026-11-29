@@ -1,5 +1,326 @@
 ---
 title: "Write-Ahead Log (WAL): The Foundation of Durability"
-sidebar:
-  order: 4
+description: How the WAL rule, LSNs, group commit, checkpoints, torn-page protection and ARIES-style recovery make commits survive crashes, and where fsync breaks them.
+lastUpdated: 2026-11-29
 ---
+
+A write-ahead log (WAL) is an append-only file in which a storage engine records every change it intends to make before it changes the data structures that hold the data. Two rules define it. A change may reach the data files on disk only after the log record describing it is durable, and a transaction may be reported as committed only after its commit record is durable. Everything else, from B-tree pages to LSM memtables, can then be modified in memory, written back late, written back in any order, or lost in a crash, because the log is enough to reconstruct the committed state.
+
+The problem the WAL solves is that the device cannot update a database atomically. A transaction that moves money between two accounts changes two rows, often on two pages, plus index pages, free-space maps, and transaction metadata. A crash between any two of those writes leaves the files in a state no transaction ever produced, and writing every page synchronously at commit would make each commit cost several random writes. With a log, a commit costs one sequential append and one flush, whatever the transaction touched, and the expensive random writes happen later in the background, batched across many transactions.
+
+The core trade-off is that commit latency becomes the latency of making a log append durable, and the engine's correctness becomes only as strong as the weakest layer that participates in that flush: the file system, the kernel's error handling, the block layer, and the device's write cache. A WAL turns durability into one operation, `fsync` or its relatives, and then depends on that operation being honest. Engines differ mainly in how often they pay for it, how much they write into the log, and how long they need to replay it after a crash.
+
+The WAL is local to one node. It protects against process crashes, kernel panics, and power loss, not against the loss of the disk, which is the job of [replication](/distributed-systems/en/data-management/replication/leader-based-replication/), [erasure coding](/distributed-systems/en/data-management/storage-engines/erasure-coding/), and [backups](/distributed-systems/en/resilience/multi-region-dr/backup-pitr-restore/). Why stable storage is a precondition for crash-recovery protocols at all is covered in [Failure Models](/distributed-systems/en/foundations/system-models/failure-models/).
+
+```mermaid
+flowchart LR
+    T["Transaction"] --> LB["Log buffer in memory"]
+    T --> BP["Pages modified in buffer pool or memtable"]
+    LB -->|"append + fsync at commit"| WAL[("WAL segments")]
+    WAL -->|"durable"| ACK["Commit acknowledged"]
+    BP -->|"later, any order, only if page LSN is flushed"| DF[("Data files")]
+    CK["Checkpoint"] -->|"advances redo start point"| WAL
+    CK -.->|"forces old dirty pages out"| DF
+    WAL -->|"after crash: replay from redo point"| REC["Recovery"]
+    REC --> DF
+```
+*The two write paths of a WAL-based engine. Only the upper path is synchronous with the client; the lower one is deferred and constrained by the log.*
+
+The arrow from the buffer pool to the data files carries the first rule as a condition: a dirty page may be written only if the log is flushed at least as far as the last record that changed it. The arrow from the WAL to the acknowledgment carries the second. The checkpoint is what lets the log be finite: it guarantees that everything before some position is reflected in the data files, so recovery can start there and older segments can be recycled. Every operational property of the engine, from commit latency to disk usage to recovery time, comes from how these three arrows are tuned against one another.
+
+## The Write-Ahead Rule, Log Sequence Numbers, and What the Log Guarantees
+
+Every log record is identified by a log sequence number (LSN), a monotonically increasing value that in most engines is simply the byte offset of the record in the logical log stream. PostgreSQL's LSNs are 64-bit WAL positions printed as two hexadecimal halves; InnoDB's LSN counts bytes written to the redo log since the instance was created; RocksDB uses a separate 56-bit sequence number per write but identifies WAL files by number. Three LSN values drive the whole mechanism. Each page carries a page LSN, the LSN of the last record that modified it. The engine tracks the flushed LSN, the position up to which the log is known to be durable. And each dirty page in memory remembers its recovery LSN, the first record that dirtied it since it was last written.
+
+With those values the two rules become simple comparisons. A page may be written to its data file only if its page LSN is at most the flushed LSN; if it is not, the writer first flushes the log up to the page LSN. A commit returns only when the flushed LSN has passed the transaction's commit record. Nothing else about the order of data-file writes matters: the engine can write pages in any order, write the same page many times, or not write it at all before a crash.
+
+### Buffer Policies: Why the Log Needs Both Redo and Undo
+
+Härder and Reuter's 1983 classification names the two decisions that determine what the log must contain. Steal means the buffer manager may write a dirty page of an uncommitted transaction to disk, for example to free memory. Force means every page a transaction dirtied must be written to disk before it commits. A no-steal policy never puts uncommitted data on disk, so the log never needs to undo anything; a force policy puts all committed data on disk at commit, so the log never needs to redo anything.
+
+Production engines choose steal and no-force, the combination with the best performance and the most demanding log. No-force is the point of having a log: commits must not wait for random page writes. Steal is necessary because transactions larger than memory must be able to spill. The price is that after a crash the data files can contain changes of transactions that never committed and can miss changes of transactions that did, so the log must carry enough information to redo the second and undo the first.
+
+How the undo half is implemented varies, and it is the main structural difference between engines. InnoDB keeps undo records in undo tablespaces whose pages are themselves protected by redo records, so after a crash redo first rebuilds the undo pages and then the engine rolls back uncommitted transactions. PostgreSQL has no undo in the log at all: its multiversion concurrency control (MVCC) never overwrites a row in place, an aborted or crashed transaction's row versions stay in the heap, and visibility checks consult the commit log (`pg_xact`) to treat them as invisible until vacuum removes them; the trade-offs of that design are covered in [Weak Isolation and MVCC](/distributed-systems/en/data-management/consistency-models/weak-isolation-mvcc/). RocksDB's default write path is effectively no-steal: a write batch enters the WAL and the memtable together, and uncommitted transaction data is held outside the memtable until commit, so its WAL contains only redo, in the form of whole write batches.
+
+### What Goes Into a Record
+
+Log records come in three styles. Physical records describe bytes ("write these 40 bytes at offset 812 of page 7"). Logical records describe operations ("insert key k into index i"). Physiological records, the ARIES design, are physical to a page and logical within it ("insert this tuple into page 7"), which keeps redo cheap while letting the page reorganize its free space. PostgreSQL and InnoDB write per-page records close to the physiological style. LSM engines write logical records, because the structure they protect is a memtable that is rebuilt from scratch on recovery: there are no pages to repair, only key-value writes to reinsert.
+
+```mermaid
+packet-beta
+  title RocksDB WAL physical record carrying one write batch
+  0-31: "CRC32C of type and payload"
+  32-47: "Payload length"
+  48-55: "Type: FULL, FIRST, MIDDLE, LAST"
+  56-119: "Batch sequence number (64 bits)"
+  120-151: "Count of operations"
+  152-191: "Operations: tag, key, value (variable length)"
+```
+*Layout of a LevelDB/RocksDB WAL record. The 7-byte header is followed by a write batch whose own header holds the first sequence number and the operation count.*
+
+The layout encodes two decisions. The checksum lets recovery recognize a record that was only partly written when power failed, which is the torn-tail problem discussed below. The type field exists because the file is divided into 32 KB blocks and a record that does not fit in the rest of a block is split into FIRST, MIDDLE, and LAST fragments; a reader that finds damage can resynchronize at the next block boundary instead of losing the rest of the file. RocksDB adds a variant with a 4-byte log number in the header for recycled log files, so that a stale record left over from the file's previous use cannot be mistaken for a current one.
+
+### The Guarantee and Its Limits
+
+The invariant is: after a crash of the process, the operating system, or the power supply, recovery produces a state that contains every transaction whose commit was acknowledged and no effect of any transaction that did not commit, provided every flush the engine requested was honored by the layers below it. Recovery does not lose acknowledged commits, and it never exposes a half-applied transaction.
+
+Four things are explicitly not guaranteed. The log does not survive the loss of the device it lives on. It does not protect against logical errors: a bug or an operator that deletes the wrong rows produces a faithful log of the deletion. It does not hold when a lower layer acknowledges a flush it did not perform. And it says nothing about other nodes: a commit durable on a leader's disk may still be lost in a failover if no follower received it, which is the subject of [leader-based replication](/distributed-systems/en/data-management/replication/leader-based-replication/) and [failover](/distributed-systems/en/data-management/replication/failover-leader-election/).
+
+:::note[A WAL, a replication log, and a commit log are different things]
+The WAL is a node-local recovery mechanism, written in the engine's internal format and discarded once checkpoints make it unnecessary. PostgreSQL ships its WAL to followers, which makes the same bytes a replication stream, and logical decoding turns it into a change feed for [change data capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/). A log that is itself the system of record, retained by policy and read by consumers at their own offsets, is a different abstraction, covered in [The Commit Log Abstraction](/distributed-systems/en/data-processing/hybrid-architectures/commit-log-abstraction/) and, for event stores, in [Event Store Design](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-store-design/).
+:::
+
+## Recovery: Analysis, Redo, Undo
+
+ARIES (Algorithm for Recovery and Isolation Exploiting Semantics), published by Mohan and colleagues at IBM in 1992, is the reference design for recovery in steal/no-force engines, and its structure survives in InnoDB, SQL Server, Db2, and, in simplified form, PostgreSQL. Recovery runs in three passes over the log, each with its own purpose.
+
+```mermaid
+flowchart TD
+    S["Start: read last checkpoint record"] --> A["Analysis pass: scan forward from checkpoint"]
+    A --> A1["Rebuild dirty page table with recovery LSNs"]
+    A --> A2["Rebuild active transaction table: losers vs winners"]
+    A1 --> R["Redo pass: start at minimum recovery LSN"]
+    R --> RC{"page LSN lower than record LSN?"}
+    RC -->|"yes"| RA["Apply record, set page LSN"]
+    RC -->|"no"| RS["Skip: change already on page"]
+    RA --> U["Undo pass: roll back losers, newest first"]
+    RS --> U
+    U --> CLR["Write compensation log record for each undone change"]
+    CLR --> O["Open for traffic"]
+```
+*The three ARIES recovery passes. Redo repeats history for all transactions; only undo distinguishes winners from losers.*
+
+The analysis pass starts at the last checkpoint record, which contains a snapshot of the dirty page table and the active transaction table at checkpoint time, and scans forward to the end of the log, updating both tables: pages dirtied after the checkpoint are added with their recovery LSNs, and transactions that committed or aborted are removed. At the end, the active transaction table lists the losers, the transactions that were in flight at the crash, and the smallest recovery LSN in the dirty page table is the point where redo must begin. That point may be earlier than the checkpoint, because a page dirtied before the checkpoint may still not have been written.
+
+The redo pass replays every record from that point forward, for winners and losers alike. ARIES calls this repeating history: after redo, the pages are in exactly the state they were in at the instant of the crash, including uncommitted changes. The condition in the diagram is what makes redo correct and idempotent. A record is applied only if the page's LSN is lower than the record's LSN; if the page already reflects the change, because it was written to disk after the change and before the crash, the record is skipped. A crash during redo is harmless, because a second redo applies the same test to the same pages and arrives at the same state.
+
+The undo pass then rolls back the losers, newest change first. Each undo writes a compensation log record (CLR) that describes the undo itself and points to the next record of that transaction still to be undone. CLRs are redo-only: if the system crashes during undo, the next recovery redoes the CLRs, which repeats the undo work already done, and continues undoing from the pointer in the last CLR. Without them, a crash during undo could undo a change twice or leave the transaction half rolled back. With them, the amount of undo work is bounded even across repeated crashes.
+
+The correctness argument has two parts. Redo is complete because the write-ahead rule guarantees that no page on disk reflects a change whose record is missing from the durable log, and the commit rule guarantees that every acknowledged commit's records are in it; replaying from the minimum recovery LSN therefore brings every page up to the crash state. Undo is complete because every loser's changes are in the log with enough information to reverse them, and CLRs make the reversal itself recoverable. Modern engines add optimizations that do not change the argument: InnoDB opens for traffic while uncommitted transactions are still being rolled back in the background, holding their locks, and PostgreSQL skips undo entirely because its MVCC makes loser versions invisible.
+
+### Checkpoints Bound the Replay
+
+Without checkpoints, recovery would replay the log from the beginning. A checkpoint establishes a redo point, a log position before which every change is guaranteed to be in the data files, so recovery can start there and earlier segments can be recycled or archived.
+
+A naive checkpoint stops writes, flushes every dirty page, and writes a marker, which freezes the engine for as long as the flush takes. Engines use fuzzy checkpoints instead. PostgreSQL records the current WAL position as the redo point, writes all buffers that were dirty at that moment while transactions continue, spreading the writes over a fraction of the interval set by `checkpoint_completion_target` (0.9 by default since PostgreSQL 14), and finally writes a checkpoint record that points back to the redo point and updates the control file. InnoDB checkpoints continuously: its page cleaners flush pages in order of their oldest modification, and the checkpoint LSN is simply the oldest recovery LSN still dirty. The distance between the current LSN and the checkpoint LSN, the checkpoint age, must stay below the redo log capacity, which is why a write burst that outruns the page cleaners forces aggressive synchronous flushing, the checkpoint storm described on the [LSM-Tree vs. B-Tree](/distributed-systems/en/data-management/storage-engines/lsm-tree-vs-b-tree/) page.
+
+For an LSM engine the checkpoint is the memtable flush: once a memtable has been written as an SSTable and the change has been recorded in the manifest, the WAL files that covered it can be deleted. The protocol that makes this safe is covered in [SSTables, Memtable, and Compaction Strategies](/distributed-systems/en/data-management/storage-engines/sstables-memtable-compaction/).
+
+## Torn Writes: Partial Pages and Partial Log Tails
+
+Recovery assumes that each page on disk is either the old version or the new version. Storage does not promise that. A database page is 8 KB in PostgreSQL and 16 KB by default in InnoDB; the device's unit of atomic write is typically a 4 KB or 512-byte sector, and the operating system may split one page write into several device writes. A power failure in the middle leaves a torn page: some sectors new, some old. Redo cannot repair it, because a physiological record such as "insert this tuple into page 7" assumes page 7 is internally consistent, and its header, item pointers, and free-space offsets now disagree with its contents.
+
+PostgreSQL solves this with full-page writes (`full_page_writes`, on by default). The first time a page is modified after a checkpoint's redo point, the WAL record carries a full image of the page instead of only the change. If the page is torn by a crash, redo starts from a point at or before that image, restores the whole page from it, and applies subsequent records on top. The cost is WAL volume: immediately after each checkpoint, every first touch of a page writes a full 8 KB image, which produces a burst of WAL right after checkpoints and makes total WAL volume strongly dependent on the checkpoint interval, as the worked example shows. `wal_compression` compresses these images and is usually worth its CPU cost.
+
+InnoDB uses the doublewrite buffer instead. Before writing a batch of dirty pages to their locations in the data files, it writes them sequentially to a doublewrite area and flushes that; only then does it write them in place. After a crash, a page whose checksum fails in the data file is restored from its intact copy in the doublewrite area, and redo then applies normally. Up to MySQL 8.0.19 the area lives in the system tablespace; from 8.0.20 it lives in separate doublewrite files, which can be placed on faster storage. The cost moves from the log to the data path: every page flush is written twice, though the first write is sequential.
+
+Both mechanisms can be turned off only where something else provides atomic page writes. MySQL documents that on Fusion-io devices supporting atomic writes the doublewrite buffer is disabled automatically. Copy-on-write file systems such as ZFS never overwrite a block in place, and PostgreSQL deployments on ZFS commonly disable `full_page_writes` for that reason. On a conventional file system over an ordinary SSD, turning either off trades a measurable write saving for a corruption risk that appears only after a power failure, when it is too late to measure.
+
+The log has its own torn-write problem: the last record being written when power failed may be partly on disk. This is expected, and every WAL format handles it the same way, with a checksum per record. Recovery reads forward until it finds a record whose checksum fails or whose length runs past the end of the data, and treats that position as the end of the log. A commit whose record was torn was never acknowledged, because the acknowledgment waits for the flush to complete, so discarding it is correct.
+
+:::danger[A checksum failure in the middle of the log looks exactly like the end of the log]
+Recovery cannot distinguish a torn tail, which is normal, from a corrupted record in the middle of the log followed by valid records, which means data loss. An engine that stops at the first bad record silently truncates every acknowledged commit after the corruption. RocksDB makes the choice explicit with `wal_recovery_mode`: the default `kPointInTimeRecovery` stops replay at the first inconsistency and opens the database at that point in time, `kAbsoluteConsistency` refuses to open if any corruption is found, `kTolerateCorruptedTailRecords` tolerates only incomplete trailing data, and `kSkipAnyCorruptedRecords` skips damaged records and continues, which can produce a state no history ever reached. Choose the mode deliberately, alert on recoveries that stopped before the last WAL file ended, and treat any such recovery on a replicated system as a replica to rebuild rather than a database to trust.
+:::
+
+## Making the Log Durable: fsync, the I/O Stack, and Group Commit
+
+An append to the WAL becomes durable only after it has passed through several layers, each of which acknowledges earlier than the next. A `write()` system call copies the record into the kernel's page cache and returns; at that point it survives a crash of the database process but not of the kernel or the power supply. `fsync` or `fdatasync` asks the kernel to write the file's dirty pages to the device and to issue a cache flush or a write with the Force Unit Access (FUA) flag, so that the device's own volatile write cache is emptied too. Only when the device has put the data on media that survives power loss is the record durable.
+
+```mermaid
+block-beta
+    columns 2
+    A["Log buffer in process memory"] B["Lost on process crash"]
+    C["write(): kernel page cache"] D["Survives process crash, lost on kernel panic or power loss"]
+    E["fdatasync(): block layer and device queue"] F["Waits for device acknowledgment"]
+    G["Device volatile write cache"] H["Lost on power loss unless flush or FUA honored"]
+    I["Media, or cache with power-loss protection"] J["Durable"]
+```
+*Layers a WAL append passes through and what each one survives. Durability is reached only at the bottom row.*
+
+The diagram explains several engine options that otherwise look arbitrary. RocksDB's `WriteOptions.sync` defaults to false: a write is in the WAL in the page cache, so it survives a process crash, and the RocksDB header states that a crash of the machine can lose recent writes. With `sync` set to true, each write has the semantics of `write()` followed by `fdatasync()`. InnoDB's `innodb_flush_log_at_trx_commit` selects between the rows: 1, the default and the only setting MySQL calls ACID compliant, writes and flushes the redo log at every commit; 2 writes it to the page cache at every commit and flushes once per second; 0 writes and flushes once per second, so a process crash alone can lose up to about a second of commits. PostgreSQL's `synchronous_commit = off` lets commits return before their WAL is flushed; the WAL writer flushes every `wal_writer_delay` milliseconds, and the documentation bounds the window of lost transactions at three times that delay.
+
+`fdatasync` is cheaper than `fsync` because it skips metadata that is not needed to read the data back, such as modification times, but it must still flush metadata when the file grows, because the new size is needed to find the appended bytes. Engines therefore avoid growing the log file on the commit path. PostgreSQL creates WAL segments (16 MB by default) at full size, filled with zeros, and recycles old segments by renaming them; RocksDB can recycle WAL files with `recycle_log_file_num`, which is exactly why its recyclable record format carries the log number. Creating a new file also requires flushing the directory that contains it, or the file itself may disappear after a crash: a classic source of crash-consistency bugs studied by Pillai and colleagues, who found such ordering assumptions broken in widely used applications on common file systems.
+
+The device layer is where durability is most often lost without anyone noticing. Enterprise SSDs with power-loss protection (PLP) hold enough energy in capacitors to write their cache to flash after power fails, so they can acknowledge a flush as soon as data reaches the cache, and a flush takes tens of microseconds. Consumer SSDs without PLP must write the data to flash before acknowledging, which takes milliseconds, and some devices have been shown to acknowledge flushes they did not perform: Zheng and colleagues' FAST 2013 study of SSDs under power faults found devices that lost data acknowledged as durable and, in some cases, corrupted unrelated data. A database cannot detect this from the inside; the flush returns success and only a power cut reveals the difference.
+
+### Group Commit: Sharing One Flush
+
+If every commit performed its own flush, a log on a device with a 2 ms flush could commit at most 500 transactions per second, however many cores and clients the system had. Group commit removes this limit by letting concurrent commits share a flush. The first committer to find no flush in progress becomes the leader, flushes the log up to the current end, which includes the commit records of every transaction that appended in the meantime, and then wakes them all. Committers that arrive during a flush wait for the next one, whose leader will cover them.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T1 as Txn 1
+    participant T2 as Txn 2
+    participant T3 as Txn 3
+    participant L as Log writer
+    participant D as Device
+    T1->>L: Append commit record, LSN 100
+    L->>D: fdatasync up to LSN 100
+    T2->>L: Append commit record, LSN 140
+    T3->>L: Append commit record, LSN 190
+    Note over T2,T3: Wait: a flush is already in progress
+    D-->>L: Flush complete
+    L-->>T1: Committed
+    L->>D: fdatasync up to LSN 190, covers T2 and T3
+    D-->>L: Flush complete
+    L-->>T2: Committed
+    L-->>T3: Committed
+```
+*Group commit with three transactions. The second flush in step 8 makes two commits durable for the price of one.*
+
+Steps 3 and 4 happen while the first flush is in flight, so their records are already in the log buffer when step 8 begins, and one device flush acknowledges both. The batch size adapts to load automatically: at low concurrency each flush carries one commit and latency is one flush; at high concurrency each flush carries many and throughput rises while latency grows by at most about one flush, the time spent waiting for the in-progress one. PostgreSQL implements this implicitly through its WAL insertion and flush locks and adds `commit_delay`, which makes a committer sleep briefly before flushing when at least `commit_siblings` other transactions are active, to enlarge batches deliberately. InnoDB with the binary log enabled runs an ordered three-stage group commit (flush, sync, commit) so that redo log and binary log stay consistent; that is why the durable configuration of MySQL sets both `innodb_flush_log_at_trx_commit = 1` and `sync_binlog = 1`. RocksDB forms write groups in which one leader thread writes the batches of all queued writers to the WAL and memtable.
+
+### Worked Example: Commit Throughput, WAL Volume, and Recovery Time
+
+Assume a PostgreSQL primary running an order-entry workload in which each transaction executes for 1 ms and generates 2 KB of WAL records, excluding full-page images. Its hot set is 2 million 8 KB pages (16 GB); pages outside it are rarely written. All numbers in this example are illustrative, chosen to show the arithmetic rather than to describe a particular device.
+
+Start with commit throughput on a network-attached volume where `fdatasync` takes 2 ms. A single client commits serially: 1 ms of execution plus 2 ms of flush, about 333 commits per second. With 64 concurrent clients and group commit, each client's cycle is roughly 1 ms of execution, an average wait of about 1 ms for the flush in progress, and 2 ms for its own flush, about 4 ms, so 64 clients produce about `64 / 0.004 = 16,000` commits per second, with about `16,000 * 0.002 = 32` commits per flush. Without group commit the same device would cap the system at 500 commits per second. On an NVMe device with power-loss protection, where the flush takes an assumed 0.05 ms, the cycle shrinks to about 1.08 ms and the same 64 clients reach about 59,000 commits per second, at which point CPU or WAL insertion contention, not the flush, is the limit. At 16,000 commits per second the record stream alone is `16,000 * 2 KB = 32 MB/s`.
+
+Now the WAL volume, for the same system running at a steadier 8,000 transactions per second, 16 MB/s or 57.6 GB per hour of records. Full-page images add 8 KB for each distinct page touched after each checkpoint. Assume the number of distinct hot pages touched within an interval of `T` minutes follows `2,000,000 * (1 - e^(-T/10))`: short intervals touch few pages, long ones approach the whole hot set. With 5-minute checkpoints, each cycle touches about 787,000 distinct pages, 6.4 GB of images, twelve times per hour: about 77 GB per hour of images on top of the 57.6 GB of records. With 30-minute checkpoints, each cycle touches 1.9 million pages, but only twice per hour: about 31 GB per hour of images.
+
+```mermaid
+xychart-beta
+    title "WAL generated per hour vs. checkpoint interval (illustrative model)"
+    x-axis "Checkpoint interval, minutes" [1, 2, 5, 10, 15, 30, 60]
+    y-axis "WAL per hour, GB" 0 --> 160
+    bar [151.1, 146.7, 135.0, 119.7, 108.5, 88.7, 73.9]
+    line [57.6, 57.6, 57.6, 57.6, 57.6, 57.6, 57.6]
+```
+*Bars: total WAL per hour including full-page images. Line: change records alone, constant at 57.6 GB per hour. Derived from the model in the text.*
+
+The gap between the bars and the line is the cost of torn-page protection, and it shrinks as checkpoints become rarer, because a page touched a hundred times in one cycle pays for one image, not a hundred. Moving from 5-minute to 30-minute checkpoints cuts WAL volume by about a third in this model, with corresponding savings in archive storage, replication bandwidth, and backup size. To get this behavior in PostgreSQL, `max_wal_size`, whose default is 1 GB, must be raised far enough that checkpoints are triggered by `checkpoint_timeout` rather than by WAL volume; otherwise this workload would checkpoint roughly every minute regardless of the configured timeout.
+
+The price is recovery time. After a crash, redo starts at the redo point of the last completed checkpoint, and with checkpoint writes spread over 90% of the interval that point can be almost two intervals of WAL behind the crash. With 15-minute checkpoints a cycle generates about 27 GB, so the worst-case replay is about 51 GB. With 60-minute checkpoints it is about 140 GB. If replay proceeds at an assumed 300 MB/s, the first takes about three minutes and the second about eight, before the database accepts a single connection.
+
+Replay speed has a non-obvious dependency on full-page writes. Because redo starts at the redo point, the first record for each page in the replayed range is normally a full-page image, so recovery restores the page from the log instead of reading it from the data file. PostgreSQL's replay is then largely sequential reading plus CPU on the single startup process; with `full_page_writes` off, each first touch becomes a random read of the data file, and recovery on a cold cache can be several times slower. PostgreSQL 15 added `recovery_prefetch`, which reads ahead in the WAL and issues reads for referenced blocks early, to reduce that stall where images are absent.
+
+:::tip[Size the checkpoint interval from the recovery objective, then measure WAL volume]
+Pick the longest checkpoint interval whose worst-case replay, roughly two intervals of WAL divided by the measured replay rate, fits inside the node's recovery time objective. Then raise `max_wal_size` (or InnoDB's redo capacity) until checkpoints follow the timer, not the volume. Measure the replay rate by crashing a staging copy under production-like load and reading the "redo starts at" and "redo done at" log lines; it differs from the device's sequential read rate by an order of magnitude in either direction.
+:::
+
+## WAL Designs in Production Systems
+
+The same two rules are implemented with materially different trade-offs, and the differences decide what an operator can tune and what breaks.
+
+| System | What the log records | Undo in the log | Default commit durability | Torn-page protection | When to prefer |
+|---|---|---|---|---|---|
+| PostgreSQL | Per-page redo, full-page images after each checkpoint | No, MVCC keeps old versions in the heap | Flush at commit (`synchronous_commit = on`) | Full-page images in WAL | General OLTP where one log should also feed replication, archiving, and CDC |
+| InnoDB (MySQL) | Per-page redo; undo pages protected by redo | Yes, in undo tablespaces | Flush at commit (`innodb_flush_log_at_trx_commit = 1`) | Doublewrite buffer | OLTP with clustered primary keys; binary log used for replication |
+| RocksDB | Logical write batches | No, uncommitted data never enters the memtable | Page cache only (`sync = false`): survives process crash, not power loss | Not needed: memtable rebuilt, SSTables immutable | Embedded engines where the caller chooses durability per write |
+| SQLite WAL mode | Whole modified pages appended to a `-wal` file | No, readers use older frames | Depends on `synchronous`; `NORMAL` may lose last commits on power loss | Not needed: pages appended, copied back at checkpoint | Embedded single-writer databases with concurrent readers |
+| etcd | Raft log entries, hard state, snapshot markers | No, entries are committed by quorum | Flush before acknowledging to the leader | Not applicable: records checksummed, state in bbolt | Coordination data where the log is also the consensus log |
+| Kafka | The partition log is the data itself | No | Page cache; no per-message flush by default | Not applicable | High-throughput streams where replication replaces local flushes |
+
+PostgreSQL makes its WAL the backbone of everything around it: streaming replication ships the same records, point-in-time recovery replays archived segments onto a base backup, and logical decoding derives row changes from it. That coupling is efficient and also why a stuck consumer can fill the primary's disk, as the failure modes show. MySQL keeps two logs, the InnoDB redo log for crash recovery and the server's binary log for replication, and coordinates them with an internal two-phase commit so that a transaction is either in both or in neither after a crash; `innodb_redo_log_capacity`, introduced in MySQL 8.0.30 with a 100 MB default, replaced the older pair of file-size and file-count settings and is usually set much larger on write-heavy servers.
+
+SQLite's WAL mode inverts the usual layout: instead of logging changes and updating the database file, it appends whole new page versions to the `-wal` file, readers find the newest version of a page through an index in shared memory, and a checkpoint copies pages back into the main file, by default when the log reaches 1,000 pages. Readers never block the writer, because they read frames the writer is not modifying, but a long-running reader prevents the checkpoint from completing and the `-wal` file grows without bound.
+
+In etcd, as in other [Raft](/distributed-systems/en/coordination/consensus-algorithms/raft/) implementations, the WAL and the consensus log are the same structure: a follower must persist an entry, and its term and vote, before acknowledging it, or a crash could make it deny a promise the leader already counted. etcd writes 64 MB WAL segments and periodically snapshots its state so that older segments can be released. Because every write waits for a flush on a quorum of members, flush latency appears directly in request latency and in leader stability; Red Hat's guidance for OpenShift asks for a 99th-percentile fsync latency below 10 ms when the disk is validated with `fio`, and the operational side is covered on the [etcd](/distributed-systems/en/coordination/consensus-algorithms/etcd/) page.
+
+Kafka takes the opposite position: it does not flush per message and acknowledges producers once the write is in the page cache of the in-sync replicas, relying on replication across independent machines rather than on local durability, as described in [Kafka Architecture](/distributed-systems/en/communication/async-messaging/kafka-architecture/). Kafka's log is not a WAL in the sense of this page, because nothing is applied from it to another structure; it is the data. How it uses the page cache and sequential I/O is covered in [Disk-Based Persistence and Zero-Copy Optimization](/distributed-systems/en/case-studies/apache-kafka/disk-persistence-zero-copy/).
+
+### Parameters That Decide What a Commit Means
+
+| Parameter | System | Default | Effect | Tuning guidance |
+|---|---|---|---|---|
+| `synchronous_commit` | PostgreSQL | `on` | `off` returns before the local flush; `local`, `remote_write`, `remote_apply` vary the replica wait | Set `off` per session for loss-tolerant writes, never globally for financial data |
+| `full_page_writes` | PostgreSQL | `on` | Torn-page protection via images in WAL | Turn off only on storage with atomic page writes |
+| `checkpoint_timeout`, `max_wal_size` | PostgreSQL | 5 min, 1 GB | Checkpoint frequency, WAL volume, recovery time | Raise both together; size from the recovery objective |
+| `innodb_flush_log_at_trx_commit` | InnoDB | 1 | 1 flush per commit; 2 and 0 flush once per second | 2 survives a mysqld crash but not a host crash |
+| `sync_binlog` | MySQL | 1 | Binary log flush per commit group | Keep at 1 with the setting above for crash-consistent replication |
+| `innodb_doublewrite` | InnoDB | on | Torn-page protection via a second write | Disable only with atomic-write storage |
+| `WriteOptions.sync` | RocksDB | false | Per-write choice between page cache and `fdatasync` | Set true, or call `SyncWAL`, wherever an acknowledgment promises durability |
+| `wal_recovery_mode` | RocksDB | `kPointInTimeRecovery` | What recovery does at the first corrupt record | Use `kAbsoluteConsistency` when silent truncation is worse than refusing to start |
+
+The flush latency of the device under the log, not its throughput, determines most of these numbers, and it can be measured directly before a database is deployed. The `fio` command below writes small blocks sequentially with an `fdatasync` after each, the access pattern of a commit log, and is the test commonly used to validate disks for etcd.
+
+```shell
+# Sequential 2300-byte writes, fdatasync after each one: the shape of a commit log.
+# Run in the directory that will hold the WAL; read the fsync/fdatasync percentiles.
+fio --name=wal-latency --directory=/var/lib/db/wal --rw=write --ioengine=sync \
+    --fdatasync=1 --bs=2300 --size=22m
+```
+
+The output's fdatasync latency percentiles are the floor of commit latency for a single client, and the 99th percentile predicts the commit-latency tail. A disk whose median is good but whose 99th percentile is tens of milliseconds will produce periodic commit stalls that no database setting can remove.
+
+## Failure Modes and Operations
+
+### fsync Errors and the Lost-Error Problem
+
+Trigger: the device fails a writeback, for example a transient error on a storage area network path or a thin-provisioned volume that has run out of space. Symptoms, in the scenario reported to the PostgreSQL project in 2018 and since known as fsyncgate: the first `fsync` after the failure returns an error, the engine logs it and retries at the next checkpoint, the retry succeeds, and the engine concludes the data is durable. On Linux, however, the failed pages had been marked clean after the error, so the successful retry flushed nothing, and the change was gone from both the page cache and the disk.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Checkpointer
+    participant K as Kernel page cache
+    participant D as Device
+    participant W as WAL segments
+    C->>K: Write dirty data pages
+    K->>D: Writeback of page 7
+    D-->>K: I/O error
+    Note over K: Page 7 marked clean, error recorded once
+    C->>K: fsync data file
+    K-->>C: EIO
+    Note over C: Pre-2019 behavior: log error, retry later
+    C->>K: fsync data file again
+    K-->>C: Success, nothing left to write
+    C->>W: Checkpoint complete, recycle old WAL
+    rect rgb(70, 40, 40)
+    Note over C,W: Change to page 7 now exists neither on disk nor in WAL
+    end
+```
+*The lost-error sequence. The retry in step 7 succeeds only because the failed data is no longer dirty.*
+
+Step 9 is where an I/O error becomes data loss: the checkpoint advances the redo point past the record that could have repaired page 7, and the segment holding it is recycled. Nothing in the database reports a problem afterwards; the page is simply older than the log says it should be. PostgreSQL's fix, released in February 2019 in 11.2 and the other supported branches, is to PANIC on `fsync` failure by default, crash, and redo from the last checkpoint, whose WAL still holds every change; the `data_sync_retry` setting restores the old behavior only for kernels known not to discard dirty data. Rebello and colleagues later showed in a USENIX ATC 2020 study that several widely used storage systems mishandled `fsync` failures in similar ways.
+
+Detection: kernel messages about buffer I/O errors or lost asynchronous page writes, database log lines reporting failed `fsync` or PANIC, and device-level error counters. Mitigation: run engines that treat a failed flush as fatal; treat any `fsync` error as a reason to fail over to a replica rather than to retry. Recovery: restart and redo from the WAL, and if the node ran a version that retried, rebuild it from a replica or a backup, because its data files cannot be trusted.
+
+### Flushes That Do Not Reach Media
+
+Trigger: a device or controller acknowledges cache flushes without persisting data, a file system mounted with barriers disabled, a RAID controller whose write-back cache battery has failed, or a virtualization layer configured to ignore guest flushes. Symptoms: none until power is lost; then acknowledged commits are missing, and if writes were reordered, the log can contain gaps that recovery reports as corruption or silently treats as the end of the log. Detection before the incident is possible only by test: pulling power during a write load and verifying acknowledged writes, which is what tools such as Brad Fitzpatrick's `diskchecker.pl` automate. Mitigation: devices with power-loss protection, controller cache monitoring, and never disabling barriers on database volumes. Recovery: restore from a replica or a backup; WAL replay cannot recover data that was never written.
+
+:::caution[Asynchronous commit loses data; disabling fsync corrupts it]
+`synchronous_commit = off` in PostgreSQL and `innodb_flush_log_at_trx_commit = 2` in InnoDB weaken only the commit rule: after a crash, the newest transactions are missing, but the database is consistent, because the write-ahead rule still holds. Settings that stop the engine from flushing at all, such as PostgreSQL's `fsync = off`, also break the write-ahead rule, because data pages can reach disk ahead of their log records; PostgreSQL's documentation warns that this can cause arbitrarily bad corruption. The first is a legitimate per-workload trade-off; the second is acceptable only for a database you will recreate from scratch after any crash.
+:::
+
+### Flush Latency Spikes
+
+Trigger: a cloud volume exhausting its burst credits, a noisy neighbor on shared storage, SSD garbage collection, or a large unrelated write (a backup, a bulk load, a compaction) sharing the device. Symptoms: commit latency rises for every transaction at once, connection pools fill, and in consensus systems heartbeats and proposals are delayed until followers start elections; etcd logs warnings about slow `fdatasync` calls in this state. Detection: flush latency histograms such as etcd's `etcd_disk_wal_fsync_duration_seconds`, PostgreSQL's WAL sync timing statistics where available, and device latency from the operating system. Mitigation: put the WAL on its own device or volume with provisioned IOPS, isolate background I/O with cgroup limits, and alert on the 99th percentile of flush latency rather than on its average. Recovery is automatic once the device recovers, but a leader election or failover triggered during the spike leaves its own consequences.
+
+### WAL Volume Full
+
+Trigger: WAL segments cannot be removed because something still needs them, most often a failing archive command, an abandoned replication slot, or a replica far behind; less often, a checkpoint that cannot complete. Symptoms: the WAL directory grows while the data size does not; when the volume fills, PostgreSQL cannot write WAL and stops with a PANIC, and the database is down for writes until space is freed. Detection: WAL directory size against volume size, the archiver's failure count in `pg_stat_archiver`, and retained WAL per slot; the slot-retention scenario is analyzed with a timeline on the [leader-based replication](/distributed-systems/en/data-management/replication/leader-based-replication/) page. Mitigation: alert on WAL directory growth independent of free space, bound slot retention with `max_slot_wal_keep_size`, and give the WAL its own volume so that it fails independently of the data. Recovery: fix the consumer that pins the WAL, or drop the slot and rebuild that consumer; never delete WAL files by hand, because a segment needed by recovery cannot be reconstructed.
+
+### Recovery Slower Than the Objective
+
+Trigger: a crash after checkpoints were lengthened to reduce WAL volume or checkpoint I/O, or a redo log capacity raised without measuring replay time. Symptoms: after a crash or an unclean failover, the node stays in recovery for many minutes; orchestration may kill it as unhealthy and restart recovery from the beginning, which turns a slow recovery into an indefinite outage. Detection: the startup progress log lines that PostgreSQL 15 and later emit periodically during redo, InnoDB's recovery progress messages, and the measured replay rate from staging tests. Mitigation: size the checkpoint interval from the recovery objective as in the worked example, keep `full_page_writes` on so replay stays sequential, and configure health checks to tolerate a recovering database rather than restarting it. Recovery: let redo finish; if it cannot finish in time, fail over to a replica and rebuild the node.
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Lost fsync error | None until stale data is read | Kernel I/O errors, failed fsync log lines | PANIC on fsync failure, rebuild suspect nodes |
+| Flushes not reaching media | Lost commits or log corruption after power loss | Power-pull tests, controller cache status | PLP devices, barriers on, battery monitoring |
+| Mid-log corruption | Recovery ends early, recent commits missing | Recovery stopped before the last WAL file ended | Strict recovery mode, rebuild from replica |
+| Flush latency spike | All commits slow at once, consensus elections | p99 of WAL fsync duration | Dedicated WAL device, I/O isolation |
+| WAL volume full | Writes stop with PANIC | WAL directory growth, archiver failures, slot retention | Retention limits, separate volume |
+| Slow recovery | Node down for minutes after crash | Startup progress logs, measured replay rate | Checkpoint interval from RTO, tolerant health checks |
+
+## Choosing How the Log Pays for Durability
+
+Use a WAL whenever a structure is updated in place, or in several places at once, and its updates must survive crashes atomically: B-tree databases, LSM memtables, file system metadata, queue indexes, and any service that keeps mutable state on local disk. The WAL is the cheapest known way to give such a structure atomic, durable commits, because it converts many random writes into one sequential flush and lets group commit amortize that flush across concurrent transactions. Take the flush at every commit when an acknowledgment is a promise to a customer, when there is no replica that could supply the missing writes, or when the log is also a consensus log whose promises other nodes act on.
+
+Relax the commit rule, with asynchronous commit or once-per-second flushing, when the newest seconds of writes can be lost without harm: session data, metrics, caches with a source of truth elsewhere, or systems whose synchronous replication already places each commit on another machine's disk before acknowledgment. Make the choice per transaction where the engine allows it, as PostgreSQL does with `synchronous_commit` and RocksDB with `WriteOptions.sync`, so that one table's tolerance for loss does not lower the guarantee for the rest.
+
+Do not use a WAL, or turn it off, when the data can be rebuilt from elsewhere and rebuilding is cheaper than logging: bulk loads that will be verified and restarted on failure (RocksDB's `disableWAL`, PostgreSQL's unlogged tables, which are truncated after a crash), derived indexes, and scratch data. Do not add a WAL in front of a structure that is already crash-safe by construction: copy-on-write B-trees such as LMDB publish a new root atomically and need no log, and append-only logs such as Kafka's partitions are their own record of what happened. Do not treat the WAL as a substitute for replication or backup; it cannot survive the device it is written to, and it faithfully records logical mistakes.
+
+Do not assume a WAL is durable because the engine is. Measure the flush latency of the device that holds it, verify that the device honors flushes under power loss, confirm that the engine treats a failed flush as fatal, and size checkpoints from the recovery objective rather than from defaults. Each of those layers has, at some point in production history, turned a correctly designed log into lost data.
+
+## Further Reading
+
+- C. Mohan, Don Haderle, Bruce Lindsay, Hamid Pirahesh, and Peter Schwarz, *ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks Using Write-Ahead Logging*, ACM Transactions on Database Systems, 1992.
+- Theo Härder and Andreas Reuter, *Principles of Transaction-Oriented Database Recovery*, ACM Computing Surveys, 1983.
+- Thanumalayan Sankaranarayana Pillai, Vijay Chidambaram, Ramnatthan Alagappan, Samer Al-Kiswany, Andrea C. Arpaci-Dusseau, and Remzi H. Arpaci-Dusseau, *All File Systems Are Not Created Equal: On the Complexity of Crafting Crash-Consistent Applications*, USENIX OSDI, 2014.
+- Anthony Rebello, Yuvraj Patel, Ramnatthan Alagappan, Andrea C. Arpaci-Dusseau, and Remzi H. Arpaci-Dusseau, *Can Applications Recover from fsync Failures?*, USENIX ATC, 2020.
+- Mai Zheng, Joseph Tucek, Feng Qin, and Mark Lillibridge, *Understanding the Robustness of SSDs under Power Fault*, USENIX FAST, 2013.
+- The PostgreSQL Global Development Group, *Reliability and the Write-Ahead Log*, PostgreSQL Documentation.

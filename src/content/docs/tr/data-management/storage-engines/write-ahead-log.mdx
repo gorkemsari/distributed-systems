@@ -1,6 +1,326 @@
 ---
 title: "Write-Ahead Log (WAL): Dayanıklılığın Temeli"
-description: ""
-sidebar:
-  order: 4
+description: WAL kuralı, LSN'ler, group commit, checkpoint'ler, yırtık sayfa koruması ve ARIES tarzı kurtarma commit'leri çöküşe karşı nasıl korur, fsync nerede bozar.
+lastUpdated: 2026-11-29
 ---
+
+Write-ahead log (WAL, önceden yazılan log), bir depolama motorunun veriyi tutan yapıları değiştirmeden önce yapmayı planladığı her değişikliği kaydettiği, yalnızca sona ekleme yapılan bir dosyadır. Onu iki kural tanımlar. Bir değişiklik, onu tarif eden log kaydı dayanıklı hâle gelmeden diskteki veri dosyalarına ulaşamaz; bir transaction da commit kaydı dayanıklı olmadan commit edilmiş olarak bildirilemez. Geri kalan her şey, B-tree sayfalarından LSM memtable'larına kadar, bellekte değiştirilebilir, diske geç yazılabilir, herhangi bir sırayla yazılabilir ya da bir çöküşte kaybolabilir; çünkü commit edilmiş durumu yeniden kurmak için log yeterlidir.
+
+WAL'ın çözdüğü sorun, cihazın bir veritabanını atomik olarak güncelleyememesidir. İki hesap arasında para aktaran bir transaction iki satırı, çoğu zaman iki sayfayı, ayrıca index sayfalarını, boş alan haritalarını ve transaction metadata'sını değiştirir. Bu yazmaların herhangi ikisi arasında yaşanan bir çöküş, dosyaları hiçbir transaction'ın üretmediği bir durumda bırakır; her sayfayı commit anında senkron olarak yazmak ise her commit'i birkaç rastgele yazmaya mal eder. Log varken bir commit, transaction neye dokunmuş olursa olsun tek bir sıralı ekleme ve tek bir flush'a mal olur; pahalı rastgele yazmalar sonradan, arka planda ve birçok transaction'a yayılarak toplu hâlde yapılır.
+
+Asıl denge şudur: commit gecikmesi, bir log eklemesini dayanıklı kılmanın gecikmesine dönüşür ve motorun doğruluğu, bu flush'a katılan en zayıf katman kadar güçlü olur: dosya sistemi, kernel'in hata yönetimi, blok katmanı ve cihazın yazma önbelleği. WAL, dayanıklılığı tek bir işleme, `fsync` ya da benzerlerine indirger ve ardından bu işlemin dürüst olmasına bel bağlar. Motorlar esas olarak bu bedeli ne sıklıkla ödedikleri, log'a ne kadar yazdıkları ve bir çöküşten sonra log'u yeniden oynatmanın ne kadar sürdüğü konusunda ayrışır.
+
+WAL tek bir node'a özgüdür. Process çöküşlerine, kernel panic'lerine ve elektrik kesintisine karşı korur; diskin kaybına karşı korumaz, o iş [replikasyonun](/distributed-systems/tr/data-management/replication/leader-based-replication/), [erasure coding'in](/distributed-systems/tr/data-management/storage-engines/erasure-coding/) ve [yedeklerin](/distributed-systems/tr/resilience/multi-region-dr/backup-pitr-restore/) işidir. Kalıcı depolamanın (stable storage) crash-recovery protokolleri için neden ön koşul olduğu [Hata Modelleri](/distributed-systems/tr/foundations/system-models/failure-models/) sayfasında ele alınır.
+
+```mermaid
+flowchart LR
+    T["Transaction"] --> LB["Log buffer in memory"]
+    T --> BP["Pages modified in buffer pool or memtable"]
+    LB -->|"append + fsync at commit"| WAL[("WAL segments")]
+    WAL -->|"durable"| ACK["Commit acknowledged"]
+    BP -->|"later, any order, only if page LSN is flushed"| DF[("Data files")]
+    CK["Checkpoint"] -->|"advances redo start point"| WAL
+    CK -.->|"forces old dirty pages out"| DF
+    WAL -->|"after crash: replay from redo point"| REC["Recovery"]
+    REC --> DF
+```
+*WAL tabanlı bir motorun iki yazma yolu. İstemciyle senkron olan yalnızca üstteki yoldur; alttaki ertelenir ve log tarafından kısıtlanır.*
+
+Buffer pool'dan veri dosyalarına giden ok, birinci kuralı bir koşul olarak taşır: kirli bir sayfa ancak log, o sayfayı değiştiren son kayda kadar flush edilmişse yazılabilir. WAL'dan onaya giden ok ikinci kuralı taşır. Checkpoint ise log'un sonlu olmasını sağlar: belirli bir konumdan önceki her şeyin veri dosyalarına yansıdığını garanti eder, böylece kurtarma oradan başlayabilir ve daha eski segment'ler yeniden kullanılabilir. Motorun commit gecikmesinden disk kullanımına ve kurtarma süresine kadar her operasyonel özelliği, bu üç okun birbirine karşı nasıl ayarlandığından doğar.
+
+## Write-Ahead Kuralı, Log Sıra Numaraları ve Log'un Garantisi
+
+Her log kaydı bir log sıra numarasıyla (log sequence number, LSN) tanımlanır. LSN monoton artan bir değerdir ve çoğu motorda kaydın mantıksal log akışındaki bayt ofsetinden ibarettir. PostgreSQL'in LSN'leri iki onaltılık yarım olarak yazılan 64 bitlik WAL konumlarıdır; InnoDB'nin LSN'i, instance oluşturulduğundan beri redo log'a yazılan baytları sayar; RocksDB ise her yazma için ayrı bir 56 bitlik sıra numarası kullanır ama WAL dosyalarını numarayla tanımlar. Tüm mekanizmayı üç LSN değeri yönetir. Her sayfa, kendisini değiştiren son kaydın LSN'i olan bir sayfa LSN'i (page LSN) taşır. Motor, log'un dayanıklı olduğu bilinen konum olan flush edilmiş LSN'i (flushed LSN) izler. Bellekteki her kirli sayfa da diske en son yazılmasından bu yana onu kirleten ilk kaydı, yani kurtarma LSN'ini (recovery LSN) hatırlar.
+
+Bu değerlerle iki kural basit karşılaştırmalara dönüşür. Bir sayfa veri dosyasına ancak sayfa LSN'i flush edilmiş LSN'den büyük değilse yazılabilir; değilse yazıcı önce log'u sayfa LSN'ine kadar flush eder. Bir commit ancak flush edilmiş LSN, transaction'ın commit kaydını geçtiğinde döner. Veri dosyası yazmalarının sırasıyla ilgili başka hiçbir şeyin önemi yoktur: motor sayfaları herhangi bir sırayla yazabilir, aynı sayfayı defalarca yazabilir ya da çöküşten önce hiç yazmayabilir.
+
+### Buffer Politikaları: Log'un Neden Hem Redo Hem Undo'ya İhtiyacı Var
+
+Härder ve Reuter'in 1983 tarihli sınıflandırması, log'un ne içermesi gerektiğini belirleyen iki kararı adlandırır. Steal, buffer yöneticisinin commit edilmemiş bir transaction'ın kirli sayfasını, örneğin bellek açmak için, diske yazabilmesi demektir. Force ise bir transaction'ın kirlettiği her sayfanın commit'ten önce diske yazılması gerektiği anlamına gelir. No-steal politikası commit edilmemiş veriyi hiçbir zaman diske koymaz, dolayısıyla log'un hiçbir şeyi geri alması (undo) gerekmez; force politikası commit edilmiş verinin tamamını commit anında diske koyar, dolayısıyla log'un hiçbir şeyi yeniden yapması (redo) gerekmez.
+
+Üretimdeki motorlar, performansı en iyi ve log'dan en çok şey isteyen kombinasyon olan steal ve no-force'u seçer. No-force log'a sahip olmanın amacıdır: commit'ler rastgele sayfa yazmalarını beklememelidir. Steal ise bellekten büyük transaction'ların taşabilmesi için zorunludur. Bedeli şudur: bir çöküşten sonra veri dosyaları hiç commit edilmemiş transaction'ların değişikliklerini içerebilir ve commit edilmiş transaction'ların değişikliklerini içermeyebilir; bu yüzden log, ikincileri yeniden yapmaya, birincileri geri almaya yetecek bilgiyi taşımak zorundadır.
+
+Undo yarısının nasıl uygulandığı değişir ve motorlar arasındaki temel yapısal fark budur. InnoDB undo kayıtlarını, sayfaları da redo kayıtlarıyla korunan undo tablespace'lerinde tutar; bir çöküşten sonra önce redo undo sayfalarını yeniden kurar, ardından motor commit edilmemiş transaction'ları geri alır. PostgreSQL'in log'unda hiç undo yoktur: çok sürümlü eşzamanlılık denetimi (multiversion concurrency control, MVCC) bir satırın üzerine hiçbir zaman yerinde yazmaz, abort edilmiş ya da çökmüş bir transaction'ın satır sürümleri heap'te kalır ve görünürlük kontrolleri, vacuum onları kaldırana kadar bu sürümleri görünmez saymak için commit log'una (`pg_xact`) bakar; bu tasarımın dengeleri [Zayıf İzolasyon ve MVCC](/distributed-systems/tr/data-management/consistency-models/weak-isolation-mvcc/) sayfasında ele alınır. RocksDB'nin varsayılan yazma yolu fiilen no-steal'dir: bir write batch WAL'a ve memtable'a birlikte girer, commit edilmemiş transaction verisi ise commit'e kadar memtable dışında tutulur; bu yüzden WAL'ı yalnızca redo içerir, o da bütün write batch'ler biçiminde.
+
+### Bir Kayda Ne Girer
+
+Log kayıtlarının üç biçimi vardır. Fiziksel kayıtlar baytları tarif eder ("7 numaralı sayfanın 812. ofsetine şu 40 baytı yaz"). Mantıksal kayıtlar işlemleri tarif eder ("k anahtarını i index'ine ekle"). ARIES tasarımı olan fizyolojik (physiological) kayıtlar sayfa düzeyinde fiziksel, sayfanın içinde mantıksaldır ("bu tuple'ı 7 numaralı sayfaya ekle"); bu, redo'yu ucuz tutarken sayfanın boş alanını yeniden düzenlemesine izin verir. PostgreSQL ve InnoDB fizyolojik biçime yakın, sayfa başına kayıtlar yazar. LSM motorları mantıksal kayıtlar yazar, çünkü korudukları yapı kurtarmada sıfırdan yeniden kurulan bir memtable'dır: onarılacak sayfa yoktur, yalnızca yeniden eklenecek anahtar-değer yazmaları vardır.
+
+```mermaid
+packet-beta
+  title RocksDB WAL physical record carrying one write batch
+  0-31: "CRC32C of type and payload"
+  32-47: "Payload length"
+  48-55: "Type: FULL, FIRST, MIDDLE, LAST"
+  56-119: "Batch sequence number (64 bits)"
+  120-151: "Count of operations"
+  152-191: "Operations: tag, key, value (variable length)"
+```
+*Bir LevelDB/RocksDB WAL kaydının yerleşimi. 7 baytlık başlığı, kendi başlığında ilk sıra numarasını ve işlem sayısını tutan bir write batch izler.*
+
+Yerleşim iki kararı kodlar. Checksum, kurtarmanın elektrik kesildiğinde yalnızca kısmen yazılmış bir kaydı tanımasını sağlar; bu, aşağıda ele alınan yırtık kuyruk (torn tail) sorunudur. Tip alanı ise dosyanın 32 KB'lık bloklara bölünmesinden doğar: bloğun kalanına sığmayan bir kayıt FIRST, MIDDLE ve LAST parçalarına ayrılır; hasar bulan bir okuyucu dosyanın geri kalanını kaybetmek yerine bir sonraki blok sınırında yeniden senkronize olabilir. RocksDB, yeniden kullanılan log dosyaları için başlığında 4 baytlık log numarası bulunan bir varyant ekler; böylece dosyanın önceki kullanımından kalmış eski bir kayıt güncel bir kayıtla karıştırılamaz.
+
+### Garanti ve Sınırları
+
+Değişmez (invariant) şudur: process'in, işletim sisteminin ya da güç kaynağının çökmesinden sonra kurtarma, commit'i onaylanmış her transaction'ı içeren ve commit edilmemiş hiçbir transaction'ın etkisini içermeyen bir durum üretir; yeter ki motorun istediği her flush alttaki katmanlar tarafından gerçekten yerine getirilmiş olsun. Kurtarma onaylanmış commit'leri kaybetmez ve yarıda kalmış bir transaction'ı asla görünür kılmaz.
+
+Dört şey açıkça garanti edilmez. Log, üzerinde yaşadığı cihazın kaybından sağ çıkmaz. Mantıksal hatalara karşı korumaz: yanlış satırları silen bir hata ya da bir operatör, silmenin sadık bir log'unu üretir. Alttaki bir katman yapmadığı bir flush'ı onayladığında geçerli değildir. Ve diğer node'lar hakkında hiçbir şey söylemez: bir leader'ın diskinde dayanıklı olan bir commit, hiçbir follower onu almadıysa bir failover'da yine kaybolabilir; bu, [lider tabanlı replikasyon](/distributed-systems/tr/data-management/replication/leader-based-replication/) ve [failover](/distributed-systems/tr/data-management/replication/failover-leader-election/) sayfalarının konusudur.
+
+:::note[WAL, replikasyon log'u ve commit log farklı şeylerdir]
+WAL, motorun iç biçiminde yazılan ve checkpoint'ler onu gereksiz kıldığında atılan, node'a özgü bir kurtarma mekanizmasıdır. PostgreSQL WAL'ını follower'lara gönderir, bu da aynı baytları bir replikasyon akışına dönüştürür; logical decoding ise onu [değişiklik verisi yakalama](/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) için bir değişiklik akışına çevirir. Kendisi kayıt sistemi (system of record) olan, politikayla saklanan ve consumer'ların kendi offset'lerinden okuduğu bir log ise farklı bir soyutlamadır; [Commit Log Soyutlaması](/distributed-systems/tr/data-processing/hybrid-architectures/commit-log-abstraction/) sayfasında ve event store'lar için [Event Store Tasarımı](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-store-design/) sayfasında ele alınır.
+:::
+
+## Kurtarma: Analiz, Redo, Undo
+
+Mohan ve IBM'deki ekip arkadaşlarının 1992'de yayımladığı ARIES (Algorithm for Recovery and Isolation Exploiting Semantics), steal/no-force motorlarında kurtarmanın referans tasarımıdır ve yapısı InnoDB, SQL Server ve Db2'de, sadeleştirilmiş biçimde de PostgreSQL'de yaşamaya devam eder. Kurtarma, log üzerinde her birinin kendi amacı olan üç geçişte (pass) çalışır.
+
+```mermaid
+flowchart TD
+    S["Start: read last checkpoint record"] --> A["Analysis pass: scan forward from checkpoint"]
+    A --> A1["Rebuild dirty page table with recovery LSNs"]
+    A --> A2["Rebuild active transaction table: losers vs winners"]
+    A1 --> R["Redo pass: start at minimum recovery LSN"]
+    R --> RC{"page LSN lower than record LSN?"}
+    RC -->|"yes"| RA["Apply record, set page LSN"]
+    RC -->|"no"| RS["Skip: change already on page"]
+    RA --> U["Undo pass: roll back losers, newest first"]
+    RS --> U
+    U --> CLR["Write compensation log record for each undone change"]
+    CLR --> O["Open for traffic"]
+```
+*ARIES'in üç kurtarma geçişi. Redo tüm transaction'lar için tarihi tekrarlar; kazananları kaybedenlerden yalnızca undo ayırır.*
+
+Analiz geçişi, checkpoint anındaki kirli sayfa tablosunun (dirty page table) ve aktif transaction tablosunun bir anlık görüntüsünü içeren son checkpoint kaydından başlar ve log'un sonuna kadar ileri doğru tarayarak iki tabloyu günceller: checkpoint'ten sonra kirlenen sayfalar kurtarma LSN'leriyle eklenir, commit ya da abort olan transaction'lar çıkarılır. Sonunda aktif transaction tablosu kaybedenleri (loser), yani çöküş anında yarıda olan transaction'ları listeler; kirli sayfa tablosundaki en küçük kurtarma LSN'i de redo'nun başlaması gereken noktadır. Bu nokta checkpoint'ten önce olabilir, çünkü checkpoint'ten önce kirlenen bir sayfa hâlâ diske yazılmamış olabilir.
+
+Redo geçişi o noktadan itibaren her kaydı, kazananlar ve kaybedenler ayırt etmeden yeniden oynatır. ARIES buna tarihi tekrarlamak (repeating history) der: redo'dan sonra sayfalar, commit edilmemiş değişiklikler dahil, tam olarak çöküş anındaki durumdadır. Diyagramdaki koşul redo'yu doğru ve idempotent kılan şeydir. Bir kayıt ancak sayfanın LSN'i kaydın LSN'inden düşükse uygulanır; sayfa, değişiklikten sonra ve çöküşten önce diske yazıldığı için değişikliği zaten yansıtıyorsa kayıt atlanır. Redo sırasında yaşanan bir çöküş zararsızdır, çünkü ikinci bir redo aynı sayfalara aynı testi uygular ve aynı duruma varır.
+
+Undo geçişi ardından kaybedenleri, en yeni değişiklikten başlayarak geri alır. Her geri alma, geri almanın kendisini tarif eden ve o transaction'ın geri alınacak bir sonraki kaydını gösteren bir telafi log kaydı (compensation log record, CLR) yazar. CLR'ler yalnızca redo içindir: sistem undo sırasında çökerse, bir sonraki kurtarma CLR'leri yeniden yapar, bu da zaten yapılmış undo işini tekrarlar ve geri almaya son CLR'deki işaretçiden devam eder. CLR'ler olmasaydı undo sırasındaki bir çöküş bir değişikliği iki kez geri alabilir ya da transaction'ı yarı geri alınmış bırakabilirdi. CLR'lerle undo işinin miktarı, art arda çöküşlerde bile sınırlı kalır.
+
+Doğruluk argümanının iki parçası vardır. Redo eksiksizdir, çünkü write-ahead kuralı diskteki hiçbir sayfanın kaydı dayanıklı log'da bulunmayan bir değişikliği yansıtmadığını, commit kuralı da onaylanmış her commit'in kayıtlarının log'da olduğunu garanti eder; dolayısıyla en küçük kurtarma LSN'inden itibaren yeniden oynatmak her sayfayı çöküş durumuna getirir. Undo eksiksizdir, çünkü her kaybedenin değişiklikleri log'da onları tersine çevirmeye yetecek bilgiyle bulunur ve CLR'ler tersine çevirmenin kendisini kurtarılabilir kılar. Modern motorlar argümanı değiştirmeyen optimizasyonlar ekler: InnoDB, commit edilmemiş transaction'lar kilitlerini tutarak arka planda geri alınırken trafiğe açılır; PostgreSQL ise MVCC kaybeden sürümleri görünmez kıldığı için undo'yu tamamen atlar.
+
+### Checkpoint'ler Yeniden Oynatmayı Sınırlar
+
+Checkpoint olmasaydı kurtarma log'u en baştan yeniden oynatırdı. Checkpoint, öncesindeki her değişikliğin veri dosyalarında olduğu garanti edilen bir log konumu, yani bir redo noktası belirler; böylece kurtarma oradan başlayabilir ve daha eski segment'ler yeniden kullanılabilir ya da arşivlenebilir.
+
+Naif bir checkpoint yazmaları durdurur, tüm kirli sayfaları flush eder ve bir işaret yazar; bu da motoru flush ne kadar sürerse o kadar dondurur. Motorlar bunun yerine bulanık (fuzzy) checkpoint kullanır. PostgreSQL güncel WAL konumunu redo noktası olarak kaydeder, o anda kirli olan tüm buffer'ları transaction'lar devam ederken yazar, bu yazmaları `checkpoint_completion_target` ile belirlenen aralık oranına (PostgreSQL 14'ten beri varsayılan 0.9) yayar ve sonunda redo noktasını gösteren bir checkpoint kaydı yazıp kontrol dosyasını günceller. InnoDB sürekli checkpoint alır: page cleaner'ları sayfaları en eski değişikliklerine göre sırayla flush eder ve checkpoint LSN'i, hâlâ kirli olan en eski kurtarma LSN'inden ibarettir. Güncel LSN ile checkpoint LSN'i arasındaki mesafe, yani checkpoint yaşı (checkpoint age), redo log kapasitesinin altında kalmak zorundadır; page cleaner'ları geride bırakan bir yazma patlamasının agresif senkron flush'a yol açmasının, [LSM-Tree ve B-Tree](/distributed-systems/tr/data-management/storage-engines/lsm-tree-vs-b-tree/) sayfasında anlatılan checkpoint fırtınasının sebebi budur.
+
+Bir LSM motoru için checkpoint memtable flush'ıdır: bir memtable SSTable olarak yazılıp değişiklik manifest'e kaydedildiğinde, onu kapsayan WAL dosyaları silinebilir. Bunu güvenli kılan protokol [SSTables, Memtable ve Compaction Stratejileri](/distributed-systems/tr/data-management/storage-engines/sstables-memtable-compaction/) sayfasında ele alınır.
+
+## Yırtık Yazmalar: Kısmi Sayfalar ve Kısmi Log Kuyrukları
+
+Kurtarma, diskteki her sayfanın ya eski ya da yeni sürüm olduğunu varsayar. Depolama bunu vaat etmez. Bir veritabanı sayfası PostgreSQL'de 8 KB, InnoDB'de varsayılan olarak 16 KB'tır; cihazın atomik yazma birimi ise tipik olarak 4 KB'lık ya da 512 baytlık bir sektördür ve işletim sistemi tek bir sayfa yazmasını birkaç cihaz yazmasına bölebilir. Ortada yaşanan bir elektrik kesintisi yırtık bir sayfa (torn page) bırakır: bazı sektörler yeni, bazıları eski. Redo onu onaramaz, çünkü "bu tuple'ı 7 numaralı sayfaya ekle" gibi fizyolojik bir kayıt 7 numaralı sayfanın kendi içinde tutarlı olduğunu varsayar; oysa sayfanın başlığı, öğe işaretçileri ve boş alan ofsetleri artık içeriğiyle çelişir.
+
+PostgreSQL bunu tam sayfa yazmalarıyla (`full_page_writes`, varsayılan olarak açık) çözer. Bir sayfa, bir checkpoint'in redo noktasından sonra ilk kez değiştirildiğinde WAL kaydı yalnızca değişikliği değil, sayfanın tam görüntüsünü taşır. Sayfa bir çöküşte yırtılırsa redo o görüntüden önceki ya da onunla aynı bir noktadan başlar, sayfanın tamamını görüntüden geri yükler ve sonraki kayıtları onun üzerine uygular. Bedeli WAL hacmidir: her checkpoint'ten hemen sonra bir sayfaya ilk dokunuş tam 8 KB'lık bir görüntü yazar; bu da checkpoint'lerin ardından bir WAL patlaması üretir ve toplam WAL hacmini, worked example'ın gösterdiği gibi, checkpoint aralığına güçlü biçimde bağlar. `wal_compression` bu görüntüleri sıkıştırır ve çoğu zaman harcadığı CPU'ya değer.
+
+InnoDB bunun yerine doublewrite buffer kullanır. Bir grup kirli sayfayı veri dosyalarındaki yerlerine yazmadan önce onları sıralı olarak bir doublewrite alanına yazar ve o alanı flush eder; ancak bundan sonra yerlerine yazar. Bir çöküşten sonra veri dosyasındaki checksum'ı tutmayan bir sayfa, doublewrite alanındaki sağlam kopyasından geri yüklenir ve redo ardından normal biçimde uygulanır. MySQL 8.0.19'a kadar bu alan sistem tablespace'inde bulunur; 8.0.20'den itibaren daha hızlı bir depolamaya yerleştirilebilen ayrı doublewrite dosyalarında bulunur. Maliyet log'dan veri yoluna taşınır: her sayfa flush'ı, ilki sıralı olsa da, iki kez yazılır.
+
+İki mekanizma da yalnızca atomik sayfa yazmasını başka bir şeyin sağladığı yerde kapatılabilir. MySQL, atomik yazmayı destekleyen Fusion-io cihazlarında doublewrite buffer'ın otomatik olarak devre dışı kaldığını belgeler. ZFS gibi copy-on-write dosya sistemleri bir bloğun üzerine asla yerinde yazmaz ve ZFS üzerindeki PostgreSQL kurulumları bu nedenle `full_page_writes`'u yaygın olarak kapatır. Sıradan bir SSD üzerindeki geleneksel bir dosya sisteminde ikisinden birini kapatmak, ölçülebilir bir yazma tasarrufunu ancak bir elektrik kesintisinden sonra, ölçmek için çok geç olduğunda ortaya çıkan bir bozulma riskiyle takas etmektir.
+
+Log'un da kendi yırtık yazma sorunu vardır: elektrik kesildiği anda yazılmakta olan son kayıt diskte kısmen bulunabilir. Bu beklenen bir durumdur ve her WAL biçimi bunu aynı yolla, kayıt başına bir checksum ile ele alır. Kurtarma, checksum'ı tutmayan ya da uzunluğu verinin sonunu aşan bir kayda rastlayana kadar ileri okur ve o konumu log'un sonu sayar. Kaydı yırtılmış bir commit hiçbir zaman onaylanmamıştır, çünkü onay flush'ın tamamlanmasını bekler; dolayısıyla onu atmak doğrudur.
+
+:::danger[Log'un ortasındaki bir checksum hatası, log'un sonuyla tıpatıp aynı görünür]
+Kurtarma, normal olan yırtık bir kuyruğu, ardından geçerli kayıtlar gelen ve veri kaybı anlamına gelen ortadaki bozuk bir kayıttan ayırt edemez. İlk bozuk kayıtta duran bir motor, bozulmadan sonra onaylanmış her commit'i sessizce keser. RocksDB bu seçimi `wal_recovery_mode` ile açık hâle getirir: varsayılan `kPointInTimeRecovery` ilk tutarsızlıkta yeniden oynatmayı durdurur ve veritabanını o zaman noktasında açar, `kAbsoluteConsistency` herhangi bir bozulma bulunursa açmayı reddeder, `kTolerateCorruptedTailRecords` yalnızca eksik kalmış son veriyi tolere eder, `kSkipAnyCorruptedRecords` ise hasarlı kayıtları atlayıp devam eder ve hiçbir geçmişin ulaşmadığı bir durum üretebilir. Modu bilinçli seçin, son WAL dosyası bitmeden durmuş kurtarmalar için alarm kurun ve replike bir sistemde böyle bir kurtarmayı güvenilecek bir veritabanı olarak değil, yeniden kurulacak bir replika olarak değerlendirin.
+:::
+
+## Log'u Dayanıklı Kılmak: fsync, I/O Yığını ve Group Commit
+
+WAL'a yapılan bir ekleme, her biri bir sonrakinden önce onay veren birkaç katmandan geçtikten sonra dayanıklı hâle gelir. Bir `write()` sistem çağrısı kaydı kernel'in page cache'ine kopyalar ve döner; bu noktada kayıt veritabanı process'inin çökmesinden sağ çıkar, ama kernel'in ya da güç kaynağının çökmesinden çıkmaz. `fsync` ya da `fdatasync`, kernel'den dosyanın kirli sayfalarını cihaza yazmasını ve cihazın kendi geçici (volatile) yazma önbelleğinin de boşaltılması için bir önbellek flush'ı ya da Force Unit Access (FUA) bayraklı bir yazma göndermesini ister. Kayıt ancak cihaz veriyi elektrik kesintisinden sağ çıkan bir ortama koyduğunda dayanıklıdır.
+
+```mermaid
+block-beta
+    columns 2
+    A["Log buffer in process memory"] B["Lost on process crash"]
+    C["write(): kernel page cache"] D["Survives process crash, lost on kernel panic or power loss"]
+    E["fdatasync(): block layer and device queue"] F["Waits for device acknowledgment"]
+    G["Device volatile write cache"] H["Lost on power loss unless flush or FUA honored"]
+    I["Media, or cache with power-loss protection"] J["Durable"]
+```
+*Bir WAL eklemesinin geçtiği katmanlar ve her birinin neye dayandığı. Dayanıklılığa yalnızca en alt satırda ulaşılır.*
+
+Diyagram, aksi hâlde keyfî görünen birkaç motor seçeneğini açıklar. RocksDB'nin `WriteOptions.sync` seçeneğinin varsayılanı false'tur: yazma page cache'teki WAL'dadır, dolayısıyla bir process çöküşünden sağ çıkar; RocksDB başlık dosyası ise makinenin çökmesinin son yazmaları kaybettirebileceğini belirtir. `sync` true yapıldığında her yazma, `write()` ardından `fdatasync()` semantiğine sahip olur. InnoDB'nin `innodb_flush_log_at_trx_commit` ayarı bu satırlar arasında seçim yapar: varsayılan olan ve MySQL'in tam ACID uyumlu olarak nitelediği tek ayar olan 1, redo log'u her commit'te yazar ve flush eder; 2 her commit'te page cache'e yazar ve saniyede bir flush eder; 0 saniyede bir yazar ve flush eder, dolayısıyla tek başına bir process çöküşü yaklaşık bir saniyelik commit'leri kaybettirebilir. PostgreSQL'in `synchronous_commit = off` ayarı commit'lerin WAL'ları flush edilmeden dönmesine izin verir; WAL writer her `wal_writer_delay` milisaniyede bir flush eder ve dokümantasyon kaybedilen transaction penceresini bu gecikmenin üç katıyla sınırlar.
+
+`fdatasync`, değişiklik zamanları gibi veriyi geri okumak için gerekmeyen metadata'yı atladığı için `fsync`'ten ucuzdur; ama dosya büyüdüğünde metadata'yı yine flush etmek zorundadır, çünkü eklenen baytları bulmak için yeni boyut gerekir. Bu yüzden motorlar commit yolunda log dosyasını büyütmekten kaçınır. PostgreSQL WAL segment'lerini (varsayılan 16 MB) sıfırlarla dolu, tam boyutlu olarak oluşturur ve eski segment'leri yeniden adlandırarak yeniden kullanır; RocksDB de WAL dosyalarını `recycle_log_file_num` ile yeniden kullanabilir, yeniden kullanılabilir kayıt biçiminin log numarası taşımasının sebebi de tam olarak budur. Yeni bir dosya oluşturmak, onu içeren dizinin de flush edilmesini gerektirir; aksi hâlde dosyanın kendisi bir çöküşten sonra kaybolabilir. Bu, Pillai ve ekip arkadaşlarının incelediği klasik bir çökme tutarlılığı (crash consistency) hatası kaynağıdır; araştırmacılar yaygın kullanılan uygulamalarda, yaygın dosya sistemleri üzerinde bu tür sıralama varsayımlarının bozulduğunu bulmuştur.
+
+Dayanıklılığın kimse fark etmeden en sık kaybolduğu yer cihaz katmanıdır. Elektrik kesintisi koruması (power-loss protection, PLP) olan kurumsal SSD'ler, elektrik kesildikten sonra önbelleklerini flash'a yazmaya yetecek enerjiyi kondansatörlerde tutar; bu yüzden bir flush'ı veri önbelleğe ulaşır ulaşmaz onaylayabilir ve bir flush onlarca mikrosaniye sürer. PLP'siz tüketici SSD'leri ise onaylamadan önce veriyi flash'a yazmak zorundadır, bu da milisaniyeler sürer; bazı cihazların da yapmadıkları flush'ları onayladığı gösterilmiştir: Zheng ve ekip arkadaşlarının SSD'lerin elektrik arızaları altındaki davranışını inceleyen FAST 2013 çalışması, dayanıklı olarak onaylanmış veriyi kaybeden ve bazı durumlarda ilgisiz veriyi bozan cihazlar bulmuştur. Bir veritabanı bunu içeriden tespit edemez; flush başarıyla döner ve farkı yalnızca bir elektrik kesintisi ortaya çıkarır.
+
+### Group Commit: Tek Bir Flush'ı Paylaşmak
+
+Her commit kendi flush'ını yapsaydı, flush'ı 2 ms süren bir cihazdaki log, sistemde kaç çekirdek ve istemci olursa olsun saniyede en fazla 500 transaction commit edebilirdi. Group commit, eşzamanlı commit'lerin bir flush'ı paylaşmasına izin vererek bu sınırı kaldırır. Devam eden bir flush bulamayan ilk commit eden leader olur, log'u o anki sonuna kadar flush eder ki bu, arada ekleme yapmış her transaction'ın commit kaydını kapsar, ve ardından hepsini uyandırır. Bir flush sırasında gelen commit'ler bir sonrakini bekler; onları o flush'ın leader'ı kapsayacaktır.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T1 as Txn 1
+    participant T2 as Txn 2
+    participant T3 as Txn 3
+    participant L as Log writer
+    participant D as Device
+    T1->>L: Append commit record, LSN 100
+    L->>D: fdatasync up to LSN 100
+    T2->>L: Append commit record, LSN 140
+    T3->>L: Append commit record, LSN 190
+    Note over T2,T3: Wait: a flush is already in progress
+    D-->>L: Flush complete
+    L-->>T1: Committed
+    L->>D: fdatasync up to LSN 190, covers T2 and T3
+    D-->>L: Flush complete
+    L-->>T2: Committed
+    L-->>T3: Committed
+```
+*Üç transaction ile group commit. 8. adımdaki ikinci flush, tek bir flush'ın bedeline iki commit'i dayanıklı kılar.*
+
+3. ve 4. adımlar ilk flush sürerken gerçekleşir; bu yüzden 8. adım başladığında kayıtları zaten log buffer'ındadır ve tek bir cihaz flush'ı ikisini birden onaylar. Batch boyutu yüke kendiliğinden uyum sağlar: düşük eşzamanlılıkta her flush tek bir commit taşır ve gecikme bir flush kadardır; yüksek eşzamanlılıkta her flush birçok commit taşır, throughput artar ve gecikme en fazla yaklaşık bir flush, yani devam eden flush'ı bekleme süresi kadar büyür. PostgreSQL bunu WAL ekleme ve flush kilitleri üzerinden örtük olarak uygular ve batch'leri bilinçli olarak büyütmek için, en az `commit_siblings` kadar başka transaction aktifken commit edeni flush'tan önce kısa süre uyutan `commit_delay` ayarını ekler. Binary log açık olan InnoDB, redo log ile binary log'u tutarlı tutmak için sıralı, üç aşamalı (flush, sync, commit) bir group commit çalıştırır; MySQL'in dayanıklı yapılandırmasında hem `innodb_flush_log_at_trx_commit = 1` hem de `sync_binlog = 1` ayarlanmasının sebebi budur. RocksDB ise bir leader thread'in kuyruktaki tüm yazıcıların batch'lerini WAL'a ve memtable'a yazdığı yazma grupları oluşturur.
+
+### Worked Example: Commit Throughput'u, WAL Hacmi ve Kurtarma Süresi
+
+Her transaction'ın 1 ms çalıştığı ve tam sayfa görüntüleri hariç 2 KB WAL kaydı ürettiği bir sipariş girişi iş yükü çalıştıran bir PostgreSQL primary'si varsayalım. Sık yazılan çalışma kümesi (hot set) 2 milyon adet 8 KB'lık sayfadır (16 GB); bunun dışındaki sayfalar nadiren yazılır. Bu örnekteki tüm sayılar belirli bir cihazı tarif etmek için değil, hesabı göstermek için seçilmiş temsilî değerlerdir.
+
+Commit throughput'uyla, `fdatasync`'in 2 ms sürdüğü ağ üzerinden bağlı bir volume'de başlayalım. Tek bir istemci seri olarak commit eder: 1 ms çalışma artı 2 ms flush, saniyede yaklaşık 333 commit. 64 eşzamanlı istemci ve group commit ile her istemcinin döngüsü kabaca 1 ms çalışma, devam eden flush için ortalama yaklaşık 1 ms bekleme ve kendi flush'ı için 2 ms, yani yaklaşık 4 ms'dir; dolayısıyla 64 istemci saniyede yaklaşık `64 / 0.004 = 16,000` commit üretir ve flush başına yaklaşık `16,000 * 0.002 = 32` commit düşer. Group commit olmadan aynı cihaz sistemi saniyede 500 commit ile sınırlardı. Flush'ın varsayılan olarak 0.05 ms sürdüğü, elektrik kesintisi korumalı bir NVMe cihazında döngü yaklaşık 1.08 ms'ye iner ve aynı 64 istemci saniyede yaklaşık 59,000 commit'e ulaşır; bu noktada sınırı flush değil, CPU ya da WAL ekleme çekişmesi belirler. Saniyede 16,000 commit'te yalnızca kayıt akışı `16,000 * 2 KB = 32 MB/s` eder.
+
+Şimdi WAL hacmine bakalım; aynı sistem bu kez saniyede daha istikrarlı 8,000 transaction'da, yani 16 MB/s ya da saatte 57.6 GB kayıtla çalışsın. Tam sayfa görüntüleri, her checkpoint'ten sonra dokunulan her farklı sayfa için 8 KB ekler. `T` dakikalık bir aralıkta dokunulan farklı hot sayfa sayısının `2,000,000 * (1 - e^(-T/10))` formülünü izlediğini varsayalım: kısa aralıklar az sayfaya dokunur, uzun aralıklar tüm hot set'e yaklaşır. 5 dakikalık checkpoint'lerle her döngü yaklaşık 787,000 farklı sayfaya, 6.4 GB görüntüye dokunur ve bu saatte on iki kez olur: 57.6 GB kayda ek olarak saatte yaklaşık 77 GB görüntü. 30 dakikalık checkpoint'lerle her döngü 1.9 milyon sayfaya dokunur, ama saatte yalnızca iki kez: saatte yaklaşık 31 GB görüntü.
+
+```mermaid
+xychart-beta
+    title "WAL generated per hour vs. checkpoint interval (illustrative model)"
+    x-axis "Checkpoint interval, minutes" [1, 2, 5, 10, 15, 30, 60]
+    y-axis "WAL per hour, GB" 0 --> 160
+    bar [151.1, 146.7, 135.0, 119.7, 108.5, 88.7, 73.9]
+    line [57.6, 57.6, 57.6, 57.6, 57.6, 57.6, 57.6]
+```
+*Çubuklar: tam sayfa görüntüleri dahil saatlik toplam WAL. Çizgi: saatte 57.6 GB'ta sabit kalan yalnızca değişiklik kayıtları. Metindeki modelden türetilmiştir.*
+
+Çubuklarla çizgi arasındaki fark, yırtık sayfa korumasının maliyetidir ve checkpoint'ler seyreldikçe küçülür; çünkü bir döngüde yüz kez dokunulan bir sayfa yüz değil, tek bir görüntünün bedelini öder. Bu modelde 5 dakikalık checkpoint'lerden 30 dakikalık checkpoint'lere geçmek WAL hacmini yaklaşık üçte bir azaltır; arşiv depolamasında, replikasyon bant genişliğinde ve yedek boyutunda da buna karşılık gelen tasarruflar sağlar. PostgreSQL'de bu davranışı elde etmek için varsayılanı 1 GB olan `max_wal_size`, checkpoint'leri WAL hacmi değil `checkpoint_timeout` tetikleyecek kadar yükseltilmelidir; aksi hâlde bu iş yükü yapılandırılmış zaman aşımından bağımsız olarak kabaca dakikada bir checkpoint alırdı.
+
+Bedeli kurtarma süresidir. Bir çöküşten sonra redo, tamamlanmış son checkpoint'in redo noktasından başlar ve checkpoint yazmaları aralığın %90'ına yayıldığında bu nokta çöküşün neredeyse iki aralıklık WAL gerisinde olabilir. 15 dakikalık checkpoint'lerle bir döngü yaklaşık 27 GB üretir, dolayısıyla en kötü durumda yeniden oynatma yaklaşık 51 GB'tır. 60 dakikalık checkpoint'lerle yaklaşık 140 GB'tır. Yeniden oynatma varsayılan 300 MB/s hızla ilerlerse ilki yaklaşık üç, ikincisi yaklaşık sekiz dakika sürer ve veritabanı bu süre boyunca tek bir bağlantı kabul etmez.
+
+Yeniden oynatma hızının tam sayfa yazmalarına bağlılığı ilk bakışta görülmez. Redo redo noktasından başladığı için, yeniden oynatılan aralıkta her sayfanın ilk kaydı normalde tam sayfa görüntüsüdür; kurtarma sayfayı veri dosyasından okumak yerine log'dan geri yükler. PostgreSQL'in yeniden oynatması bu durumda büyük ölçüde sıralı okuma artı tek startup process'i üzerindeki CPU'dan ibarettir; `full_page_writes` kapalıyken her ilk dokunuş veri dosyasından rastgele bir okumaya dönüşür ve soğuk önbellekle kurtarma birkaç kat yavaşlayabilir. PostgreSQL 15, görüntülerin bulunmadığı durumlarda bu beklemeyi azaltmak için WAL'da ileriyi okuyan ve başvurulan bloklar için okumaları erkenden başlatan `recovery_prefetch` ayarını ekledi.
+
+:::tip[Checkpoint aralığını kurtarma hedefinden boyutlandırın, sonra WAL hacmini ölçün]
+En kötü durumdaki yeniden oynatması, yani kabaca iki aralıklık WAL'ın ölçülen yeniden oynatma hızına bölümü, node'un kurtarma süresi hedefine (RTO) sığan en uzun checkpoint aralığını seçin. Ardından checkpoint'ler hacmi değil zamanlayıcıyı izleyene kadar `max_wal_size`'ı (ya da InnoDB'nin redo kapasitesini) yükseltin. Yeniden oynatma hızını, üretime benzer yük altında bir staging kopyasını çökertip "redo starts at" ve "redo done at" log satırlarını okuyarak ölçün; bu hız, cihazın sıralı okuma hızından her iki yönde de bir mertebe farklı olabilir.
+:::
+
+## Üretim Sistemlerinde WAL Tasarımları
+
+Aynı iki kural, maddi olarak farklı dengelerle uygulanır ve bu farklar bir operatörün neyi ayarlayabileceğini ve neyin bozulacağını belirler.
+
+| Sistem | Log neyi kaydeder | Log'da undo | Varsayılan commit dayanıklılığı | Yırtık sayfa koruması | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| PostgreSQL | Sayfa başına redo, her checkpoint'ten sonra tam sayfa görüntüleri | Yok, MVCC eski sürümleri heap'te tutar | Commit'te flush (`synchronous_commit = on`) | WAL'daki tam sayfa görüntüleri | Tek bir log'un replikasyonu, arşivlemeyi ve CDC'yi de beslemesi gereken genel OLTP |
+| InnoDB (MySQL) | Sayfa başına redo; undo sayfaları redo ile korunur | Var, undo tablespace'lerinde | Commit'te flush (`innodb_flush_log_at_trx_commit = 1`) | Doublewrite buffer | Clustered primary key'li OLTP; replikasyon için binary log |
+| RocksDB | Mantıksal write batch'ler | Yok, commit edilmemiş veri memtable'a girmez | Yalnızca page cache (`sync = false`): process çöküşüne dayanır, elektrik kesintisine dayanmaz | Gerekmez: memtable yeniden kurulur, SSTable'lar değişmezdir | Dayanıklılığı her yazmada çağıranın seçtiği gömülü motorlar |
+| SQLite WAL modu | `-wal` dosyasına eklenen değişmiş sayfaların tamamı | Yok, okuyucular eski frame'leri kullanır | `synchronous`'a bağlı; `NORMAL` elektrik kesintisinde son commit'leri kaybedebilir | Gerekmez: sayfalar eklenir, checkpoint'te geri kopyalanır | Eşzamanlı okuyucuları olan tek yazıcılı gömülü veritabanları |
+| etcd | Raft log girdileri, hard state, snapshot işaretleri | Yok, girdiler quorum ile commit edilir | Leader'a onay vermeden önce flush | Uygulanamaz: kayıtlar checksum'lı, durum bbolt'ta | Log'un aynı zamanda consensus log'u olduğu koordinasyon verisi |
+| Kafka | Partition log'unun kendisi veridir | Yok | Page cache; varsayılan olarak mesaj başına flush yok | Uygulanamaz | Replikasyonun yerel flush'ların yerini aldığı yüksek throughput'lu akışlar |
+
+PostgreSQL WAL'ını etrafındaki her şeyin omurgası yapar: streaming replikasyon aynı kayıtları gönderir, belirli bir ana geri dönüş (point-in-time recovery) arşivlenmiş segment'leri bir temel yedeğin üzerine yeniden oynatır ve logical decoding satır değişikliklerini ondan türetir. Bu bağlılık verimlidir ve takılı kalmış bir consumer'ın primary'nin diskini doldurabilmesinin sebebi de odur; hata modları bunu gösterir. MySQL iki log tutar: çökme kurtarması için InnoDB redo log'u ve replikasyon için sunucunun binary log'u; ikisini iç bir two-phase commit ile koordine eder, böylece bir çöküşten sonra bir transaction ya ikisinde de vardır ya hiçbirinde yoktur. MySQL 8.0.30'da 100 MB varsayılanla gelen `innodb_redo_log_capacity`, eski dosya boyutu ve dosya sayısı ayar çiftinin yerini aldı ve yazma yoğun sunucularda genellikle çok daha büyük ayarlanır.
+
+SQLite'ın WAL modu alışılmış yerleşimi tersine çevirir: değişiklikleri log'layıp veritabanı dosyasını güncellemek yerine, sayfaların yeni sürümlerini bütünüyle `-wal` dosyasına ekler; okuyucular bir sayfanın en yeni sürümünü paylaşılan bellekteki bir index üzerinden bulur ve bir checkpoint sayfaları ana dosyaya, varsayılan olarak log 1,000 sayfaya ulaştığında, geri kopyalar. Okuyucular yazıcıyı asla bloklamaz, çünkü yazıcının değiştirmediği frame'leri okurlar; ama uzun süre çalışan bir okuyucu checkpoint'in tamamlanmasını engeller ve `-wal` dosyası sınırsızca büyür.
+
+Diğer [Raft](/distributed-systems/tr/coordination/consensus-algorithms/raft/) uygulamalarında olduğu gibi etcd'de de WAL ile consensus log'u aynı yapıdır: bir follower bir girdiyi, term'i ve oyuyla birlikte, onaylamadan önce kalıcı hâle getirmek zorundadır; aksi hâlde bir çöküş, leader'ın zaten saydığı bir sözü inkâr etmesine yol açabilir. etcd 64 MB'lık WAL segment'leri yazar ve eski segment'leri serbest bırakabilmek için durumunun periyodik olarak snapshot'ını alır. Her yazma bir quorum üyesindeki flush'ı beklediği için flush gecikmesi doğrudan istek gecikmesine ve leader kararlılığına yansır; Red Hat'in OpenShift rehberi, disk `fio` ile doğrulanırken fsync gecikmesinin 99. yüzdelik dilimde 10 ms'nin altında olmasını ister. Operasyonel taraf [etcd](/distributed-systems/tr/coordination/consensus-algorithms/etcd/) sayfasında ele alınır.
+
+Kafka karşıt konumdadır: mesaj başına flush yapmaz ve producer'ları yazma in-sync replikaların page cache'ine ulaştığında onaylar; [Kafka Mimarisi](/distributed-systems/tr/communication/async-messaging/kafka-architecture/) sayfasında anlatıldığı gibi yerel dayanıklılık yerine bağımsız makineler arasındaki replikasyona güvenir. Kafka'nın log'u bu sayfadaki anlamıyla bir WAL değildir, çünkü ondan başka bir yapıya hiçbir şey uygulanmaz; log'un kendisi veridir. Page cache'i ve sıralı I/O'yu nasıl kullandığı [Disk Tabanlı Kalıcılık ve Sıfır Kopyalama Optimizasyonu](/distributed-systems/tr/case-studies/apache-kafka/disk-persistence-zero-copy/) sayfasında ele alınır.
+
+### Bir Commit'in Ne Anlama Geldiğini Belirleyen Parametreler
+
+| Parametre | Sistem | Varsayılan | Etkisi | Ayar rehberi |
+|---|---|---|---|---|
+| `synchronous_commit` | PostgreSQL | `on` | `off` yerel flush'tan önce döner; `local`, `remote_write`, `remote_apply` replika beklemesini değiştirir | Kayba toleranslı yazmalar için oturum bazında `off` yapın, finansal veri için asla global olarak değil |
+| `full_page_writes` | PostgreSQL | `on` | WAL'daki görüntülerle yırtık sayfa koruması | Yalnızca atomik sayfa yazması olan depolamada kapatın |
+| `checkpoint_timeout`, `max_wal_size` | PostgreSQL | 5 dk, 1 GB | Checkpoint sıklığı, WAL hacmi, kurtarma süresi | İkisini birlikte yükseltin; kurtarma hedefinden boyutlandırın |
+| `innodb_flush_log_at_trx_commit` | InnoDB | 1 | 1 her commit'te flush; 2 ve 0 saniyede bir flush | 2 mysqld çöküşüne dayanır, host çöküşüne dayanmaz |
+| `sync_binlog` | MySQL | 1 | Commit grubu başına binary log flush'ı | Çökme tutarlı replikasyon için yukarıdaki ayarla birlikte 1'de tutun |
+| `innodb_doublewrite` | InnoDB | açık | İkinci bir yazmayla yırtık sayfa koruması | Yalnızca atomik yazmalı depolamada kapatın |
+| `WriteOptions.sync` | RocksDB | false | Page cache ile `fdatasync` arasında yazma başına seçim | Bir onayın dayanıklılık vaat ettiği her yerde true yapın ya da `SyncWAL` çağırın |
+| `wal_recovery_mode` | RocksDB | `kPointInTimeRecovery` | İlk bozuk kayıtta kurtarmanın ne yapacağı | Sessiz kesme, başlamayı reddetmekten kötüyse `kAbsoluteConsistency` kullanın |
+
+Bu sayıların çoğunu log'un altındaki cihazın throughput'u değil flush gecikmesi belirler ve bu gecikme, bir veritabanı kurulmadan önce doğrudan ölçülebilir. Aşağıdaki `fio` komutu küçük blokları sıralı olarak yazar ve her birinin ardından bir `fdatasync` çağırır; bu bir commit log'unun erişim desenidir ve etcd için diskleri doğrulamakta yaygın olarak kullanılan testtir.
+
+```shell
+# Sequential 2300-byte writes, fdatasync after each one: the shape of a commit log.
+# Run in the directory that will hold the WAL; read the fsync/fdatasync percentiles.
+fio --name=wal-latency --directory=/var/lib/db/wal --rw=write --ioengine=sync \
+    --fdatasync=1 --bs=2300 --size=22m
+```
+
+Çıktıdaki fdatasync gecikme yüzdelikleri, tek bir istemci için commit gecikmesinin tabanıdır; 99. yüzdelik ise commit gecikmesinin kuyruğunu öngörür. Medyanı iyi ama 99. yüzdeliği onlarca milisaniye olan bir disk, hiçbir veritabanı ayarının ortadan kaldıramayacağı periyodik commit takılmaları üretir.
+
+## Hata Modları ve Operasyon
+
+### fsync Hataları ve Kaybolan Hata Sorunu
+
+Tetikleyici: cihaz bir geri yazmada (writeback) hata verir; örneğin bir depolama ağı (SAN) yolunda geçici bir hata ya da alanı tükenmiş thin-provisioned bir volume. Belirtiler, 2018'de PostgreSQL projesine bildirilen ve o zamandan beri fsyncgate olarak bilinen senaryoda şöyledir: hatadan sonraki ilk `fsync` bir hata döner, motor bunu log'lar ve bir sonraki checkpoint'te yeniden dener, yeniden deneme başarılı olur ve motor verinin dayanıklı olduğu sonucuna varır. Oysa Linux'ta başarısız sayfalar hatadan sonra temiz olarak işaretlenmiştir; başarılı yeniden deneme hiçbir şeyi flush etmemiştir ve değişiklik hem page cache'ten hem diskten kaybolmuştur.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Checkpointer
+    participant K as Kernel page cache
+    participant D as Device
+    participant W as WAL segments
+    C->>K: Write dirty data pages
+    K->>D: Writeback of page 7
+    D-->>K: I/O error
+    Note over K: Page 7 marked clean, error recorded once
+    C->>K: fsync data file
+    K-->>C: EIO
+    Note over C: Pre-2019 behavior: log error, retry later
+    C->>K: fsync data file again
+    K-->>C: Success, nothing left to write
+    C->>W: Checkpoint complete, recycle old WAL
+    rect rgb(70, 40, 40)
+    Note over C,W: Change to page 7 now exists neither on disk nor in WAL
+    end
+```
+*Kaybolan hata dizisi. 7. adımdaki yeniden deneme, yalnızca başarısız veri artık kirli olmadığı için başarılı olur.*
+
+Bir I/O hatasının veri kaybına dönüştüğü yer 9. adımdır: checkpoint redo noktasını 7 numaralı sayfayı onarabilecek kaydın ötesine taşır ve o kaydı tutan segment yeniden kullanılır. Bundan sonra veritabanındaki hiçbir şey bir sorun bildirmez; sayfa, log'un söylediğinden yalnızca daha eskidir. PostgreSQL'in Şubat 2019'da 11.2 ve desteklenen diğer dallarda yayımlanan düzeltmesi, `fsync` hatasında varsayılan olarak PANIC'e geçmek, çökmek ve WAL'ı hâlâ her değişikliği tutan son checkpoint'ten redo yapmaktır; `data_sync_retry` ayarı eski davranışı yalnızca kirli veriyi atmadığı bilinen kernel'ler için geri getirir. Rebello ve ekip arkadaşları daha sonra USENIX ATC 2020'deki bir çalışmada, yaygın kullanılan birkaç depolama sisteminin `fsync` hatalarını benzer biçimlerde yanlış ele aldığını gösterdi.
+
+Tespit: buffer I/O hataları ya da kaybolan asenkron sayfa yazmaları hakkındaki kernel mesajları, başarısız `fsync` ya da PANIC bildiren veritabanı log satırları ve cihaz düzeyindeki hata sayaçları. Önlem: başarısız bir flush'ı ölümcül kabul eden motorlar çalıştırın; her `fsync` hatasını yeniden denemek için değil, bir replikaya failover yapmak için bir sebep sayın. Kurtarma: yeniden başlatın ve WAL'dan redo yapın; node yeniden deneyen bir sürüm çalıştırıyorduysa, veri dosyalarına güvenilemeyeceği için onu bir replikadan ya da yedekten yeniden kurun.
+
+### Ortama Ulaşmayan Flush'lar
+
+Tetikleyici: önbellek flush'larını veriyi kalıcı hâle getirmeden onaylayan bir cihaz ya da controller, bariyerleri kapalı olarak mount edilmiş bir dosya sistemi, write-back önbellek bataryası arızalanmış bir RAID controller ya da misafir flush'larını yok sayacak biçimde yapılandırılmış bir sanallaştırma katmanı. Belirtiler: elektrik kesilene kadar hiçbiri; kesildiğinde onaylanmış commit'ler eksiktir ve yazmalar yeniden sıralandıysa log, kurtarmanın bozulma olarak bildirdiği ya da sessizce log'un sonu saydığı boşluklar içerebilir. Olaydan önce tespit yalnızca testle mümkündür: bir yazma yükü sırasında elektriği çekmek ve onaylanmış yazmaları doğrulamak; Brad Fitzpatrick'in `diskchecker.pl` aracı gibi araçlar tam da bunu otomatikleştirir. Önlem: elektrik kesintisi korumalı cihazlar, controller önbelleğinin izlenmesi ve veritabanı volume'lerinde bariyerleri asla kapatmamak. Kurtarma: bir replikadan ya da yedekten geri yükleyin; WAL'ı yeniden oynatmak hiç yazılmamış veriyi kurtaramaz.
+
+:::caution[Asenkron commit veri kaybettirir; fsync'i kapatmak ise veriyi bozar]
+PostgreSQL'de `synchronous_commit = off` ve InnoDB'de `innodb_flush_log_at_trx_commit = 2` yalnızca commit kuralını zayıflatır: bir çöküşten sonra en yeni transaction'lar eksiktir ama veritabanı tutarlıdır, çünkü write-ahead kuralı hâlâ geçerlidir. Motorun flush etmesini tamamen durduran ayarlar, örneğin PostgreSQL'in `fsync = off` ayarı, write-ahead kuralını da bozar, çünkü veri sayfaları log kayıtlarından önce diske ulaşabilir; PostgreSQL dokümantasyonu bunun keyfî ölçüde kötü bozulmalara yol açabileceği konusunda uyarır. Birincisi iş yükü bazında meşru bir dengedir; ikincisi yalnızca herhangi bir çöküşten sonra sıfırdan yeniden oluşturacağınız bir veritabanı için kabul edilebilir.
+:::
+
+### Flush Gecikmesi Sıçramaları
+
+Tetikleyici: burst kredilerini tüketen bir bulut volume'ü, paylaşılan depolamada gürültülü bir komşu, SSD çöp toplama (garbage collection) ya da cihazı paylaşan büyük ve ilgisiz bir yazma (bir yedek, bir toplu yükleme, bir compaction). Belirtiler: her transaction için commit gecikmesi aynı anda yükselir, connection pool'lar dolar ve consensus sistemlerinde heartbeat'ler ve öneriler, follower'lar seçim başlatana kadar gecikir; etcd bu durumda yavaş `fdatasync` çağrıları hakkında uyarılar log'lar. Tespit: etcd'nin `etcd_disk_wal_fsync_duration_seconds` gibi flush gecikme histogramları, mevcut olduğu yerde PostgreSQL'in WAL sync zamanlama istatistikleri ve işletim sisteminden alınan cihaz gecikmesi. Önlem: WAL'ı provisioned IOPS'lu kendi cihazına ya da volume'üne koyun, arka plan I/O'sunu cgroup limitleriyle yalıtın ve flush gecikmesinin ortalamasına değil 99. yüzdeliğine alarm kurun. Kurtarma, cihaz düzeldiğinde kendiliğinden gerçekleşir; ama sıçrama sırasında tetiklenen bir lider seçimi ya da failover kendi sonuçlarını geride bırakır.
+
+### WAL Volume'ünün Dolması
+
+Tetikleyici: WAL segment'leri, bir şey hâlâ onlara ihtiyaç duyduğu için kaldırılamaz; en sık başarısız olan bir arşiv komutu, terk edilmiş bir replication slot ya da çok geride kalmış bir replika, daha seyrek olarak da tamamlanamayan bir checkpoint. Belirtiler: veri boyutu büyümezken WAL dizini büyür; volume dolduğunda PostgreSQL WAL yazamaz ve PANIC ile durur, veritabanı alan açılana kadar yazmalara kapalıdır. Tespit: volume boyutuna karşı WAL dizini boyutu, `pg_stat_archiver`'daki arşivleyici hata sayısı ve slot başına tutulan WAL; slot kaynaklı tutma senaryosu [lider tabanlı replikasyon](/distributed-systems/tr/data-management/replication/leader-based-replication/) sayfasında bir zaman çizelgesiyle analiz edilir. Önlem: boş alandan bağımsız olarak WAL dizini büyümesine alarm kurun, slot tutmayı `max_slot_wal_keep_size` ile sınırlayın ve WAL'a kendi volume'ünü vererek veriden bağımsız olarak arızalanmasını sağlayın. Kurtarma: WAL'ı tutan consumer'ı düzeltin ya da slot'u silip o consumer'ı yeniden kurun; WAL dosyalarını asla elle silmeyin, çünkü kurtarmanın ihtiyaç duyduğu bir segment yeniden oluşturulamaz.
+
+### Hedeften Yavaş Kurtarma
+
+Tetikleyici: WAL hacmini ya da checkpoint I/O'sunu azaltmak için checkpoint'ler uzatıldıktan sonra yaşanan bir çöküş ya da yeniden oynatma süresi ölçülmeden yükseltilmiş bir redo log kapasitesi. Belirtiler: bir çöküşten ya da temiz olmayan bir failover'dan sonra node dakikalarca kurtarmada kalır; orkestrasyon onu sağlıksız sayıp öldürebilir ve kurtarmayı baştan başlatabilir, bu da yavaş bir kurtarmayı süresiz bir kesintiye dönüştürür. Tespit: PostgreSQL 15 ve sonrasının redo sırasında periyodik olarak yazdığı başlangıç ilerleme log satırları, InnoDB'nin kurtarma ilerleme mesajları ve staging testlerinden ölçülen yeniden oynatma hızı. Önlem: checkpoint aralığını worked example'daki gibi kurtarma hedefinden boyutlandırın, yeniden oynatmanın sıralı kalması için `full_page_writes`'u açık tutun ve health check'leri kurtarmadaki bir veritabanını yeniden başlatmak yerine tolere edecek biçimde yapılandırın. Kurtarma: redo'nun bitmesine izin verin; zamanında bitemiyorsa bir replikaya failover yapın ve node'u yeniden kurun.
+
+| Hata | Dışarıdan belirti | Tespit sinyali | Önlem |
+|---|---|---|---|
+| Kaybolan fsync hatası | Eski veri okunana kadar hiçbiri | Kernel I/O hataları, başarısız fsync log satırları | fsync hatasında PANIC, şüpheli node'ları yeniden kurma |
+| Ortama ulaşmayan flush'lar | Elektrik kesintisinden sonra kayıp commit'ler ya da log bozulması | Elektrik çekme testleri, controller önbellek durumu | PLP'li cihazlar, açık bariyerler, batarya izleme |
+| Log ortasında bozulma | Kurtarma erken biter, son commit'ler eksik | Son WAL dosyası bitmeden duran kurtarma | Katı kurtarma modu, replikadan yeniden kurma |
+| Flush gecikmesi sıçraması | Tüm commit'ler aynı anda yavaş, consensus seçimleri | WAL fsync süresinin p99'u | Ayrı WAL cihazı, I/O yalıtımı |
+| WAL volume'ünün dolması | Yazmalar PANIC ile durur | WAL dizini büyümesi, arşivleyici hataları, slot tutması | Tutma limitleri, ayrı volume |
+| Yavaş kurtarma | Çöküşten sonra node dakikalarca kapalı | Başlangıç ilerleme log'ları, ölçülen yeniden oynatma hızı | RTO'dan checkpoint aralığı, toleranslı health check'ler |
+
+## Log'un Dayanıklılık Bedelini Nasıl Ödeyeceğini Seçmek
+
+Bir yapı yerinde ya da aynı anda birden çok yerde güncelleniyorsa ve güncellemelerinin çöküşlerden atomik olarak sağ çıkması gerekiyorsa WAL kullanın: B-tree veritabanları, LSM memtable'ları, dosya sistemi metadata'sı, kuyruk index'leri ve değiştirilebilir durumu yerel diskte tutan her servis. WAL, böyle bir yapıya atomik ve dayanıklı commit'ler kazandırmanın bilinen en ucuz yoludur; çünkü birçok rastgele yazmayı tek bir sıralı flush'a dönüştürür ve group commit'in bu flush'ı eşzamanlı transaction'lara yaymasına izin verir. Bir onay müşteriye verilmiş bir söz olduğunda, eksik yazmaları sağlayabilecek bir replika olmadığında ya da log aynı zamanda diğer node'ların sözlerine göre hareket ettiği bir consensus log'u olduğunda flush'ı her commit'te ödeyin.
+
+En yeni birkaç saniyelik yazmalar zarar vermeden kaybedilebiliyorsa commit kuralını asenkron commit ya da saniyede bir flush ile gevşetin: oturum verisi, metrikler, doğruluk kaynağı başka yerde olan önbellekler ya da senkron replikasyonu her commit'i onaydan önce zaten başka bir makinenin diskine koyan sistemler. Motorun izin verdiği yerde bu seçimi transaction bazında yapın, PostgreSQL'in `synchronous_commit` ve RocksDB'nin `WriteOptions.sync` ile yaptığı gibi; böylece bir tablonun kayba toleransı geri kalanların garantisini düşürmez.
+
+Veri başka bir yerden yeniden kurulabiliyorsa ve yeniden kurmak log'lamaktan ucuzsa WAL kullanmayın ya da kapatın: doğrulanacak ve hata olursa yeniden başlatılacak toplu yüklemeler (RocksDB'nin `disableWAL` seçeneği, çöküşten sonra boşaltılan PostgreSQL unlogged tabloları), türetilmiş index'ler ve geçici veri. Yapısı gereği zaten çökmeye dayanıklı olan bir yapının önüne WAL eklemeyin: LMDB gibi copy-on-write B-tree'ler yeni bir kökü atomik olarak yayımlar ve log'a ihtiyaç duymaz; Kafka'nın partition'ları gibi yalnızca sona ekleme yapılan log'lar da olup bitenin kendi kaydıdır. WAL'ı replikasyonun ya da yedeğin yerine koymayın; yazıldığı cihazdan sağ çıkamaz ve mantıksal hataları sadakatle kaydeder.
+
+Motor dayanıklı diye WAL'ın da dayanıklı olduğunu varsaymayın. Onu tutan cihazın flush gecikmesini ölçün, cihazın elektrik kesintisi altında flush'ları yerine getirdiğini doğrulayın, motorun başarısız bir flush'ı ölümcül saydığını teyit edin ve checkpoint'leri varsayılanlardan değil kurtarma hedefinden boyutlandırın. Bu katmanların her biri, üretim tarihinin bir noktasında, doğru tasarlanmış bir log'u veri kaybına dönüştürmüştür.
+
+## İleri Okuma
+
+- C. Mohan, Don Haderle, Bruce Lindsay, Hamid Pirahesh, and Peter Schwarz, *ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks Using Write-Ahead Logging*, ACM Transactions on Database Systems, 1992.
+- Theo Härder and Andreas Reuter, *Principles of Transaction-Oriented Database Recovery*, ACM Computing Surveys, 1983.
+- Thanumalayan Sankaranarayana Pillai, Vijay Chidambaram, Ramnatthan Alagappan, Samer Al-Kiswany, Andrea C. Arpaci-Dusseau, and Remzi H. Arpaci-Dusseau, *All File Systems Are Not Created Equal: On the Complexity of Crafting Crash-Consistent Applications*, USENIX OSDI, 2014.
+- Anthony Rebello, Yuvraj Patel, Ramnatthan Alagappan, Andrea C. Arpaci-Dusseau, and Remzi H. Arpaci-Dusseau, *Can Applications Recover from fsync Failures?*, USENIX ATC, 2020.
+- Mai Zheng, Joseph Tucek, Feng Qin, and Mark Lillibridge, *Understanding the Robustness of SSDs under Power Fault*, USENIX FAST, 2013.
+- The PostgreSQL Global Development Group, *Reliability and the Write-Ahead Log*, PostgreSQL Documentation.
