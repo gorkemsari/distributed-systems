@@ -1,13 +1,318 @@
 ---
 title: "Erasure Coding vs. Replication: Durability per Byte"
-description: "Planned page of the Distributed Systems Handbook: Erasure Coding vs. Replication: Durability per Byte."
-head:
-  - tag: meta
-    attrs:
-      name: robots
-      content: noindex
+description: How Reed-Solomon and locally repairable codes survive any m of k+m lost fragments, what repair traffic costs, and when 3x copies still win.
+lastUpdated: 2026-11-30
 ---
 
-:::note[Coming soon]
-This page is planned and has not been written yet. Follow [What's New](/distributed-systems/en/whats-new/) or the [RSS feed](/distributed-systems/rss.xml) to see it when it is published.
+An erasure code splits a piece of data into `k` equal fragments, computes `m` additional parity fragments from them, and stores all `n = k + m` fragments on different disks, hosts, or racks, so that any `k` of the `n` fragments are enough to rebuild the original. Replication is the degenerate case with `k = 1`: every fragment is a full copy, and any one of them suffices. Both protect against the loss of storage devices; they differ in how many bytes they spend for a given number of tolerated losses. Three-way replication stores 3 bytes per logical byte and survives the loss of any 2 copies. A Reed-Solomon code with `k = 6, m = 3` stores 1.5 bytes per logical byte and survives the loss of any 3 fragments. At exabyte scale that difference is the cost of hundreds of thousands of disks, which is why every large object store, distributed file system, and cold-storage tier uses erasure coding for the bulk of its data.
+
+The core trade-off is storage overhead against the cost of everything except steady-state reading. A replica can be read, repaired, and updated by touching one device; a coded fragment cannot. Rebuilding one lost fragment requires reading `k` surviving fragments, so repair traffic is `k` times the lost data instead of one times. Reading data whose fragment is unavailable requires fetching and decoding `k` fragments from `k` machines. Overwriting a small part of a stripe requires reading and rewriting parity. Erasure coding therefore buys durability per byte with network bandwidth during repair, tail latency during degraded reads, CPU for encoding, and a strong preference for immutable, large objects. Replication buys simple, cheap repair and fast small writes with two to three times the raw capacity.
+
+This page covers the mechanism of erasure coding inside one storage system and compares it with replication as a durability mechanism. How replicas are kept consistent with each other is the subject of [Leader-Based Replication](/distributed-systems/en/data-management/replication/leader-based-replication/) and [Leaderless Replication](/distributed-systems/en/data-management/replication/leaderless-replication/); how a single node makes a write durable on its own disk is the subject of the [Write-Ahead Log](/distributed-systems/en/data-management/storage-engines/write-ahead-log/).
+
+```mermaid
+flowchart LR
+    OBJ["Object, 6 MB"] --> SPLIT["Split into k = 6 cells of 1 MB"]
+    SPLIT --> ENC["Encoder: parity = G x data over GF(2^8)"]
+    ENC --> D["Data cells d1 ... d6, stored unchanged"]
+    ENC --> P["Parity cells p1, p2, p3"]
+    D --> R1["Racks 1-6: one data cell each"]
+    P --> R2["Racks 7-9: one parity cell each"]
+    R1 & R2 --> RULE["Any 6 of the 9 cells rebuild the object"]
+```
+*Encoding one 6 MB stripe with RS(6,3) and placing its nine cells in nine separate failure domains.*
+
+Two properties of the diagram carry the rest of the page. First, the data cells are stored unchanged (a systematic code), so a healthy read never decodes anything: it fetches the data cells and concatenates them. Second, the guarantee "any 6 of 9" is only as good as the placement: if two cells of the stripe share a rack, losing that rack costs two fragments, and the stripe now tolerates fewer further losses than its parameters suggest.
+
+## Reed-Solomon From First Principles: Any k of n
+
+The guarantee that an erasure code must provide is precise: given any `k` of the `n` fragments and knowledge of which fragments they are, reconstruct the original data exactly. Codes that achieve this with only `m = n - k` parity fragments, the theoretical minimum, are called maximum distance separable (MDS). Reed-Solomon (RS) codes are the MDS codes almost every production system uses, and their correctness argument fits in a paragraph once the simplest case is clear.
+
+### Parity as the Smallest Erasure Code
+
+With `m = 1`, the parity fragment is the bytewise exclusive-or (XOR) of the `k` data fragments. XOR is its own inverse, so if any one fragment is lost, XOR-ing the remaining `k` fragments, parity included, yields the missing one. This is RAID-5 inside one server, HDFS's `XOR-2-1-1024k` policy, and the cross-region layer of Facebook's f4. It cannot extend to two losses: two unknowns and one equation. Tolerating `m` losses requires `m` independent equations over the data, constructed so that any `m` of the `n` fragments can be missing and the remaining equations still determine the data uniquely.
+
+### Polynomials Over a Finite Field
+
+The construction Reed and Solomon published in 1960 treats the `k` data symbols as defining a polynomial of degree at most `k - 1`. Such a polynomial is determined uniquely by its values at any `k` distinct points: two distinct polynomials of degree below `k` can agree on at most `k - 1` points, because their difference is a nonzero polynomial of degree below `k` and has at most `k - 1` roots. In the systematic form, the polynomial is the one passing through the data symbols at points `x1 ... xk`, and the parity symbols are its values at `m` further points. Any `k` surviving symbols are `k` points on the same polynomial, which pins it down; evaluating it at the missing points recovers the lost symbols. That is the entire correctness argument, and it holds for any choice of which `m` symbols are lost.
+
+The arithmetic must be exact and must keep symbols at a fixed size, which rules out integers and real numbers. RS codes compute in a finite field, almost always GF(2^8), the field of 256 elements in which each element is one byte. Addition in GF(2^8) is XOR, so it is cheap and never overflows; multiplication is polynomial multiplication modulo a fixed irreducible polynomial and is implemented with lookup tables or, in Intel's ISA-L library, with vector shuffle instructions that perform 16 or more table lookups per instruction. GF(2^8) supports at most 256 distinct evaluation points, which bounds `n` at roughly 256 fragments per stripe, far above anything used in practice.
+
+### Encoding and Decoding as Matrix Arithmetic
+
+Implementations express the code as a generator matrix `G` with `n` rows and `k` columns. Multiplying `G` by the column of `k` data symbols yields the `n` stored symbols. For a systematic code, the top `k` rows of `G` are the identity matrix, so the first `k` outputs are the data itself, and the bottom `m` rows define the parity. The MDS property is equivalent to a statement about `G`: every square submatrix formed from any `k` of its rows is invertible. Decoding selects the rows corresponding to the `k` surviving fragments, inverts that `k x k` matrix once per erasure pattern, and multiplies the inverse by the surviving symbols. Each byte of a reconstructed fragment is a linear combination of `k` bytes, one from each surviving fragment, so decoding cost scales with `k` times the reconstructed size.
+
+The choice of parity rows matters. A Cauchy matrix guarantees that every square submatrix is invertible, so stacking the identity on top of a Cauchy matrix gives a correct systematic code directly. Simply stacking the identity on top of rows of a Vandermonde matrix does not, in general, preserve the MDS property; correct "Vandermonde" RS implementations, such as the `reed_sol_van` technique in Jerasure, derive the systematic matrix from a full Vandermonde matrix by elementary column operations. This is a known pitfall for teams that write their own coder; the reason to use ISA-L or a library with published test vectors is that a wrong generator matrix encodes without complaint and fails only on the specific erasure patterns whose submatrix is singular.
+
+The encoding is also linear in a way systems exploit: if one data fragment changes from `d` to `d'`, every parity fragment changes by its coefficient times `d XOR d'`. A small update can therefore be applied to parity as a delta, without reading the other data fragments, at the price of reading the old data and the old parity.
+
+:::note[Erasures, not errors]
+An erasure code corrects fragments known to be missing. It does not detect a fragment that is present but wrong: decoding with a silently corrupted input produces a silently corrupted output. Production systems therefore checksum every fragment (HDFS stores CRC checksums per chunk of each block; Ceph's BlueStore checksums every write and verifies on read and deep scrub), and a fragment that fails its checksum is treated as missing. Checksums turn errors into erasures; the code then handles erasures.
 :::
+
+### What the Code Guarantees and What It Does Not
+
+An RS(`k`, `m`) stripe whose fragments occupy `n` distinct failure domains guarantees that the data survives the simultaneous loss of any `m` of those domains, and that it can be reconstructed bit-exactly from any `k` checksummed fragments. It does not guarantee availability while fragments are missing: reads still succeed, but each one costs `k` fragment fetches and a decode. It does not order or isolate concurrent writes to the same stripe; that is the job of the storage system's write path. It does not protect against deletion, overwrite by a buggy client, or ransomware, which are logical failures that every fragment faithfully records, as covered in [Backup, PITR, and Restore](/distributed-systems/en/resilience/multi-region-dr/backup-pitr-restore/). And it says nothing about failures beyond `m` within one stripe, which is why the real durability number depends on repair speed and on how failures correlate, not on the code alone.
+
+## Stripes, Cells, and Placement
+
+A storage system does not encode whole files as one stripe. It divides data into cells of a fixed size, groups `k` consecutive data cells with their `m` parity cells into a stripe, and lays successive stripes across the same set of `n` storage targets. In HDFS, the `n` targets form a block group: one internal block per DataNode, each accumulating one cell per stripe. The cell size is part of the policy name; all built-in HDFS policies use 1 MB cells (`RS-6-3-1024k`). In Ceph, an object in an erasure-coded pool is split into `k` data chunks plus `m` coding chunks stored as shards on the `k + m` OSDs (object storage daemons) of its placement group, with a configurable stripe unit (4 KB by default in the current documentation).
+
+```mermaid
+block-beta
+    columns 9
+    DN1["DN1"] DN2["DN2"] DN3["DN3"] DN4["DN4"] DN5["DN5"] DN6["DN6"] DN7["DN7"] DN8["DN8"] DN9["DN9"]
+    a1["cell 0"] a2["cell 1"] a3["cell 2"] a4["cell 3"] a5["cell 4"] a6["cell 5"] ap1["parity"] ap2["parity"] ap3["parity"]
+    b1["cell 6"] b2["cell 7"] b3["cell 8"] b4["cell 9"] b5["cell 10"] b6["cell 11"] bp1["parity"] bp2["parity"] bp3["parity"]
+    c1["cell 12"] c2["cell 13"] c3["cell 14"] c4["cell 15"] c5["cell 16"] c6["cell 17"] cp1["parity"] cp2["parity"] cp3["parity"]
+```
+*Striped layout of one HDFS block group under RS-6-3-1024k. Each column is one internal block on one DataNode; each row is one stripe of six 1 MB data cells and three parity cells.*
+
+Reading the diagram column by column shows why striping changes locality. Consecutive megabytes of a file live on consecutive DataNodes, so a sequential reader pulls from six machines in parallel, which is good for throughput, but no single machine holds a contiguous range of the file, which defeats the data-local scheduling that MapReduce-style jobs relied on under replication. Reading row by row shows the unit of protection: each stripe is encoded independently, so the loss of DN3 costs one cell in every row, and reconstruction must run once per stripe. HDFS documents the consequence directly: because striped files are spread across racks, most reads and writes are off-rack, and network bisection bandwidth becomes a first-order design input.
+
+Placement is where the guarantee is won or lost. Each of the `n` fragments of a stripe must sit in a separate failure domain at the level the operator wants to survive: host, rack, or availability zone. HDFS states the rack requirement as a formula: for rack fault tolerance, each rack should hold no more fragments than there are parity fragments, which needs at least `ceil((k + m) / m)` racks, 3 for RS(6,3), with 9 or more recommended so that planned and unplanned outages can overlap. Below that, HDFS falls back to spreading fragments across nodes, preserving node-level but not rack-level tolerance. Ceph expresses placement through the CRUSH map and the profile's `crush-failure-domain` (default `host`) and notes that most EC deployments need at least `k + m` failure domains, with operational advantages at `k + m + 1`, so that a failed domain's fragments have somewhere to be rebuilt.
+
+### The Write Path: Full Stripes, Partial Writes, and the Write Hole
+
+Encoding is cheapest when the writer holds a full stripe. HDFS encodes on the client: the striped output stream buffers `k` cells, computes parity, and writes all `n` cells to the `n` DataNodes of the block group in parallel. The client therefore sends 1.5 bytes over the network per logical byte under RS(6,3), against 3 bytes through a replication pipeline, but its CPU now does the encoding, and each block group requires `n` healthy DataNodes at write time. Ceph encodes on the primary OSD of the placement group, which receives the full object write and fans the shards out.
+
+Partial writes are where erasure coding becomes expensive and subtle. Overwriting one 4 KB range inside a stripe requires updating every parity fragment, either by reading the rest of the stripe and re-encoding, or by reading the old data and old parity and applying the delta. Either way a small write becomes several reads and `m + 1` writes. Worse, the data cell and the parity cells live on different machines, and a crash after some but not all of them are updated leaves a stripe whose parity no longer matches its data: the write hole, a term inherited from RAID. A later reconstruction from that stripe produces garbage. Systems close the hole by never overwriting (HDFS forbids it; EC files are write-once, and `append` and `truncate` throw unless append uses the `NEW_BLOCK` flag) or by journaling the update so it can be rolled forward or back as a unit. Ceph allows partial overwrites only when `allow_ec_overwrites` is set, which relies on BlueStore, and records enough information in the placement-group log to roll back an incompletely applied update. Since the Tentacle release, Ceph also offers `allow_ec_optimizations` (FastEC), which serves small reads from the relevant shards and avoids rewriting the full stripe on small writes.
+
+Durability primitives also change shape. HDFS documents that `hflush` and `hsync` are no-ops on striped output streams: a writer that needs a durable point mid-file must write that file with replication. A database WAL or a message log that calls `fsync` per commit therefore cannot live in an EC directory; this is one of several reasons logs stay replicated, as discussed in [Kafka Architecture](/distributed-systems/en/communication/async-messaging/kafka-architecture/).
+
+### The Read Path: Normal and Degraded Reads
+
+A normal read of a systematic code is a scatter-gather: fetch the needed data cells from their nodes and concatenate. A degraded read, when a needed cell's node is down or slow, must fetch `k` cells of the same stripe from `k` other nodes and decode.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant N1 as DN1 (down)
+    participant N2 as DN2
+    participant N3 as DN3 to DN6
+    participant P as DN7 (parity)
+    C->>N1: Read cell 0 (1 MB)
+    Note over C,N1: Timeout or connection refused
+    par Fetch k = 6 surviving cells of the stripe
+        C->>N2: Read cell 1
+        C->>N3: Read cells 2 to 5
+        C->>P: Read parity 1
+    end
+    N2-->>C: 1 MB
+    N3-->>C: 4 MB
+    P-->>C: 1 MB
+    C->>C: Invert 6x6 submatrix, decode cell 0
+    Note over C: 6 MB fetched and decoded to return 1 MB
+```
+*Degraded read of one cell under RS(6,3). Latency is the detection delay plus the slowest of six fetches plus decode time.*
+
+The note after step 1 is the first cost: the client must learn that DN1 is unavailable, and a timeout-based discovery can dwarf the rest of the read. Steps 2 to 8 multiply bytes read by `k` and make latency the maximum of `k` parallel fetches, an order statistic that grows with `k` exactly as described in the tail-latency analysis of [Leaderless Replication](/distributed-systems/en/data-management/replication/leaderless-replication/). If each fetch is independently slow with probability 1% (an illustrative figure), a six-way degraded read meets at least one slow fetch with probability `1 - 0.99^6`, about 5.9%. Under replication the same failure costs one redirected read to another copy. Some clients read `k` cells speculatively from more than `k` nodes and decode from the first `k` to answer, which trades extra bandwidth for lower tail latency in the manner of [hedged requests](/distributed-systems/en/resilience/protection-patterns/hedged-requests/).
+
+### Small Objects and Padding
+
+Fixed-size cells assume objects large enough to fill a stripe. A file smaller than one stripe still needs full parity: in HDFS, parity blocks are as large as the largest data block of the group, so a 100 KB file under RS-6-3-1024k stores one 100 KB data block and three 100 KB parity blocks, 4x its size. A 3 MB file stores three 1 MB cells and three 1 MB parity cells, 2x. Only files that fill stripes reach 1.5x. Setting the overhead `(s + 3 min(s, 1 MB)) / s` equal to 3 shows that files below 1.5 MB use as much raw space under RS(6,3) as under 3x replication, and smaller ones use more, while also costing more metadata per byte. Ceph warns similarly that CephFS and RGW workloads with many very small files see considerable additional space amplification in EC pools, because each shard is rounded up to the allocation unit.
+
+:::caution[Erasure coding small files can cost more than replicating them]
+Before moving a directory or bucket to an EC policy, compute the size distribution of what is in it. A cold archive of multi-gigabyte files reaches the nominal overhead; a directory of small log files or thumbnails can exceed 3x. Pack small objects into large containers first (as Haystack-style blob stores and HDFS archive formats do), or keep them in a replicated pool and erasure-code only objects above a size threshold.
+:::
+
+## Repair: Where Erasure Coding Pays Its Bill
+
+Every storage system loses fragments continuously: disks fail, hosts are replaced, racks lose power. A replicated system repairs a lost copy by reading one surviving copy and writing it elsewhere: repair traffic equals lost data. An RS-coded system must read `k` fragments for every fragment it rebuilds, and it must do so across the network because the `k` fragments are by construction on `k` different machines. Repair traffic is `k` times the lost data, and it lands on the network fabric between racks.
+
+### Repair Traffic Is k Times the Lost Data
+
+The cost is measurable at scale. Rashmi and colleagues studied Facebook's data-warehouse cluster, which stored data under RS with `k = 10, m = 4` at 1.4x overhead, over measurement periods in early 2013. They reported a median of more than 50 machine-unavailability events per day (machines unavailable for more than 15 minutes), a median of more than 180 TB per day transferred through top-of-rack switches for RS-coded recovery, and that about 98% of stripes with missing blocks had exactly one block missing. The last figure is the key to every improvement that followed: the common case is a single lost fragment, and plain RS repairs it with the same `k`-fragment read it would need for the worst case.
+
+Repair cost is not only bandwidth. Repair reads compete with foreground reads on the same disks, decoding consumes CPU on the reconstructing node, and the time a stripe spends degraded is the time during which further failures can push it toward data loss. Longer repair windows directly reduce durability, a feedback that the worked example below quantifies.
+
+### Locally Repairable Codes
+
+A locally repairable code (LRC) adds a small number of parity fragments computed over subsets of the data, so that a single lost fragment can be rebuilt from its local group alone. Microsoft's Azure Storage paper (Huang et al., USENIX ATC 2012) describes LRC(12,2,2): 12 data fragments in two local groups of six, one local parity per group, and two global parities over all 12, for 16 fragments and 1.33x overhead.
+
+```mermaid
+flowchart TD
+    subgraph GX["Local group X"]
+        X1["d1"] & X2["d2"] & X3["d3"] & X4["d4"] & X5["d5"] & X6["d6"] --> PX["px = local parity"]
+    end
+    subgraph GY["Local group Y"]
+        Y1["d7"] & Y2["d8"] & Y3["d9"] & Y4["d10"] & Y5["d11"] & Y6["d12"] --> PY["py = local parity"]
+    end
+    GX --> G["Global parities g1, g2 over d1 ... d12"]
+    GY --> G
+```
+*LRC(12,2,2): a lost fragment in group X is rebuilt from the other five data fragments and px, six reads instead of twelve.*
+
+The diagram shows the two repair paths. A single failure in group X, the 98% case, reads six fragments, half of what RS(12,4) at the same 1.33x overhead would read. Multiple failures fall back to the global parities and behave like a conventional RS decode. The price is that LRC is not MDS: with 4 parities it tolerates any 3 failures, and the authors report it can decode about 86% of 4-failure patterns, where RS(12,4) decodes all of them. The authors' argument, and Azure's choice, is that the lost fraction of 4-failure patterns matters less than halving the repair traffic of single failures, because faster repair shortens the window in which a fourth failure could matter. Facebook's HDFS-Xorbas (Sathiamoorthy et al., VLDB 2013) made the same trade against RS(10,4): an LRC with 16 fragments for 10 data fragments, about 14% more storage, and roughly half the repair disk I/O and network traffic. Ceph ships an `lrc` plugin that builds layered local codes from a profile.
+
+### Regenerating and Piggybacked Codes
+
+A second family attacks the `k`-fold read without adding fragments. Regenerating codes, introduced by Dimakis and colleagues, show that a lost fragment can be rebuilt by downloading a fraction of each of more than `k` surviving fragments, with total traffic far below one full fragment times `k`. Practical constructions such as Clay codes (Vajha et al., USENIX FAST 2018, shipped as Ceph's `clay` plugin) remain MDS at the same overhead as RS while reducing repair bandwidth and disk reads, at the cost of splitting each fragment into many sub-chunks and reading them in a scattered pattern that suits SSDs better than HDDs. Rashmi's Hitchhiker code applies a related "piggybacking" idea on top of RS for the Facebook warehouse. Neither family is the default anywhere at large scale that is publicly documented; RS and LRC dominate because their read patterns are sequential and their implementations are mature.
+
+### Repair Scheduling: Wait, Prioritize, Throttle
+
+How a system schedules repair matters as much as which code it uses. Most unavailability is transient: a reboot, a kernel upgrade, a network blip. Ford and colleagues, analyzing Google's storage fleet (OSDI 2010), found that most node unavailability is short-lived and that systems should wait before treating a fragment as lost; the same paper showed that failures arrive in correlated bursts that independence-based models badly underestimate. Ceph waits `mon_osd_down_out_interval`, 10 minutes by default, before marking a down OSD `out` and starting to rebuild its data elsewhere. HDFS similarly waits for its heartbeat-based dead-node detection before scheduling reconstruction.
+
+Once repair starts, stripes are not equal. A stripe missing three fragments under RS(6,3) is one failure from loss; a stripe missing one fragment has three failures of margin. Repairing the most-degraded stripes first converts a long overall repair window into a short window for the stripes that matter. Finally, repair must be throttled so it does not consume the bandwidth foreground traffic needs: Ceph limits concurrent backfills and recovery operations per OSD (`osd_max_backfills`, `osd_recovery_max_active`) and, under the mClock scheduler, allocates I/O shares between client and recovery work; HDFS limits reconstruction threads per DataNode (`dfs.datanode.ec.reconstruction.threads`, default 8) and weights EC tasks against replication tasks through `dfs.datanode.ec.reconstruction.xmits.weight`.
+
+:::tip[Repair throughput is a durability parameter]
+Operators tend to tune recovery throttles for foreground latency and forget that the same knob sets the length of the vulnerability window. Size repair bandwidth explicitly: lost data per failure, times `k`, divided by the repair throughput the fabric can spare, gives the window. If that window is hours for a single disk under a wide code, either the code is too wide for the network, or the network needs reserved capacity for repair.
+:::
+
+## Worked Example: Durability per Byte on the Same 2,000 Disks
+
+Assume a cluster of 100 hosts with 20 disks each, 2,000 disks in total, each holding 12 TB of fragments, 24 PB raw. Assume an annualized disk failure rate of 2% with independent failures, repair that begins 10 minutes after a failure, and an aggregate repair read throughput of 2 GB/s that the cluster can spare without hurting foreground traffic. Fragments are 256 MB and placed uniformly at random across disks in distinct hosts. All of these numbers are illustrative; the shape of the result, not its absolute values, is the point.
+
+**Capacity.** The same 24 PB of raw disk stores 8.0 PB of logical data at 3x, 16.0 PB under RS(6,3) at 1.5x, 17.1 PB under RS(10,4) at 1.4x, and 18.0 PB under LRC(12,2,2) at 1.33x. Erasure coding doubles the logical capacity of the hardware, or halves the hardware for the same data.
+
+**Repair window.** One failed disk holds 12 TB of fragments. Replication reads 12 TB to rebuild it, about 1.7 hours at 2 GB/s. RS(6,3) reads six fragments per lost fragment, 72 TB, about 10 hours. RS(10,4) reads 120 TB, about 16.7 hours. LRC(12,2,2) repairs single failures from its local group of six, 72 TB, about 10 hours. Adding the 10-minute detection delay gives windows `T` of 1.8, 10.2, 16.8, and 10.2 hours. Erasure coding has stretched the vulnerability window by six to nine times.
+
+**Probability of data loss.** Data is lost when, somewhere in the cluster, `m + 1` disks holding fragments of the same stripe fail within overlapping repair windows. With per-disk failure rate `lambda = 0.02 / 8760` per hour and `D = 2000` disks, the standard Markov approximation for the mean time until `m + 1` overlapping failures anywhere is `MTTDL = (1/T)^m / (lambda^(m+1) x D(D-1)...(D-m))`. For 3x (`m = 2`) that is about 357 years; for RS(6,3) and LRC (`m = 3`) about 250 years; for RS(10,4) (`m = 4`) about 720 years. Not every set of `m + 1` failed disks shares a stripe, so each figure is multiplied by the probability that some stripe has all its failed fragments on exactly those disks. With 31 million replicated objects, a random set of 3 disks is fully covered by some object's replica set with probability about 2.3%; for RS(6,3) with 10 million stripes, a random set of 4 disks lies inside some stripe with probability about 0.2%; for RS(10,4), 5 disks inside one of 6.7 million stripes, about 0.005%. For LRC, 1.6% of 4-disk sets lie inside a stripe, and only the roughly 14% of 4-failure patterns that LRC cannot decode lose data.
+
+Combining the two factors gives annual probabilities of losing any data of about `6.5e-5` for 3x, `7.9e-6` for RS(6,3), about `9e-6` for LRC(12,2,2), and `7.0e-8` for RS(10,4).
+
+```mermaid
+xychart-beta
+    title "Annual probability of any data loss, -log10 (illustrative model)"
+    x-axis ["3x replication", "RS(6,3)", "LRC(12,2,2)", "RS(10,4)"]
+    y-axis "Nines of annual durability for the cluster" 0 --> 8
+    bar [4.2, 5.1, 5.0, 7.2]
+```
+*Same 2,000 disks, independent failures, repair windows from the repair-traffic calculation above. Higher is better. Logical capacity is 8.0, 16.0, 18.0, and 17.1 PB respectively.*
+
+The chart contradicts the intuition that cheaper storage must be less durable. RS(6,3) stores twice the logical data of 3x on the same disks and is still about eight times less likely to lose any of it, even though its repair window is almost six times longer; the extra tolerated failure is worth more than the longer window costs. RS(10,4) gains three orders of magnitude over 3x. LRC lands next to RS(6,3) with 12% more logical capacity, because it pays for its local repair with the 4-failure patterns it cannot decode.
+
+Three caveats keep the model honest. First, it assumes independence; real failures correlate through shared power, firmware, batches of drives, and racks, and Ford et al. showed that correlated bursts dominate actual loss. The defense is placement: a stripe whose `n` fragments span `n` racks survives `m` whole-rack failures, while one that packs two fragments per rack does not. Second, prioritized repair shortens the effective window for multiply degraded stripes well below `T`, so all codes do better than the model and wide codes benefit most. Third, the 3x figure depends heavily on placement: random replica placement maximizes the number of disk triples that hold some object, which is the copyset effect discussed for virtual nodes in [Consistent Hashing](/distributed-systems/en/data-management/data-partitioning/consistent-hashing/). Restricting placement to fewer replica sets lowers the frequency of loss events at the price of losing more data in each one.
+
+## Production Implementations and Configuration
+
+The systems that use erasure coding differ in where they encode, what they allow after encoding, and how far apart they place fragments.
+
+**HDFS** (Hadoop 3.0 and later) applies EC per directory through policies. Five built-in policies exist: `RS-3-2-1024k`, `RS-6-3-1024k`, `RS-10-4-1024k`, `RS-LEGACY-6-3-1024k`, and `XOR-2-1-1024k`; only the system default, `RS-6-3-1024k`, is enabled by default, and a directory can be forced back to `REPLICATION` inside an EC tree. Encoding happens on the client with the native ISA-L coder when the cluster is built with it. A policy needs at least as many DataNodes as its stripe width, 9 for RS(6,3), and `hdfs ec -verifyClusterSetup` checks whether the cluster can support the enabled policies. Files are write-once; `hflush` and `hsync` do not provide durability on EC files.
+
+**Ceph** applies EC per pool through an erasure-code profile. The default profile in current releases is `k=2 m=2` with the `isa` plugin and `crush-failure-domain=host`; the Jerasure library is documented as no longer maintained, and ISA-L is preferred for new pools. Other plugins provide LRC, SHEC, and Clay codes. Since Octopus, an EC placement group can recover as long as `k` shards exist, and the documentation recommends `min_size` of `k + 1` or greater. RBD images and CephFS file systems keep metadata in a replicated pool and data in the EC pool. The documentation recommends starting from `4+2` or `6+3`, discourages `k` above 8 and `m = 1` for production data, and warns that EC is not a free lunch for HDD clusters during recovery and backfill.
+
+**Facebook f4** (Muralidhar et al., OSDI 2014) stores warm BLOBs with RS(10,4) inside a data center and pairs each volume with a buddy volume in another region, storing the XOR of the two in a third region. Each logical byte is stored once at 1.4x in its own region, and its half share of the XOR volume in the third region adds another 0.7x, for an effective replication factor of 2.1, against 3.6 for the replicated Haystack system (three copies on RAID-6). A whole-region loss is survived, but recovering from it requires cross-region reads, which is acceptable only because the data is warm.
+
+**Azure Storage** uses LRC(12,2,2) for sealed extents: data is first written with replication to an append-only extent, and only after the extent is sealed and immutable is it erasure-coded in the background. **Backblaze Vaults** split each file into 17 data and 3 parity shards across 20 Storage Pods. Amazon S3 publishes an eleven-nines durability design target but does not document its coding scheme, so it is not a usable reference for parameters.
+
+The pattern across these systems is the same: new or mutable data is replicated, and data is erasure-coded once it is immutable and large, either by writing it as full stripes from the start (HDFS, f4, Backblaze) or by converting it in the background (Azure).
+
+### Comparing the Schemes
+
+| Scheme | Raw bytes per logical byte | Failures tolerated per stripe | Reads to repair one fragment | Small write | Degraded read | When to prefer |
+|---|---|---|---|---|---|---|
+| 3x replication | 3.0 | Any 2 | 1 | 3 writes, no reads | Read another copy | Hot, mutable, latency-sensitive data; logs and databases with `fsync` per commit; small objects |
+| RS(6,3) | 1.5 | Any 3 | 6 | Read old data and parity, write 4 | 6 fetches and decode | General-purpose immutable data with 9 or more failure domains |
+| RS(10,4) | 1.4 | Any 4 | 10 | Read old data and parity, write 5 | 10 fetches and decode | Large cold datasets with ample cross-rack bandwidth and 14 or more domains |
+| LRC(12,2,2) | 1.33 | Any 3, about 86% of 4 | 6 for one failure | As RS, plus local parity | 6 fetches for one failure | Very large fleets where single-fragment repair traffic dominates network cost |
+| Geo XOR over RS (f4) | 2.1 | Region loss plus in-region RS | Cross-region for region loss | Not supported (immutable) | In-region as RS | Warm, immutable blobs that must survive a region at below 3x cost |
+
+### Parameters That Matter
+
+| Parameter | Effect | Tuning guidance |
+|---|---|---|
+| `k` (data fragments) | Overhead `(k+m)/k` falls as `k` grows; repair reads and degraded-read fan-out grow linearly with `k` | Grow `k` only while cross-rack bandwidth supports `k`-fold repair; Ceph discourages `k` above 8 |
+| `m` (parity fragments) | Each extra parity adds one tolerated failure and one write per stripe | `m = 1` invites loss during maintenance; 3 or 4 for large fleets |
+| Cell or stripe unit size | Granularity of encoding and of padding for small objects | Large (1 MB in HDFS) for sequential workloads; Ceph recommends at least 16K with FastEC |
+| Failure domain | Level at which fragments are separated | At least `k + m` domains, ideally `k + m + 1` so rebuilds have a target |
+| `min_size` (Ceph) | Number of shards required to accept writes | At least `k + 1`; `k` accepts writes with no redundancy |
+| Repair delay and throttle | Trade transient-failure churn and foreground latency against the vulnerability window | Measure the resulting repair window, not only client latency |
+
+The following commands set up a Ceph EC pool and an HDFS EC directory; the comments mark the settings that decide durability.
+
+```shell
+# Ceph: 8+3 profile, one shard per host; needs at least 11 hosts, 12 to rebuild in place
+ceph osd erasure-code-profile set ec-8-3 k=8 m=3 plugin=isa crush-failure-domain=host
+ceph osd pool create objects-ec erasure ec-8-3
+ceph osd pool get objects-ec min_size            # expect k+1 = 9, never 8
+ceph osd pool set objects-ec allow_ec_overwrites true   # only if RBD or CephFS data lives here
+# HDFS: enable RS(10,4), confirm the cluster has enough DataNodes and racks, apply it
+hdfs ec -enablePolicy -policy RS-10-4-1024k
+hdfs ec -verifyClusterSetup -policy RS-10-4-1024k
+hdfs ec -setPolicy -path /warehouse/cold -policy RS-10-4-1024k
+# Existing files keep their old layout; only new files are striped
+```
+
+The last comment is the operational trap in HDFS: setting a policy on a directory affects files written afterward. Converting existing data means rewriting it, for example with `distcp` into the EC directory, which is a large, bandwidth-heavy job that must itself be throttled.
+
+## Failure Modes and How They Present
+
+Erasure-coded storage rarely fails by losing data outright. It fails by repair consuming the cluster, by accepting writes it cannot protect, by placement silently weaker than its parameters, and by producing wrong bytes in code paths that run rarely.
+
+### Repair Storm After a Host or Rack Loss
+
+Trigger: a host with many disks, or a whole rack, fails under a wide code. A 20-disk host holding 240 TB of RS(10,4) fragments needs 2.4 PB of reads to rebuild. Symptoms: foreground read and write latency rise across the whole cluster, not only for data on the failed host, because every surviving node is a repair source; top-of-rack and spine links saturate. Detection: recovery and backfill throughput (Ceph `ceph status` recovery rates and the count of degraded and undersized placement groups; HDFS pending reconstruction and low-redundancy block counts on the NameNode), cross-rack link utilization, and client latency percentiles plotted together. Mitigation: throttle repair, but not to the point where the window becomes unacceptable; prioritize the most-degraded stripes; for planned maintenance, set flags that prevent marking OSDs out (Ceph `noout`) so a rebooting host does not trigger a full rebuild. Recovery: the storm ends when redundancy is restored; the lasting fix is reserving fabric capacity for repair or choosing a narrower code.
+
+### Writes Accepted With No Redundancy
+
+Trigger: a Ceph EC pool whose `min_size` equals `k`, or a system configured to keep writing while degraded, loses `m` failure domains. Writes continue to be acknowledged with exactly `k` shards, which is no redundancy at all. Any further loss before recovery destroys acknowledged writes.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Clients
+    participant PG as EC 4+2 placement group
+    participant H5 as Host 5
+    participant H6 as Host 6
+    participant H1 as Host 1
+    Note over PG: min_size set to k = 4 to "stay available"
+    H5->>PG: Host 5 down (maintenance overran)
+    H6->>PG: Host 6 down (power supply)
+    Note over PG: 4 of 6 shards remain, zero redundancy
+    C->>PG: Writes keep arriving
+    PG-->>C: Acknowledged with only 4 shards
+    rect rgb(70, 40, 40)
+    H1->>PG: Host 1 disk fails before recovery completes
+    Note over PG,H1: 3 shards remain for objects written in steps 3-4
+    PG-->>C: Those objects are unrecoverable
+    end
+    H5->>PG: Host 5 returns, but its shards predate the writes
+```
+*Hypothetical timeline of data loss with min_size equal to k. With min_size k+1, the writes in step 3 would block instead of being acknowledged in step 4.*
+
+The failure is subtle because the system looked healthy from outside until step 6: it stayed available, as configured. Step 7 shows why the returning host does not help: its shards are stale for every object written while it was down, so for those objects only three current shards exist. With `min_size = k + 1`, the placement group would have stopped accepting writes at step 3 instead of acknowledging them, an availability incident instead of a durability one. Detection: alert on any placement group in an `undersized` state with exactly `k` shards, and audit `min_size` across pools as part of configuration review.
+
+:::danger[min_size equal to k trades durability for availability without saying so]
+An EC pool with `min_size = k` acknowledges writes that a single further failure will destroy. The Ceph documentation recommends `min_size` of `k + 1` or greater to prevent loss of writes and loss of data. Lowering it temporarily to bring a placement group back online is a recovery action that must be reverted as soon as recovery completes, not a steady-state setting.
+:::
+
+### Placement Narrower Than the Stripe
+
+Trigger: a code wider than the number of failure domains, for example RS(10,4) on a cluster with 7 racks, or hosts added to a few racks unevenly. The system places two or more fragments per rack, so a single rack loss costs two fragments of many stripes and RS(10,4) behaves as if it tolerated two racks, not four. Symptoms: none until a rack fails, then far more stripes than expected become critically degraded. Detection: compare the code width with the topology (`hdfs ec -verifyClusterSetup`; Ceph CRUSH rule tests and `ceph osd tree`), and track per-stripe fragment distribution by failure domain where the system exposes it. Mitigation: choose `k + m` no larger than the number of failure domains, keep racks similar in size, and re-verify after every topology change.
+
+### Silent Corruption Through Reconstruction
+
+Trigger: a bug in a reconstruction path, an unchecksummed fragment, or a stripe left inconsistent by the write hole. Reconstruction faithfully combines its inputs and writes a fragment that is wrong, and the system then treats it as healthy. Symptoms: a later read, usually also degraded, returns corrupt data; checksums computed from the reconstructed bytes match because they were computed after the error. Detection: end-to-end checksums stored with the object by the application, periodic deep scrubs that re-verify fragments against their checksums (Ceph's deep scrub runs per placement group, weekly by default via `osd_deep_scrub_interval`), and in HDFS the option `dfs.datanode.ec.reconstruction.validation`, off by default, which makes the DataNode verify that a reconstruction produced correct output and fail the task otherwise. Mitigation: enable validation where the CPU cost is acceptable, keep application-level checksums for data that matters, and restore from backup when a corrupt object is found. Reconstruction runs only on failure, so it is exercised less than the normal write path; it deserves more verification, not less.
+
+### Degraded-Read Tail Latency and Hot Fragments
+
+Trigger: a node holding fragments of popular objects is slow or down, so every read of those objects becomes a `k`-way fetch and decode. Symptoms: p99 read latency jumps for a subset of objects; CPU on clients or gateways rises from decoding; surviving nodes holding the same stripes see amplified read load. Detection: degraded-read counters (HDFS client metrics for reconstruction reads; Ceph per-pool degraded object counts) correlated with latency percentiles. Mitigation: cache hot objects in a replicated tier, prefer fast failure detection over long read timeouts, and keep frequently read data out of wide codes entirely.
+
+### Summary of Failure Signatures
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Repair storm | Cluster-wide latency after a host or rack loss | Recovery throughput, degraded PG or low-redundancy block counts, cross-rack utilization | Throttle with a bounded window, prioritize degraded stripes, `noout` for maintenance |
+| Writes at zero redundancy | Data loss after an outage that "stayed available" | PGs undersized at exactly `k` shards; `min_size` audit | `min_size` of `k + 1` or more |
+| Narrow placement | Rack loss degrades far more stripes than expected | Code width vs. failure-domain count | `k + m` at most the number of domains, balanced racks |
+| Reconstruction corruption | Corrupt reads after a repair | Deep scrub errors, application checksums, reconstruction validation failures | Validation on, end-to-end checksums, backups |
+| Degraded-read tail | p99 spikes for some objects | Degraded-read counters vs. latency | Replicated cache tier, fast failure detection |
+
+## Choosing Between Copies and Codes
+
+Use erasure coding when data is large, immutable or append-and-seal, read far more often than written, and stored at a scale where raw capacity is a dominant cost: object stores, data lakes, archives, backups, warm media. It needs enough failure domains for the full stripe width, `k + m` at a minimum, and enough cross-rack bandwidth to rebuild a failed host's data `k` times over within the window the durability target allows. When single-fragment repair traffic is the dominant network cost, an LRC is worth its small capacity premium. When data must survive a region loss at less than three full copies, a geo layer like f4's XOR across regions applies, with the understanding that region-loss recovery will be slow and expensive.
+
+Do not erasure-code data that is updated in place in small pieces, such as database pages, block devices with random writes, or metadata, unless the system has explicit partial-write support like Ceph's overwrites and FastEC and the workload has been measured on it. Do not erasure-code logs that require a durable flush per commit: WALs, consensus logs such as those of [Raft](/distributed-systems/en/coordination/consensus-algorithms/raft/), and message logs stay replicated, and systems such as Kafka with tiered storage achieve erasure-coded cost only by shipping sealed segments to an object store that codes them. Do not erasure-code small objects without packing them. Do not choose a code wider than the topology, and do not choose a wide code on a network that cannot absorb `k`-fold repair; durability is lost in the repair window, and a narrower code with a short window can be more durable than a wide code with a long one. And do not count erasure coding as a backup: it protects against device loss and does nothing against deletion or corruption by the application.
+
+Several neighboring ideas are commonly confused with this one. RAID applies the same codes inside one server, so its failure domain is the server, and losing the server loses the array. Replication in the consistency sense, keeping copies agreed on order and content, is a separate problem; an erasure-coded system still needs a coordinator or consensus for its metadata, and HDFS keeps its NameNode metadata replicated. Anti-entropy repair, covered in [Anti-Entropy and Merkle Trees](/distributed-systems/en/data-management/replication/anti-entropy-merkle/), reconciles replicas that diverged by missing writes; erasure-coded repair rebuilds fragments that were lost. And error-correcting codes in network links and memory correct errors at unknown positions; storage erasure codes rely on checksums to locate the damage first. How the availability and durability numbers of a design combine into recovery objectives is covered in [Availability Math, RPO, and RTO](/distributed-systems/en/resilience/multi-region-dr/availability-math-rpo-rto/).
+
+## Further Reading
+
+- Irving S. Reed and Gustave Solomon, *Polynomial Codes over Certain Finite Fields*, Journal of the Society for Industrial and Applied Mathematics, 1960.
+- Cheng Huang, Huseyin Simitci, Yikang Xu, Aaron Ogus, Brad Calder, Parikshit Gopalan, Jin Li, and Sergey Yekhanin, *Erasure Coding in Windows Azure Storage*, USENIX ATC, 2012.
+- Maheswaran Sathiamoorthy, Megasthenis Asteris, Dimitris Papailiopoulos, Alexandros G. Dimakis, Ramkumar Vadali, Scott Chen, and Dhruba Borthakur, *XORing Elephants: Novel Erasure Codes for Big Data*, PVLDB, 2013.
+- K. V. Rashmi, Nihar B. Shah, Dikang Gu, Hairong Kuang, Dhruba Borthakur, and Kannan Ramchandran, *A Solution to the Network Challenges of Data Recovery in Erasure-coded Distributed Storage Systems: A Study on the Facebook Warehouse Cluster*, USENIX HotStorage, 2013.
+- Daniel Ford, François Labelle, Florentina I. Popovici, Murray Stokely, Van-Anh Truong, Luiz Barroso, Carrie Grimes, and Sean Quinlan, *Availability in Globally Distributed Storage Systems*, USENIX OSDI, 2010.
+- Subramanian Muralidhar et al., *f4: Facebook's Warm BLOB Storage System*, USENIX OSDI, 2014.
