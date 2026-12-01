@@ -1,5 +1,332 @@
 ---
 title: "Columnar Storage: Advantages in Analytical Queries"
-sidebar:
-  order: 5
+description: How column-major layout, encodings, zone maps, and vectorized execution cut analytical scans by orders of magnitude, and why single-row writes pay for it.
+lastUpdated: 2026-12-01
 ---
+
+A columnar layout stores all values of one column contiguously, then the next column, instead of storing each row's fields next to each other. An analytical query that aggregates three columns of a 60-column table then reads roughly three sixtieths of the bytes a row-oriented layout would read, and the bytes it does read are values of one type, often sorted or repetitive, which compress several times better than mixed rows. Data warehouses (Snowflake, BigQuery, Redshift), analytical databases (ClickHouse, Vertica, DuckDB), real-time OLAP engines (Druid, Pinot), and the file formats that data lakes are built from (Parquet, ORC) are all column stores, because the queries they serve scan millions to billions of rows and touch a handful of columns.
+
+The core trade-off is scan efficiency against row-level access. Reading, inserting, updating, or deleting one complete row touches every column, and in a compressed columnar file each column is a separately encoded stream that cannot be modified in place. A row store such as a B-tree, described in [LSM-Tree vs. B-Tree](/distributed-systems/en/data-management/storage-engines/lsm-tree-vs-b-tree/), fetches a row with a few page reads and updates it in place; a column store fetching the same row reconstructs it from one page per column and handles an update by writing new files and marking the old row deleted. Column stores therefore buy two to three orders of magnitude less I/O on scans with batch ingestion, background merging, and point lookups that are one or more orders of magnitude slower than in a row store.
+
+What columnar storage guarantees is narrow and precise: the logical content of a table is preserved exactly, every column of a row is recoverable from the same position in each column, and a reader that skips data based on metadata skips only data that cannot match. It does not guarantee fast lookups by key, cheap updates, low-latency visibility of individual inserts, or transactional semantics; those come from whatever engine or table format sits around the files. This page covers the layout, its encodings, the execution techniques it enables, how systems absorb writes into it, and how it fails in production. Partitioning a table across machines is the subject of [Hash Partitioning](/distributed-systems/en/data-management/data-partitioning/hash-partitioning/) and [Key-Range Partitioning](/distributed-systems/en/data-management/data-partitioning/key-range-partitioning/), and real-time OLAP systems are examined as a case study in [Apache Pinot and Druid](/distributed-systems/en/case-studies/realtime-analytics/apache-pinot-druid/).
+
+## Layouts: Rows, Columns, and the Hybrid in Between
+
+The database literature names three layouts. The N-ary storage model (NSM) is the classic row store: a page holds complete rows, one after another. The decomposition storage model (DSM), proposed by Copeland and Khoshafian in 1985, stores each column as a separate sequence of values. The third, PAX (Partition Attributes Across), proposed by Ailamaki and colleagues in 2001, keeps a page's set of rows the same as NSM but reorganizes the page internally into one minipage per column. Every modern columnar file format is PAX generalized to large units: a file is split into groups of rows, and inside each group the data is stored column by column.
+
+```mermaid
+block-beta
+    columns 1
+    block:NSM
+        columns 3
+        n1["NSM page 1: r1(id,date,country,rev) r2(...) r3(...)"]
+        n2["NSM page 2: r4(...) r5(...) r6(...)"]
+        n3["NSM page 3: r7(...) r8(...) r9(...)"]
+    end
+    block:DSM
+        columns 4
+        d1["DSM id: 1..9"]
+        d2["DSM date: 1..9"]
+        d3["DSM country: 1..9"]
+        d4["DSM rev: 1..9"]
+    end
+    block:PAX
+        columns 2
+        p1["PAX group A rows 1-5: id | date | country | rev"]
+        p2["PAX group B rows 6-9: id | date | country | rev"]
+    end
+```
+*Nine rows of a four-column table in the three layouts: row-major pages (NSM), one sequence per column (DSM), and row groups stored column by column (PAX, the shape of Parquet and ORC).*
+
+The diagram makes the trade-off visible in physical terms. In NSM, a query that needs only `rev` must still read every page, because `rev` is interleaved with the other fields. In DSM, it reads only the `rev` sequence, but reassembling row 7 requires visiting four separate places, which may be four different files. PAX bounds that cost: all columns of row 7 live in the same row group, so reconstruction stays within one unit that is fetched and cached together, while a scan of `rev` still reads only the `rev` portion of each group. The row group is the unit of parallelism, of skipping, and of write buffering, and most of the operational parameters on this page are choices about its size.
+
+### What a Query Actually Reads
+
+Disk and network transfer data in blocks, and CPU caches transfer it in 64-byte lines. A row store reads whole rows into memory, so the bytes moved for a query are the table size times the fraction of rows it touches, regardless of how many columns it uses. A column store moves the sum of the widths of the referenced columns times the fraction of rows touched. For an analytical query that scans most rows and references a few of many columns, the ratio between the two is the ratio of total row width to referenced width, before compression. That ratio is usually 10 to 50 in practice for fact tables with dozens of columns, and it is the first of the three multipliers columnar storage provides; compression and data skipping, described below, are the other two.
+
+```mermaid
+xychart-beta
+    title "Bytes scanned for a full-table query, 60 equal-width columns, 730 GB table"
+    x-axis "Columns referenced" [1, 5, 10, 20, 30, 40, 60]
+    y-axis "GB read, uncompressed" 0 --> 800
+    bar [730, 730, 730, 730, 730, 730, 730]
+    line [12, 61, 122, 243, 365, 487, 730]
+```
+*Illustrative: bars are a row store, which reads the whole table for any column count; the line is a column store, which reads in proportion to the columns referenced. Compression and skipping lower the line further.*
+
+The chart shows where the advantage lives and where it vanishes. At one to five referenced columns the column store reads one to two orders of magnitude less, and at 60 columns it reads the same amount as the row store, plus the cost of stitching rows back together. A `SELECT *` over a whole table, an export, or a query that materializes complete rows gets no I/O benefit from a columnar layout. This is why column stores lean on column-pruning optimizers and why "select only the columns you need" is a performance rule in a warehouse but merely style in an OLTP database.
+
+### Positional Alignment: Reassembling a Row
+
+A column store must be able to say that the 4,812th value in the `country` stream and the 4,812th value in the `rev` stream belong to the same row. Systems achieve this in two ways. C-Store and its descendants use implicit positions: within a row group, every column stores the same rows in the same order, so a row is identified by its ordinal position, and no row identifier is stored at all. Early DSM designs stored an explicit surrogate key next to each value, which doubled the storage for narrow columns and is no longer used for this purpose.
+
+Implicit positions make reconstruction correct as long as one invariant holds: every column chunk in a row group contains exactly the same number of logical values, in the same row order. Writers enforce this by buffering a whole row group in memory and writing all column chunks from the same buffer; readers check that the value counts recorded in the metadata agree. Encodings do not break the invariant because they are applied per column and decode back to the same sequence; a dictionary-encoded or run-length-encoded column still yields one value per row once decoded. Nulls are the one complication, because a null has no value to store. Formats record them separately (a null bitmap, or in Parquet a per-value definition level), so the position of a row is the same across columns even when some columns store fewer physical values.
+
+### Nested Data: Repetition and Definition Levels
+
+Analytical data is often nested: an order contains a list of line items, each with a list of discounts. Storing nested records column by column requires recording, for each leaf value, where it sits in the structure. Google's Dremel paper (Melnik et al., 2010) introduced the scheme Parquet uses. Each leaf column stores, alongside each value, a definition level (how many of the optional or repeated ancestors on the path are actually present, which encodes nulls and empty lists) and a repetition level (at which repeated ancestor this value starts a new element, which encodes list boundaries). Both levels are small integers bounded by the nesting depth, so they are stored with run-length and bit-packing encoding at a cost of a few bits per value. A reader that needs only `line_items.price` reads that one leaf column and its levels, and can still tell which order each price belongs to without touching any other field. ORC solves the same problem differently, with separate length streams for lists and maps and presence streams for nulls, but the effect is the same: nested data keeps column-level I/O.
+
+## Inside a Columnar File: Row Groups, Pages, and the Footer
+
+Parquet and ORC share a structure: a file holds several row groups (ORC calls them stripes), each row group holds one column chunk per column, each column chunk is a sequence of pages (ORC: streams split into compression blocks), and the file ends with a footer containing the schema, the location of every chunk, and statistics. The footer comes last because a writer streams row groups out as they fill and only knows the final offsets at the end.
+
+```mermaid
+flowchart TD
+    F["Parquet file"] --> M1["Magic PAR1, 4 bytes"]
+    F --> RG1["Row group 1"]
+    F --> RG2["Row group 2 ... N"]
+    F --> FT["Footer: FileMetaData"]
+    F --> TL["Footer length, 4 bytes LE, then PAR1"]
+    RG1 --> CC1["Column chunk: date"]
+    RG1 --> CC2["Column chunk: country"]
+    RG1 --> CC3["Column chunk: rev"]
+    CC2 --> DP["Dictionary page"]
+    CC2 --> PG["Data pages: rep levels, def levels, encoded values"]
+    FT --> SC["Schema and row counts"]
+    FT --> ST["Per chunk: offsets, encodings, min, max, null count"]
+    FT --> PI["Optional page index and bloom filter offsets"]
+```
+*Anatomy of a Parquet file. ORC has the same shape with stripes, streams, per-stripe footers, and a row index entry every 10,000 rows by default.*
+
+The walk from the top of the diagram to the bottom is the order a writer produces things, and the walk from bottom-right back up is the order a reader consumes them. The magic bytes `PAR1` bracket the file; the four bytes before the trailing magic give the length of the footer, so a reader can find the footer with one small read from the end of the file and then the footer in a second read (or one larger speculative read of the tail). The footer records, for every column chunk in every row group, its byte offset, size, encodings, and statistics: minimum, maximum, and null count. Those statistics are the first level of data skipping. The optional page index, added to the format later, stores the same statistics per page (the ColumnIndex) and the location of each page (the OffsetIndex), which lets a reader skip within a chunk rather than only whole chunks. Column chunks may also carry a split-block Bloom filter for equality predicates on high-cardinality columns; the filter mechanism itself is covered in [Bloom Filters](/distributed-systems/en/data-management/storage-engines/bloom-filters/).
+
+The format specification recommends large row groups, 512 MB to 1 GB, so that a row group maps to one large sequential read, and 8 KB pages, because a page is the smallest unit that can be decoded and smaller pages make fine-grained reads cheaper. Writers choose differently: the Java reference writer has long defaulted to 128 MB row groups and 1 MB pages, and ORC's Java writer defaults to 64 MiB stripes. Those differences matter only operationally, and the section on parameters below explains how to choose.
+
+### Encodings That Exploit Homogeneity
+
+A column holds values of one type, drawn from one domain, often in a meaningful order. Encodings exploit each of those properties before any general-purpose compressor runs, and they are why a column store routinely achieves compression ratios several times better than the same data compressed row by row.
+
+Dictionary encoding replaces each distinct value with a small integer and stores the distinct values once, in a dictionary page at the start of the chunk. A `country` column with 200 distinct values needs 8 bits per row instead of the string itself. The integers are then bit-packed to the minimum width (`ceil(log2(cardinality))` bits) and run-length encoded where values repeat, which Parquet combines into its RLE and bit-packing hybrid encoding. Dictionaries have a limit: a column with millions of distinct values gains nothing, and the dictionary itself becomes a memory cost for the writer. Parquet writers therefore fall back to plain encoding for the rest of a chunk when the dictionary grows too large, and ORC turns dictionary encoding off when the number of distinct keys exceeds a fraction of non-null rows (`orc.dictionary.key.threshold`, 0.8 by default).
+
+Run-length encoding (RLE) stores a value and a repeat count. It is nearly free on sorted or clustered columns: a `date` column in a table sorted by date contains one run per day per row group. Delta encoding stores differences between consecutive values, which turns monotonically increasing timestamps or identifiers into small numbers that bit-pack into a few bits; Parquet's `DELTA_BINARY_PACKED` encoding works this way, and `DELTA_BYTE_ARRAY` applies the same idea to strings by storing the shared prefix length with the previous value. Frame-of-reference encoding stores each value as an offset from a block minimum. For floating-point data, which defeats most of these, Parquet's `BYTE_STREAM_SPLIT` encoding regroups the bytes of each value into separate streams so that the high-order bytes, which vary little, compress well under the general-purpose codec that follows.
+
+After encoding, pages are compressed with a general-purpose codec, typically Snappy or LZ4 for speed or ZSTD for ratio. The layering is deliberate: lightweight encodings can be decoded at a few nanoseconds per value or less, and some of them can be operated on without decoding at all, while the heavyweight codec squeezes what the encodings left.
+
+:::tip[Sort order is the strongest compression parameter you control]
+The same data compresses very differently depending on the order of rows within each row group. Sorting by low-cardinality columns first (`country`, then `store_id`, then `event_date`) turns those columns into long runs that RLE reduces to almost nothing, and makes min/max statistics tight enough to skip most row groups. Choose the sort key from the most common filter predicates, lowest cardinality first, and measure the compressed size of a sample before committing.
+:::
+
+### Reading a File: Footer First, Then Only What Survives Pruning
+
+A reader over object storage, such as a query engine reading Parquet from S3, follows a fixed sequence designed to minimize the number and size of requests, because each request costs tens of milliseconds of latency and money.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Q as Query engine
+    participant OS as Object store
+    participant D as Decoder
+    Q->>OS: Ranged GET of last 64 KB of the file
+    OS-->>Q: Footer length, PAR1, and most or all of the footer
+    Note over Q: Parse schema, row group offsets, column chunk stats
+    Q->>Q: Row group pruning: drop groups whose min/max exclude the predicate
+    Q->>OS: Ranged GET of page index for surviving chunks (if present)
+    OS-->>Q: Per-page min/max and page offsets
+    Q->>Q: Page pruning on filter columns
+    par Fetch only referenced columns of surviving groups
+        Q->>OS: Ranged GET, country pages
+        Q->>OS: Ranged GET, rev pages
+    end
+    OS-->>D: Compressed pages
+    D-->>Q: Vectors of decoded values, or dictionary codes
+    Note over Q,D: Filter on country codes first, then decode rev only for matching positions
+```
+*Read path for `SUM(rev) WHERE country = 'TR'` over one Parquet file in an object store. Steps 1-6 are metadata and pruning; only steps 7-10 move column data.*
+
+The order in the diagram is what makes the layout pay off. Steps 1 and 2 are a speculative tail read: the reader does not know the footer length, so it fetches a fixed tail and issues a second request only if the footer is larger. Step 3 uses chunk-level statistics to eliminate row groups without reading any data. Steps 4 to 6 use the page index to eliminate pages within surviving chunks. Only then do steps 7 and 8 fetch data, and they fetch only the referenced columns, in parallel ranged requests. After step 10, the filter column is evaluated first and the aggregated column is decoded only at positions that passed. A file with 100 row groups of which 3 survive pruning costs a handful of requests and a few percent of its bytes.
+
+This sequence also explains a common performance surprise. The metadata reads in steps 1 to 5 are per file, so for a table stored as 100,000 small files, the engine spends most of its time issuing footer reads, and pruning saves little because each file's data is small anyway. The failure-mode section returns to this.
+
+### Why Skipping Is Safe, and When It Is Not
+
+Skipping a row group based on its statistics is correct because the statistics are conservative bounds: every non-null value in the chunk lies between its recorded minimum and maximum. If a predicate `country = 'TR'` is false for every value in that interval, for example because `'TR'` sorts after the maximum, no row in the chunk can match, and skipping it cannot change the result. The argument extends to ranges, `IN` lists, and `IS NULL` (via the null count), and it composes across columns with `AND`: a group is skipped if any conjunct is impossible. It does not compose with arbitrary functions: `WHERE lower(country) = 'tr'` cannot use the statistics of `country` unless the engine knows that `lower` preserves order, which in general it does not.
+
+Two things can break the argument. The first is a statistic computed under a different ordering than the reader assumes. Parquet's original statistics compared binary values as signed bytes, which orders UTF-8 strings with non-ASCII characters differently from the unsigned lexicographic order a reader expects (PARQUET-686). The format answered with new `min_value` and `max_value` fields and an explicit column order recorded in the file, leaving the old fields deprecated. The second is a value outside the ordering entirely. IEEE 754 NaN is unordered, so a page containing `0.0` and a NaN could carry a maximum of `0.0` and be wrongly skipped for `x > 1.0`; a 2026 change to the format added an `IEEE_754_TOTAL_ORDER` column order and an explicit NaN count to close that hole. Both cases have the same lesson: data skipping is only as correct as the agreement between writer and reader on what "minimum" means.
+
+## Execution on Columns: Vectors, Late Materialization, and Compressed Operators
+
+Reading fewer bytes would matter little if the engine then processed values one row at a time. The classic iterator model (Volcano) calls a `next()` function per row per operator, paying a virtual call, a branch misprediction risk, and poor instruction-cache locality for every value; for a simple filter, that overhead exceeds the work by an order of magnitude. MonetDB/X100 (Boncz, Zukowski, and Nes, 2005) showed the alternative that column stores now use: operators exchange vectors of around a thousand values from one column, and each operator runs a tight loop over a vector. The loop has no per-value function calls, the compiler can unroll it and apply SIMD instructions, and the vector fits in the CPU's L1 or L2 cache, so the next operator reads it from cache rather than from memory. DuckDB, Velox, ClickHouse, and Photon follow this design with vectors of a few thousand values; HyPer-style engines reach a similar result by compiling the query into a tight loop instead.
+
+Late materialization is the second technique. An engine that reconstructs full rows as soon as it reads them (early materialization) pays to decode and copy every referenced column for every row, including the rows that the filter will discard. A late-materializing engine evaluates predicates column by column, producing a selection vector (the positions that passed), and decodes the other columns only at those positions. For a filter that keeps 2% of rows, the aggregated column is decoded for 2% of rows instead of all of them. Abadi and colleagues measured in 2008 that removing late materialization, compression, and block iteration from C-Store each cost a large factor, and that a row store forced into a column-like physical design could not recover the difference, because the benefit comes from the execution model working with the layout, not from the layout alone.
+
+The third technique is operating directly on encoded data. A filter `country = 'TR'` on a dictionary-encoded column is evaluated by looking up the code for `'TR'` once and comparing integers; if `'TR'` is absent from the chunk's dictionary, the whole chunk is skipped without decoding its data pages. A `COUNT(*) GROUP BY country` over a run-length-encoded column adds run lengths instead of iterating values. A `SUM` over a frame-of-reference block can add the offsets and multiply the reference once. These shortcuts depend on the encoding of each chunk, which is why engines carry encoding information through the plan rather than decoding at the scan.
+
+```mermaid
+flowchart LR
+    S["Scan country chunk, dictionary codes"] --> F["Filter code == code('TR'), SIMD compare"]
+    F --> SEL["Selection vector: positions 17, 409, 1033 ..."]
+    SEL --> R["Decode rev only at selected positions"]
+    R --> A["Aggregate SUM over vector"]
+    S2["Chunk dictionary lacks 'TR'"] --> SKIP["Skip chunk: no data pages read"]
+```
+*Late materialization over dictionary-encoded data: the filter runs on integer codes, and the second column is touched only where the filter passed.*
+
+The diagram contains two outcomes for the same query. In the main path, the expensive work (decoding `rev`) is proportional to the number of matching rows, not the number of rows scanned. In the lower path, the dictionary acts as an exact membership test for the chunk, which is stronger than min/max statistics for unsorted low-cardinality columns. Both paths are invisible in SQL and visible in query profiles as rows read versus rows decoded, which is the first place to look when a columnar query is slower than its byte count predicts.
+
+### Worked Example: A 730 GB Year of Sales Events
+
+Assume an illustrative sales fact table: 10 million events per day for 365 days, 3.65 billion rows, 60 columns, an average uncompressed row width of 200 bytes, so 730 GB of raw data. The query is a typical dashboard aggregate: `SELECT SUM(revenue) FROM sales WHERE country = 'TR' AND event_date >= current_date - 30`. Assume a cluster that reads 10 GB/s from storage in aggregate. Every number here is illustrative and chosen to show the multipliers, not measured.
+
+In a row store without a useful index, the query reads the whole table: 730 GB, about 73 seconds of I/O. If rows are physically ordered by insertion time and the engine can restrict the scan to the last 30 days, it reads 30/365 of the table, about 60 GB, or 6 seconds. That is the best a row layout can do for this query, because every row it reads carries all 60 columns.
+
+In a column store, the query references three columns: `event_date` (4 bytes), `country` (assume 2 bytes as a fixed code, a string in reality), and `revenue` (8 bytes), 14 bytes of the 200-byte row. Projection alone reduces the full-year read to 14/200 of 730 GB, about 51 GB. Encoding reduces it further. With the table sorted by `event_date`, the date column is a run per day per row group and costs effectively nothing. With 200 distinct countries, dictionary codes need 8 bits, so `country` costs 1 byte per row, 3.65 GB for the year, before any run-length gains. Assume `revenue` compresses 2:1 under ZSTD to 4 bytes per row, 14.6 GB. The full-year cost of the three columns is about 18.3 GB. Row-group pruning on `event_date` then keeps only the row groups covering the last 30 days, 30/365 of that: about 1.5 GB, or 0.15 seconds of I/O.
+
+The ratio is about 490 to 1 against the full row scan and 40 to 1 against the best row-store plan. Each multiplier came from a different mechanism: projection gave 14x, encoding and compression gave about 2.8x, and skipping gave about 12x. If the table were instead sorted by `country` first, pruning on `country` would keep about 1/200 of the row groups for that predicate and the date filter would prune less; the sort key decides which predicate gets the skipping multiplier. CPU follows the same arithmetic: 300 million country codes compared with SIMD at, say, 1 ns per value is 0.3 core-seconds, negligible across a cluster.
+
+Now the inverse query: fetch every column of the order with `order_id = 8812345`. The table is not sorted by `order_id`, so min/max statistics on that column span most of the domain in every row group and skip nothing. The engine reads the entire `order_id` column, 3.65 billion 8-byte values, 29 GB uncompressed, and then reads one page from each of the 60 column chunks of the matching row group. With 1 MB pages, that is 60 MB of reads and 60 page decodes to return one 200-byte row. A B-tree on `order_id` returns the same row with three or four 8 KB page reads, most of them cached. A Bloom filter on `order_id` per row group (or a ClickHouse skip index) would cut the first phase to reading filters and a few candidate row groups, but the second phase, one page per column, remains: point access is inherently column-count times more expensive.
+
+## Getting Data In: Delta Stores, Parts, and Immutable Files
+
+A compressed column chunk is immutable in practice: changing one value in a run-length or dictionary-encoded page can change the size of everything after it. Inserting a row means appending a value to every column, and doing that one row at a time produces tiny chunks with no compression and useless statistics. Every column store therefore separates the write path from the read-optimized format. C-Store named the pattern in 2005: a small write-optimized store (WS) absorbs inserts, a large read-optimized store (RS) holds compressed, sorted columns, and a background tuple mover migrates batches from one to the other. Queries read both and combine the results. Deletes and updates are handled by marking rows deleted in a bitmap or delete file, and an update becomes a delete plus an insert.
+
+```mermaid
+flowchart LR
+    W["Inserts and updates"] --> DS["Write-optimized store: row format or small parts"]
+    DS -->|"batch reaches threshold"| TM["Tuple mover or merge"]
+    TM --> RS["Read-optimized store: sorted, encoded column chunks"]
+    D["Deletes"] --> DV["Delete bitmap or delete files"]
+    RS --> QE["Query"]
+    DS --> QE
+    DV -->|"mask deleted positions"| QE
+    RS -->|"background compaction"| RS
+```
+*The general write architecture of a column store. Systems differ in what the write-optimized store is, when data moves, and how deletes are masked.*
+
+The diagram is the shape behind every production design; the systems differ in the boxes. The read path always merges three sources, which is the hidden cost of updatable column stores: a query over data with many recent inserts or many deletes does more work than one over freshly compacted data, and performance depends on whether the background process keeps up. This is the same structural bargain as an LSM-tree, described in [SSTables, Memtable, and Compaction](/distributed-systems/en/data-management/storage-engines/sstables-memtable-compaction/): writes are cheap and sequential because the expensive reorganization is deferred to background work, and when that work falls behind, reads slow down and writes are eventually throttled.
+
+### Production Systems and How They Differ
+
+SQL Server's clustered columnstore index is the closest to the C-Store model. Rows are compressed in rowgroups of up to 1,048,576 rows. A bulk load batch of at least 102,400 rows is compressed directly into rowgroups; smaller batches and trickle inserts go to a deltastore, a B-tree in row format. When a delta rowgroup reaches 1,048,576 rows it is closed, and a background tuple mover compresses closed delta rowgroups, by Microsoft's description roughly every five minutes; `ALTER INDEX ... REORGANIZE` triggers it manually. Deleted rows in compressed rowgroups are marked rather than removed, and the `deleted_rows` count per rowgroup in `sys.dm_db_column_store_row_group_physical_stats` is the signal that a rebuild is due.
+
+ClickHouse's MergeTree has no row-format store. Each `INSERT` writes a new immutable part: a directory of column files, sorted by the table's `ORDER BY` key, with a sparse primary index holding one entry per granule of rows (8,192 rows by default, `index_granularity`). Background merges combine parts into larger ones, in the manner of an LSM-tree. Because every insert creates a part, ClickHouse expects batched inserts of thousands to millions of rows; when the number of active parts in a partition exceeds `parts_to_delay_insert` (1,000 by default), inserts are slowed with an artificial sleep, and above `parts_to_throw_insert` (3,000 by default since 23.6, 300 before it) they fail with "Too many parts". Updates and deletes are asynchronous mutations that rewrite parts, or lightweight deletes that mask rows.
+
+Snowflake stores tables as immutable micro-partitions, each holding 50 to 500 MB of uncompressed data in a columnar format, with metadata recording each column's value range and number of distinct values per micro-partition. Pruning uses that metadata before any data is read, and the quality of pruning depends on how well related values are clustered, which Snowflake reports as clustering depth: the average number of micro-partitions that overlap for a given value range, lower being better. DML rewrites affected micro-partitions as new ones.
+
+Open table formats (Apache Iceberg, Delta Lake, Apache Hudi) keep data as plain Parquet or ORC files in object storage and add a metadata layer that lists which files make up each snapshot of the table. A commit writes new files and then atomically swaps the pointer to a new metadata version, which gives readers snapshot isolation over immutable files. Deletes and updates are either copy-on-write (rewrite every affected file) or merge-on-read (write a small delete file or deletion vector listing deleted positions, applied at read time until compaction rewrites the data). How snapshot isolation itself works is covered in [Weak Isolation and MVCC](/distributed-systems/en/data-management/consistency-models/weak-isolation-mvcc/).
+
+| Design | Write path | Delete and update | Skipping metadata | When to prefer |
+|---|---|---|---|---|
+| Parquet or ORC files, no table format | Batch writer buffers a row group, writes immutable file | Rewrite the file | Footer stats, page index, Bloom filters | Write-once datasets, batch pipelines, interchange between engines |
+| Iceberg, Delta Lake, Hudi | Batch commits of new files, atomic snapshot swap | Copy-on-write or delete files and deletion vectors | File-level stats in table metadata plus file footers | Data lakes needing ACID commits, time travel, and multiple engines |
+| ClickHouse MergeTree | Each insert writes a sorted part, background merges | Mutations rewrite parts, lightweight deletes mask rows | Sparse primary index per granule, skip indexes | Self-managed real-time analytics with high batched ingest |
+| SQL Server clustered columnstore | Deltastore in row format, tuple mover compresses | Marked deleted, rebuild reclaims | Rowgroup segment min/max | Analytics inside an existing SQL Server estate, mixed workloads |
+| Snowflake micro-partitions | Managed batch loads into immutable micro-partitions | Rewrite affected micro-partitions | Per-partition value ranges and distinct counts | Managed warehouse, elastic compute, little operational staff |
+| Row store (B-tree) | In-place update of one page | In place | Secondary indexes | Point lookups, single-row transactions, high-rate small writes |
+
+### Parameters That Matter
+
+Row group or stripe size trades scan efficiency against writer memory and parallelism. Larger groups mean fewer footer entries, longer runs for RLE, more sequential reads, and coarser skipping; smaller groups mean finer skipping and more parallel tasks but more metadata and lower compression. A writer must buffer an entire row group in memory before writing it, for every file it has open at once. Page size trades the granularity of page-level skipping and point reads against per-page overhead. The compression codec trades CPU against bytes: ZSTD typically compresses noticeably better than Snappy at higher CPU cost, which is the right trade for data read many times from object storage and the wrong one for a CPU-bound ingest path. The sort key determines which predicates benefit from skipping and how well columns compress. In engines with a sparse index, the granule size trades index memory against the minimum amount of data read per lookup.
+
+```sql
+CREATE TABLE sales
+(
+    event_date  Date,
+    country     LowCardinality(String),      -- dictionary-encoded per part
+    store_id    UInt32,
+    order_id    UInt64,
+    ts          DateTime CODEC(Delta, ZSTD),  -- delta first, then general codec
+    revenue     Decimal(18, 2) CODEC(ZSTD(3)),
+    INDEX order_bf order_id TYPE bloom_filter GRANULARITY 4  -- point-lookup aid
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)             -- unit of retention and part limits
+ORDER BY (country, store_id, event_date)      -- sort key = sparse primary index
+SETTINGS index_granularity = 8192;            -- rows per granule, the default
+```
+
+The snippet encodes the decisions from the worked example in one place. The sort key puts the lowest-cardinality filter column first, so `country` runs are long and the sparse index can skip to the granules for one country; `event_date` last still compresses well inside each country and store. The `Delta` codec turns timestamps into small differences before ZSTD runs. The Bloom filter skip index gives `order_id` lookups a way to skip granules that cannot contain the key, which addresses the first phase of the point-lookup cost in the worked example but not the second. Partitioning by month makes dropping old data a metadata operation, but every partition has its own part count against the insert limits, so a partition key that is too fine (per day across years, or per customer) multiplies parts and merge work.
+
+:::note[Wide-column stores are not column stores]
+Cassandra, HBase, and Bigtable are often called "column-oriented" because their data model has column families. Physically they store data row by row within a partition, sorted by key, in an LSM-tree. They are optimized for key-based reads and writes of individual rows and scan analytically about as poorly as any row store. A column family groups columns that are stored together; it does not store a column's values contiguously across rows.
+:::
+
+## Failure Modes and How They Present
+
+Columnar systems rarely fail by returning errors on reads. They fail by becoming slow in ways the query text does not explain, by rejecting writes when background work falls behind, and, in the worst case, by silently returning too few rows.
+
+### Small Files and Tiny Row Groups
+
+Trigger: a streaming job or a micro-batch pipeline commits files every few seconds or per input partition, or a `PARTITION BY` on a high-cardinality column splits each batch into many directories. Symptoms: query planning takes longer than execution; queries over little data take seconds; object storage request counts and costs rise; compression ratios fall because each file is too small for long runs or useful dictionaries. Detection: number of files and average file size per table partition (table-format metadata tables expose these), object-store GET requests per query, and the planning-time share of query latency. Mitigation: buffer longer before writing, coarsen the partitioning, and run compaction that rewrites small files into large ones (Iceberg's `rewrite_data_files` procedure, Delta Lake's `OPTIMIZE`). Recovery is a compaction run, which is itself a large read and write job that should be scheduled off-peak.
+
+### Merge Backlog: Too Many Parts
+
+Trigger: in a part-based engine, inserts arrive faster than background merges can combine them, typically because a client sends one row or a few rows per `INSERT`, or because a partition key is too fine. The failure develops over minutes and is easiest to understand as a timeline.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producers
+    participant CH as ClickHouse table
+    participant MG as Background merges
+    participant Q as Dashboards
+    P->>CH: 200 small INSERTs per second, a few rows each
+    CH->>CH: Each INSERT creates a new part
+    MG->>CH: Merges combine parts, but slower than they arrive
+    Note over CH: Active parts per partition climb past hundreds
+    Q->>CH: Queries open many parts, latency rises
+    rect rgb(70, 60, 30)
+    Note over CH: Parts exceed parts_to_delay_insert (1000)
+    CH-->>P: INSERTs delayed with an artificial sleep
+    end
+    P->>CH: Producers retry on timeouts, adding load
+    rect rgb(70, 40, 40)
+    Note over CH: Parts exceed parts_to_throw_insert (3000)
+    CH-->>P: Error: Too many parts. Merges are processing significantly slower than inserts
+    end
+    P->>P: Buffers fill upstream, data lag grows
+```
+*Hypothetical but typical timeline of a merge backlog. Thresholds are ClickHouse defaults since version 23.6.*
+
+The timeline shows a back-pressure mechanism doing its job and a client turning it into an outage. Steps 1 to 3 are the root cause: the part count is proportional to the insert rate, not the data volume, so 200 inserts per second create 200 parts per second regardless of how few rows they carry. Step 4 is the first visible symptom and it appears on the read side, because every query must open and merge results from every part. Steps 5 and 7 are the engine's [backpressure](/distributed-systems/en/resilience/flow-control/backpressure/): slowing and then rejecting inserts gives merges time to catch up. Step 6 is where the outage is made: producers that retry on timeout without backing off multiply the insert rate exactly when the engine asked for less, the pattern analyzed in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). Detection: active parts per partition (`system.parts` with `active = 1`), the merge queue, the rate of `INSERT` queries versus rows inserted, and delayed or rejected insert counters. Mitigation: batch on the client (thousands of rows or more per insert), use asynchronous inserts or a buffer upstream, coarsen the partition key, and never raise the thresholds as a fix, because that hides the backlog until reads collapse. Recovery: stop small inserts, let merges drain, and replay buffered data in large batches.
+
+### Pruning That Does Not Prune
+
+Trigger: the data is not clustered by the columns that queries filter on, so every row group's min/max range spans most of the domain. This happens when the sort key was chosen for a different workload, when data arrives in random order and is never re-sorted, or when queries filter through functions or casts that the engine cannot push into statistics. Symptoms: a selective query reads nearly the whole table; bytes scanned are similar for highly and barely selective predicates. Detection: the ratio of row groups or partitions scanned to total in the query profile (Snowflake reports partitions scanned versus partitions total; ClickHouse `EXPLAIN indexes = 1` reports selected parts and granules; Spark and Trino report files and bytes read per scan), and for Snowflake, clustering depth. Mitigation: re-sort or cluster by the dominant filter columns; for two competing filter columns, multidimensional orderings such as Z-order preserve some locality for both at the cost of perfect locality for either; rewrite predicates to compare the raw column. Recovery requires rewriting data, which is expensive on large tables, so the sort key should be chosen before the table grows.
+
+### Writer Memory Exhaustion
+
+Trigger: a writer that holds many files open at once, typically a Spark job writing a table partitioned by a column with many values, where each task may write to hundreds of partitions. Each open file buffers a full row group across all its columns before flushing. Symptoms: executors fail with out-of-memory errors or heavy garbage collection during the write stage, while the read stages succeed. Detection: executor memory metrics and failures concentrated in write tasks; the number of distinct partition values per task.
+
+:::caution[Row group size multiplies by open files]
+A 128 MB row group target is 128 MB of buffered data per open file. A task writing to 200 partition directories concurrently needs on the order of 25 GB of buffer before any file flushes. Repartition or sort the data by the partition columns before writing so that each task writes to few partitions at a time, rather than shrinking the row group, which damages every future read of the table.
+:::
+
+### Statistics That Lie
+
+Trigger: a writer and a reader disagree about how statistics were computed. Known instances include the signed binary comparison in Parquet's original statistics (PARQUET-686), writers that produced incorrect binary statistics in early parquet-java versions (readers such as parquet-java ignore binary statistics from those writer versions, based on the `created_by` field), and NaN values in floating-point min/max. Custom writers that compute statistics under a different collation or timezone convention than the reader are the modern equivalent. Symptoms: none at the system level. A query with a filter returns fewer rows than the same query without pushdown; aggregates are slightly low; results change when a file is rewritten.
+
+:::danger[Data skipping can silently drop matching rows]
+Skipping is safe only if every statistic is a true bound under the ordering the reader uses. A wrong maximum makes the reader skip a row group that contains matches, and the query returns a confident, incomplete answer with no error anywhere. When adopting a new writer, an older file format version, or a non-default collation, validate by running a sample of filtered queries with predicate pushdown disabled (Spark's `spark.sql.parquet.filterPushdown` set to false, or the equivalent in other engines) and comparing results.
+:::
+
+Detection: periodic reconciliation queries that compare row counts with and without pushdown, or against an independent source such as the upstream system of record. Mitigation: pin writer and reader library versions, prefer engines that record and honor the column order in the file, and rewrite affected files with a correct writer. Recovery: rewrite the files; results already published from the bad statistics must be recomputed.
+
+### Delete Accumulation in Merge-on-Read Tables
+
+Trigger: frequent updates or deletes against a merge-on-read table (Iceberg or Delta Lake with delete files or deletion vectors, SQL Server columnstore deleted rows, ClickHouse lightweight deletes) without regular compaction. Symptoms: query latency on the table rises steadily week over week while data volume is stable; storage grows faster than live data. Detection: the count and size of delete files or deletion vectors per data file, the deleted-row fraction per rowgroup or part, and the trend of scan time per live row. Mitigation: schedule compaction proportional to the update rate, switch tables with heavy updates to copy-on-write if reads dominate, and reconsider whether a table with row-level update traffic belongs in a column store at all.
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Small files | Planning slower than execution, high request cost | Files per partition, average file size, GETs per query | Buffer longer, coarser partitions, compaction |
+| Merge backlog | Inserts delayed, then rejected; read latency rises first | Active parts per partition, merge queue, delayed inserts | Batch inserts, async inserts, coarser partition key |
+| No pruning | Selective queries scan the whole table | Partitions or granules scanned vs. total, clustering depth | Re-sort or cluster by filter columns, Z-order |
+| Writer OOM | Write stage fails, reads fine | Executor memory in write tasks, partitions per task | Repartition by partition columns before writing |
+| Wrong statistics | Silently missing rows | Results with and without pushdown differ | Pin versions, rewrite files, validate new writers |
+| Delete accumulation | Latency grows with stable data | Delete files per data file, deleted-row fraction | Regular compaction, copy-on-write for read-heavy tables |
+
+## When Columns Win and When They Do Not
+
+Use a columnar layout when queries scan a large fraction of rows and reference a small fraction of columns, when data arrives in batches or can be buffered into batches of thousands of rows or more, when it is rarely updated after it is written, and when the same data is read many times so that the cost of sorting and compressing it on write is amortized. Fact tables, event logs, metrics, clickstreams, and any data whose main consumers are aggregations, dashboards, and ad hoc analysis fit this description. Use an open file format (Parquet or ORC) when several engines must read the same data or when it lives in object storage; use a columnar database when you need sub-second interactive queries over continuously ingested data and can operate it; use a managed warehouse when the operational budget matters more than the per-query cost.
+
+Do not use a column store as the primary store for an application that reads and writes individual records by key: order processing, user profiles, carts, session state. Point lookups cost one page per column and updates become delete plus insert with background cleanup, so both latency and write amplification are worse than a row store by large factors. Do not send single-row inserts at high rates to a part-based or file-based column store; put a queue or buffer in front of it and write batches. Do not expect columnar layout to help queries that return entire rows of many columns, `SELECT *` exports, or tables with only a handful of columns, where the projection multiplier is small. And do not adopt a column store to fix a slow analytical query before checking whether the query filters on the sort key; an unsorted columnar table often performs worse than expected and much worse than a correctly clustered one.
+
+The standard architecture for systems that need both behaviors is to keep the transactional workload in a row store and feed a column store from it, through [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) or batch exports, accepting replication lag in exchange for isolating analytical scans from transactional latency. Hybrid transactional and analytical (HTAP) engines that maintain a columnar replica or an in-memory columnar index next to a row store make the same trade internally, with the advantage of one system and the disadvantage that analytical load and transactional load now share its failure domain. A columnar table queried by key with a secondary index is a different structure from the global indexes discussed in [Secondary Indexes](/distributed-systems/en/data-management/data-partitioning/secondary-indexes/), which serve partitioned row stores. Joining two large columnar tables across machines raises the shuffle and placement problem covered in [Colocated Joins](/distributed-systems/en/data-management/data-partitioning/colocated-joins/), and the columnar layout does not change that cost. Systems that serve machine-learning features or embeddings from columnar data are covered in the companion [AI Systems Architecture Handbook](https://gorkemsari.github.io/ai-systems-architecture/en/).
+
+## Further Reading
+
+- Mike Stonebraker, Daniel J. Abadi, Adam Batkin, Xuedong Chen, Mitch Cherniack, Miguel Ferreira, Edmond Lau, Amerson Lin, Sam Madden, Elizabeth O'Neil, Pat O'Neil, Alex Rasin, Nga Tran, and Stan Zdonik, *C-Store: A Column-oriented DBMS*, VLDB, 2005.
+- Daniel J. Abadi, Samuel R. Madden, and Nabil Hachem, *Column-Stores vs. Row-Stores: How Different Are They Really?*, ACM SIGMOD, 2008.
+- Peter Boncz, Marcin Zukowski, and Niels Nes, *MonetDB/X100: Hyper-Pipelining Query Execution*, CIDR, 2005.
+- Anastassia Ailamaki, David J. DeWitt, Mark D. Hill, and Marios Skounakis, *Weaving Relations for Cache Performance*, VLDB, 2001.
+- Sergey Melnik, Andrey Gubarev, Jing Jing Long, Geoffrey Romer, Shiva Shivakumar, Matt Tolton, and Theo Vassilakis, *Dremel: Interactive Analysis of Web-Scale Datasets*, VLDB, 2010.
+- Daniel Abadi, Peter Boncz, Stavros Harizopoulos, Stratos Idreos, and Samuel Madden, *The Design and Implementation of Modern Column-Oriented Database Systems*, Foundations and Trends in Databases, 2013.
