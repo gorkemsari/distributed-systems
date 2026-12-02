@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 84 / 346 done.
+Progress: 85 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -94,7 +94,7 @@ Progress: 84 / 346 done.
 | 082 | done | topic | deep | `data-management/storage-engines/write-ahead-log` | Write-Ahead Log (WAL): The Foundation of Durability | 2026-11-29, 6804 words |
 | 083 | done | topic | deep | `data-management/storage-engines/erasure-coding` | Erasure Coding vs. Replication: Durability per Byte | 2026-11-30, 6278 words |
 | 084 | done | topic | deep | `data-management/storage-engines/columnar-storage` | Columnar Storage: Advantages in Analytical Queries | 2026-12-01, 6755 words |
-| 085 | todo | chapter-overview | - | `data-management/storage-engines` | Storage Engines and Data Structures |  |
+| 085 | done | chapter-overview | - | `data-management/storage-engines` | Storage Engines and Data Structures | 2026-12-02, 1782 words |
 | 086 | todo | topic | - | `data-management/distributed-caching/cache-strategies` | Cache Strategies: Cache-Aside, Read-Through, Write-Through, Write-Behind |  |
 | 087 | todo | topic | - | `data-management/distributed-caching/cache-invalidation` | Cache Invalidation: TTL, Event-Based, and Versioned Keys |  |
 | 088 | todo | topic | - | `data-management/distributed-caching/redis-cluster` | Redis Cluster Architecture: Sharding, Replication, Sentinel |  |
