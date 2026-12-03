@@ -1,6 +1,335 @@
 ---
 title: "Önbellek Stratejileri: Cache-Aside, Read-Through, Write-Through, Write-Behind"
-description: ""
-sidebar:
-  order: 1
+description: "Cache stratejilerinin cache ve veritabanı işlemlerini sıralayışı, bu sıranın doğurduğu race ve kayıp pencereleri, hit ratio ve write-behind riskinin hesabı."
+lastUpdated: 2026-12-03
 ---
+
+Bir cache stratejisi, her okuma ve her yazma için bir değerin iki kopyasından hangisine önce dokunulacağını ve buna kimin dokunacağını belirleyen protokoldür: uygulama mı, yoksa uygulama adına hareket eden cache mi. Cache-aside ve read-through okuma sorusunu yanıtlar: eksik bir değeri veritabanından kim yükler? Write-through, write-behind ve düz invalidation ise yazma sorusunu yanıtlar: veritabanı cache'e göre ne zaman yazılır ve cache'teki kopya güncellenir mi, silinir mi, yoksa olduğu gibi mi bırakılır? İki soru birbirinden bağımsızdır; bu yüzden gerçek sistemler her birinden bir yanıtı birleştirir. Facebook'un memcache katmanı yazmada silme yapan cache-aside'dır, Amazon DynamoDB Accelerator (DAX) write-through ile birlikte read-through'dur, `MapStore` tanımlı bir Hazelcast map'i ise tek bir ayara bağlı olarak write-through ya da write-behind ile birlikte read-through'dur.
+
+Asıl denge, cache ile veritabanının ortak bir transaction'ı olmayan iki ayrı depo olmasıdır. İkisine birden dokunan her yazma yolu, yeniden sıralanabilen, başka istemcilerle iç içe geçebilen ya da bir çökmeyle yarıda kalabilen iki işlem yürütür. Her strateji bu boşluğun nerede duracağını seçer. Invalidation tabanlı stratejiler, veritabanını tek doğruluk kaynağı olarak tutmak için fazladan miss'leri ve dar bir race'i kabul eder. Write-through, yeni yazılmış değerleri sıcak tutmak için daha yüksek yazma gecikmesini ve bir dual-write tutarsızlığını kabul eder. Write-behind ise bellek deposuna yakın bir yazma gecikmesi ve çok sayıda yazmayı tek yazmada birleştirme karşılığında, onaylanmış yazmaların yalnızca cache belleğinde var olduğu bir pencereyi kabul eder. Hiçbir strateji cache'i veritabanına göre linearizable yapmaz; aralarındaki fark, bir okumanın ne kadar bayat olabileceği, bunun ne kadar sürebileceği ve bir çökmenin neye mal olacağıdır.
+
+İkinci denge bağımlılıktır. Hit ratio (isabet oranı) yükseldikçe veritabanı normal işleyişte daha az yük taşır ve cache'in varlığına daha bütünüyle bağımlı hâle gelir. %99 hit ratio'ya göre boyutlandırılmış bir veritabanı cache'in yedeği değildir; cache düştüğünde onunla birlikte düşen bir bileşendir. Bu sayfa stratejilerin mekaniğini, sıralama argümanlarını ve hata modlarını ele alır. Girdilerin zamanla nasıl geçersiz hâle geldiği (TTL, olay tabanlı invalidation, versiyonlu anahtarlar) [Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasında, tek bir anahtardaki eşzamanlı miss'ler [Cache Stampede ve Thundering Herd](/distributed-systems/tr/data-management/distributed-caching/cache-stampede/) sayfasında, süreç içi ve paylaşılan cache'ler ise [Dağıtık ve Yerel Önbellek](/distributed-systems/tr/data-management/distributed-caching/distributed-vs-local/) sayfasında anlatılır.
+
+```mermaid
+flowchart LR
+    subgraph READ["Read side: who fills on a miss"]
+        CA["Cache-aside: application reads DB and sets cache"]
+        RT["Read-through: cache calls a loader"]
+        RA["Refresh-ahead: cache reloads before expiry"]
+    end
+    subgraph WRITE["Write side: when the DB is written"]
+        INV["Invalidate: write DB, delete key"]
+        WA["Write-around: write DB, leave cache to TTL"]
+        WT["Write-through: write DB and cache before ack"]
+        WB["Write-behind: write cache, ack, flush DB later"]
+    end
+    READ ---|"any read choice combines with any write choice"| WRITE
+```
+*Her cache stratejisinin arkasındaki iki bağımsız karar. Refresh-ahead bir read-through türevidir; write-around ise silme adımı olmayan invalidation'dır.*
+
+Soldaki grup, miss'i işleyen kodun nerede yaşadığı ve tek bir anahtara gelen eşzamanlı miss'lerin birleştirilip birleştirilmediği konusunda ayrışır; sağdaki grup ise veritabanının bir yazmayı ne zaman gördüğü ve cache'teki kopyaya ne olduğu konusunda. Diyagram aynı zamanda "cache-aside" gibi adların genellikle yalnızca okuma tarafını anlattığını hatırlatır: cache-aside kullandığını söyleyen bir ekip, yazmaların anahtarı silip silmediğini, güncelleyip güncellemediğini ya da yok sayıp saymadığını henüz söylememiştir ve aşağıdaki anomalilerin çoğunu belirleyen de bu seçimdir.
+
+## Okuma Yolu: Miss Durumunda Cache'i Kim Doldurur
+
+Her okuma stratejisinin üç sonucu aynıdır: hit, cache'teki değeri döndürür; miss, değeri asıl kayıt sisteminden (system of record) yükler; yüklenen değer de bir sona erme süresiyle saklanır. Stratejiler; yüklemeyi hangi sürecin yaptığı, tek bir anahtara gelen eşzamanlı miss'lerin nasıl etkileştiği ve bir değerin süresi dolmadan yeniden yüklenip yüklenemeyeceği konusunda ayrışır.
+
+### Cache-Aside: Miss Uygulamanındır
+
+Cache-aside'da (look-aside olarak da bilinir; Facebook bunu demand-filled look-aside cache olarak tanımlar) cache, veritabanından haberi olmayan pasif bir key-value deposudur. Uygulama önce cache'i okur; miss durumunda veritabanını sorgular, sonucu bir TTL (time to live, girdinin süresinin dolacağı zaman) ile cache'e yazar ve döndürür. Yazmada uygulama önce veritabanını günceller, ardından cache anahtarını siler; böylece bir sonraki okuma miss alır ve yeni değeri yükler.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as App instance
+    participant C as Cache
+    participant D as Database
+    A->>C: GET user:42
+    C-->>A: miss
+    A->>D: SELECT user 42
+    D-->>A: row (version 7)
+    A->>C: SET user:42 v7 TTL 300s
+    Note over A,D: Later, a write to the same row
+    A->>D: UPDATE user 42 (commit, version 8)
+    D-->>A: committed
+    A->>C: DELETE user:42
+    A->>C: GET user:42
+    C-->>A: miss, reload sees version 8
+```
+*Cache-aside okuması ve yazmada silme. Cache veritabanıyla hiç konuşmaz; veritabanına giden her ok uygulama kodundan çıkar.*
+
+1-5. adımlar doldurma yoludur ve 5. adım koşulsuz bir `SET`'tir: cache, uygulamanın sunduğu değeri, elindeki değerden daha yeni olup olmadığını hiç kontrol etmeden kabul eder. 7-9. adımlar yazma yoludur ve sıra önemlidir: önce veritabanı commit eder, ardından silme gelir. Güncellemek yerine silmek bilinçli bir seçimdir; memcache makalesi gerekçe olarak silmelerin idempotent olmasını gösterir. Bir silme yeniden denenebilir, çoğaltılabilir ya da başka bir silmeyle yer değiştirebilir ve geride yanlış bir değer bırakmaz; oysa farklı versiyonlar taşıyan iki eşzamanlı `SET` herhangi bir sırayla varabilir ve eskisini yerinde bırakabilir. Silmek ayrıca cache'i kimsenin okumadığı değerlerle doldurmayı da önler.
+
+Cache-aside'ın, miss'in uygulamaya ait olmasından doğan iki yapısal özelliği vardır. Birincisi, cache'in çökmesi bir kesintiye değil daha yavaş bir yola düşüştür: `GET` başarısız olursa ya da zaman aşımına uğrarsa uygulama doğrudan veritabanını okuyabilir; büyük kurulumların çoğunun buradan başlamasının nedeni budur. İkincisi, eşzamanlı miss'leri hiçbir şey birleştirmez. Aynı anda aynı anahtarda miss alan bin istek, uygulama coalescing ya da lease eklemedikçe bin özdeş veritabanı sorgusu ve bin `SET` çağrısı çalıştırır; bu teknikler [Cache Stampede ve Thundering Herd](/distributed-systems/tr/data-management/distributed-caching/cache-stampede/) sayfasında anlatılır.
+
+### Read-Through: Loader Cache'indir
+
+Read-through'da uygulama yalnızca cache'i çağırır. Miss durumunda cache, asıl kayıt sistemini okuyan, sonucu saklayan ve döndüren bir loader'ı (cache'e kaydedilmiş bir callback ya da eklenti) çağırır. Okuma mantığı cache-aside'ınkiyle aynıdır; değişen, bu mantığın nerede çalıştığı ve dolayısıyla cache'in neyi garanti edebildiğidir.
+
+Cache bir anahtarın tüm miss'lerini gördüğü için onları sıraya koyabilir. Süreç içi Java kütüphanesi Caffeine'in `LoadingCache`'i, eksik bir girdiyi anahtar başına bir kez hesaplar; o anahtar için gelen eşzamanlı çağrılar aynı sonucu bekler. Spring'in `@Cacheable(sync = true)` anotasyonu da alttaki sağlayıcıdan aynı davranışı ister. Hazelcast'in `MapLoader`'ı gibi dağıtık bir read-through cache, yüklemeyi anahtarın partition'ına sahip olan üyede yapar; böylece sorguyu her istemci değil tek bir üye gönderir. Coalescing, read-through'u tercih etmenin pratikteki ana nedenidir: sıcak bir anahtar için veritabanı yükünü, istemci sayısından bağımsız olarak, yükleme süresi başına anahtar başına bir sorguyla sınırlar.
+
+Bedeli bağımlılıktır. Cache artık her okumanın kritik yolundadır ve veritabanı kimlik bilgilerini, bağlantı havuzunu ve sorgu mantığını o tutar. Cache cluster'ı erişilemez olduğunda, uygulama doğrudan bir yedek yol tutmuyorsa veriye giden hiçbir kod yolu kalmaz; böyle bir yol tutmak da cache-aside'ı geri getirmek demektir. Read-through şema bilgisini de cache katmanına taşır: bir anahtarın neye karşılık geldiğini değiştirmek yalnızca uygulamanın değil loader'ın da deploy edilmesini gerektirir.
+
+### Refresh-Ahead ve Negatif Önbellekleme
+
+Refresh-ahead, bir girdiyi süresi dolmadan yeniden yükleyen bir read-through iyileştirmesidir; böylece sık okunan bir anahtar hiçbir zaman senkron bir miss almaz. Caffeine'in `refreshAfterWrite` ayarı, belirli bir süreden sonra girdiyi yenilemeye uygun olarak işaretler; bu noktadan sonraki ilk okuma asenkron bir yeniden yüklemeyi tetikler ve yine eski değeri döndürür, çağıranı yalnızca kesin sona erme süresini geçmiş bir girdi bekletir. Refresh-ahead bayatlık sınırını yenileme aralığı artı yükleme süresine çevirir ve veritabanı kapasitesini bir daha okunmayabilecek anahtarlara harcar; miss gecikmesinin önemli olduğu küçük bir sıcak anahtar kümesi için değerlidir, uzun bir kuyruğa uygulandığında ise israftır.
+
+Negatif önbellekleme (negative caching), bir anahtarın var olmadığı bilgisini saklar; genellikle gerçek girdilerden çok daha kısa TTL'li bir sentinel değer olarak. Bu olmadan var olmayan bir anahtarın her okuması miss alır ve veritabanına ulaşır; rastgele ID'ler isteyen (hatalı ya da kötü niyetli) bir istemci cache'i tamamen devre dışı bırakır, buna bazen cache penetration denir. Sentinel bu okumaları hit'e çevirir; kısa TTL'i de yeni oluşturulmuş bir satırın ne kadar süre yokmuş gibi görüneceğini sınırlar. Olası miss'lerin anahtar uzayı cache'lenemeyecek kadar büyükse, cache'in önüne konan ve var olan anahtarları içeren bir [Bloom filter](/distributed-systems/tr/data-management/storage-engines/bloom-filters/), var olmayan anahtarların çoğunu iki depoya da gitmeden reddeder.
+
+## Yazma Yolu: Geçersiz Kıl, Write-Through ya da Write-Behind
+
+Yazma stratejileri iki şeye karar verir: istemcinin onayının veritabanını bekleyip beklemediğine ve cache'teki kopyaya ne olacağına. Bu iki seçim dayanıklılığı, yazma gecikmesini ve bir okuyucunun eski bir değeri ne kadar süre görebileceğini belirler.
+
+### Invalidation ve Write-Around
+
+Invalidation'da uygulama, cache-aside diyagramının 7-9. adımlarında olduğu gibi veritabanını yazar ve ardından anahtarı siler. Write-around'da ise veritabanını yazar ve cache'e hiç dokunmaz; tazelik için TTL'e güvenir. Write-around yalnızca okuma yolu TTL'in tamamı kadar bayatlığa tahammül edebiliyorsa ya da yazmalar kısa süre içinde nadiren okunan anahtarlara gidiyorsa (toplu içe aktarmalar, log benzeri veriler) uygundur; bu durumlarda cache'e dokunmak yalnızca faydalı girdileri dışarı atar.
+
+İkisi de veritabanını tek doğruluk kaynağı olarak tutar ve asıl güçleri budur: onay veritabanı commit'inden sonra geldiği için herhangi bir noktadaki çökme, onaylanmış hiçbir şeyi kaybettirmez. Asıl maliyetleri ise her yazmanın gelecekte bir miss yaratmasıdır. Bir anahtar yazılır ve bir sonraki yazmadan önce yeniden okunursa, yazmadan sonraki okuma her zaman veritabanına gider; dolayısıyla yazma hızı, miss oranına hiçbir miktarda cache belleğinin kaldıramayacağı bir taban koyar. Aşağıdaki sayısal örnek bu tabanı hesaplar.
+
+### Write-Through: İki Kopyanın Senkron Güncellenmesi
+
+Write-through'da bir yazma, istemci onaylanmadan önce hem asıl kayıt sistemini hem de cache'i günceller. Yazıcı cache'in kendisiyse, örneğin `write-delay-seconds` değeri 0 olan Hazelcast'te ya da DAX'te, istemci cache'e tek bir yazma gönderir ve ikisini de cache yapar. DAX sırasını açıkça belgeler: veri önce DynamoDB tablosuna, ardından DAX cluster'ına yazılır ve işlem yalnızca iki yazma da başarılı olursa başarılı sayılır. Hazelcast, `put` dönmeden önce `MapStore.store` çağrısını yapar ve store'dan gelen istisnayı çağırana iletir.
+
+Güvenli olan tek sıra önce veritabanıdır. Önce cache yazılıp ardından veritabanı yazması başarısız olsaydı, okuyucular asıl kayıt sisteminde hiç var olmamış bir değer görür ve bu değer girdinin süresi dolana ya da üzerine yazılana kadar kalırdı. Önce veritabanı yazıldığında, veritabanı commit'inden sonra ama cache güncellemesinden önce gelen bir hata cache'te önceki değeri bırakır; bu değer bayattır ama bir zamanlar doğruydu. Write-through'un kalıcı dual-write sorunu budur: veritabanı commit etmiş olsa bile işlem istemciye hata bildirir ve cache bir sonraki yazmaya ya da süre dolumuna kadar veritabanıyla çelişir. Yazmayı yeniden deneyen bir istemci bunu onarır; vazgeçen bir istemci ise bayat girdiyi en fazla bir TTL boyunca geride bırakır.
+
+Write-through yeni yazılmış değerleri sıcak tutar ve invalidation'ın yarattığı yazma sonrası miss'i ortadan kaldırır. Eşzamanlı yazıcıları ise güvenli hâle getirmez. İki istemci aynı anahtara yazdığında her biri "veritabanını yaz, sonra cache'i yaz" işini iki adımda yapar ve hiçbir şey cache güncellemelerini veritabanı commit'leriyle aynı sırada gerçekleşmeye zorlamaz. A yazıcısı önce commit edip cache'i en son güncelleyebilir; böylece B'nin daha yeni değerinden sonra A'nın eski değeri cache'te kalır ve bunu TTL dışında düzeltecek bir sona erme yoktur. Yazıcının kendisi olan bir cache, anahtar başına yazmaları sahip üyede sıraya koyarak bu boşluğu kapatabilir; partition'lı veri grid'lerinin yaptığı budur. Bağımsız instance'lar arasında uygulama seviyesinde yapılan write-through ise bunu kapatamaz; cache güncellemesi bir versiyona koşullanmadıkça. Bu mekanizma [Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasında versiyonlu anahtarlar başlığı altında anlatılır.
+
+### Write-Behind: Bellekten Onayla, Sonra Yaz
+
+Write-behind'da (CPU ve işletim sistemi cache'lerinde kullanılan adıyla write-back) cache yazmayı kendi kopyasına uygular, girdiyi dirty olarak işaretler, istemciyi onaylar ve asıl kayıt sistemine daha sonra arka planda yazar. Yazma gecikmesi bir bellek deposununki olur, veritabanı tek tek yazmalar yerine toplu yazmalar görür ve aynı anahtara iki flush arasında yapılan tekrarlı yazmalar tek yazmada birleştirilebilir. Linux page cache'ini de aynı mekanizma yönetir: bir `write()` sayfa bellekte dirty olduğu anda döner ve kernel'in flusher thread'leri onu daha sonra kalıcı hâle getirir; dayanıklı bir veritabanının `fsync` çağırmasının nedeni de budur ve bu konu [Write-Ahead Log](/distributed-systems/tr/data-management/storage-engines/write-ahead-log/) sayfasında anlatılır.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Clean: loaded or flushed
+    Clean --> Dirty: write acknowledged to client
+    Dirty --> Dirty: further write, coalesced into one entry
+    Dirty --> Flushing: write delay elapsed, batch formed
+    Flushing --> Clean: store succeeded
+    Flushing --> Dirty: store failed, entry re-queued
+    Dirty --> Lost: owner and backup fail before flush
+    Lost --> [*]
+```
+*Write-behind altında tek bir girdinin yaşam döngüsü. Asıl kayıt sisteminde yalnızca Clean durumu dayanıklıdır.*
+
+Durum makinesi, write-behind'ın garantilerinin nerede bittiğini gösterir. İstemcinin onayı Dirty'ye geçişte verilir; veritabanında dayanıklılık ise yalnızca Clean'e geri dönüşte gerçekleşir. Onaylanmış her yazma, yalnızca cache belleğinde var olan bir durumda en az yapılandırılmış yazma gecikmesi kadar zaman geçirir; veritabanı yavaşsa ya da kapalıysa daha uzun, çünkü başarısız bir store girdiyi atmak yerine Dirty'ye geri döndürür. Hazelcast bu davranışın iki yarısını da belgeler: dirty girdiler hata toleransı için primary üyede ve bir backup üyede kuyruğa alınır; store'u başarısız olan bir girdi yeniden denenir, ardından bir log mesajıyla yeniden kuyruğa alınır. Replikasyondan sonra geriye kalan Lost geçişidir: dirty bir girdiyi tutan tüm üyeler flush'tan önce çökerse yazma kaybolur ve onay almış istemciye bu hiçbir zaman bildirilmez.
+
+Coalescing, write-behind'ın değerinin ikinci kaynağı ve semantik değişikliğinin de ikinci kaynağıdır. Coalescing açıkken (Hazelcast'te `write-coalescing` varsayılan olarak `true`) gecikme penceresi içinde bir anahtarın yalnızca en son değeri veritabanına ulaşır. Beş saniyede bin kez artırılan bir sayaç tek bir veritabanı yazması üretir. Ara durumlar asıl kayıt sisteminde hiç var olmaz; bu yüzden veritabanının değişiklik akışını tüketen her şey, örneğin [Change Data Capture](/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/), bir audit trigger'ı ya da analitik için kullanılan bir replika, sıkıştırılmış ve gecikmeli bir geçmiş görür. Coalescing kapalıyken her değişiklik sırayla yazılır; bu geçmişi korur ama yazma azaltma faydasını ortadan kaldırır.
+
+Write-behind, asıl kayıt sisteminin kim olduğunu da değiştirir. Pencere boyunca güncel tek kopyayı cache tutar; bu yüzden veritabanına doğrudan giden her okuyucu (bir raporlama işi, veritabanını paylaşan başka bir servis, bir olay sırasında sorgu çalıştıran bir operatör) daha eski bir değer okur. Başka bir yazıcı veritabanını doğrudan güncellerse, bir sonraki flush o güncellemenin üzerine hiçbir çakışma tespiti yapmadan cache'in versiyonunu yazar. Write-behind yalnızca cache, önünde durduğu verinin tek yazıcısı olduğunda doğrudur.
+
+### Commit Sonrası Silme Neden En Az Kötü Sıradır
+
+Uygulamanın yönettiği yazma yollarında veritabanı yazması ile cache işlemi dört farklı sırada yapılabilir. Bunları eşzamanlılık altında karşılaştırmak, sektörün varsayılanının neden "commit et, sonra sil" olduğunu ve bu varsayılanın hâlâ neye izin verdiğini gösterir.
+
+| Sıra | Eşzamanlılık altında anomali | Kısmi hatada anomali | Bayatlık şu ana kadar sürer | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Cache'e set, sonra DB'ye yaz | Cache, DB'nin hiç commit etmediği bir değeri tutabilir | DB yazması başarısız olur, cache hayalet bir değer tutar | Sonraki yazma ya da TTL | Asıl kayıt sistemi olan veri için asla |
+| DB'ye yaz, sonra cache'e set | Eşzamanlı yazıcılar eski değeri cache'te bırakabilir | Cache set başarısız olur, eski değer kalır | Sonraki yazma ya da TTL | Anahtar başına tek yazıcı ya da anahtar başına sıralayan bir cache |
+| Cache'ten sil, sonra DB'ye yaz | Silme ile commit arasındaki bir okuma eski değeri geri doldurur | DB yazması başarısız olur, zararsız fazladan bir miss | TTL | Tek başına asla; yalnızca double delete'in ilk yarısı olarak |
+| DB'ye yaz, sonra cache'ten sil | Commit'ten önce yükleyen bir okuma silmeden sonra set edebilir | Silme başarısız olur, eski değer kalır | TTL | Cache-aside için varsayılan |
+
+Son satır race'ten arınmış değildir. Hata modları bölümünde incelenen kalan race, bir okumanın miss alıp eski satırı yazma commit etmeden önce yüklemesini ve `SET`'ini yazıcının silmesinden sonra tamamlamasını gerektirir; yani okumanın yükle-ve-set işleminin tamamı, yazmanın commit-ve-sil işlemini kuşatmalıdır. Bu pencere genellikle her eşzamanlı yazmada açılan diğer satırlardaki pencerelerden çok daha dardır. Kapalı değil yalnızca dar olduğu için her cache-aside girdisinin bir TTL'e de ihtiyacı vardır: TTL, kimsenin fark etmediği bir race'in geride bıraktığı bir değerin ömrünü sınırlayan tek mekanizmadır. Race'i kapatmak doldurmayı koşullu hâle getirmeyi gerektirir: ya Facebook'un memcache'inde olduğu gibi miss'te verilen ve silmeyle geçersizleşen bir lease ile, ya da `SET` sırasında karşılaştırılan bir versiyonla. İkisi de [Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasında anlatılır.
+
+:::tip[TTL yalnızca bir bellek politikası değil, bir doğruluk emniyetidir]
+Bu sayfadaki her stratejinin, bayat bir değeri onu düzeltecek sonraki bir olay olmadan geride bırakan en az bir yolu vardır: kaybolan bir silme, sırası bozulmuş bir set, yarıda kalmış bir write-through. Sonlu bir TTL bunların her birini kalıcı bir hatadan sınırlı bir hataya çevirir. TTL'i bellek baskısına göre değil, kaçırılmış bir invalidation'dan sonra işin tahammül edebileceği bayatlığa göre seçin ve "TTL yok" kararını, eksiksiz olduğu kanıtlanabilen bir invalidation yolu gerektiren bir karar olarak ele alın.
+:::
+
+## Sayısal Örnek: Hit Ratio, Invalidation Miss'leri ve Write-Behind Riski
+
+5 milyon satır üzerinde saniyede 50.000 okuma ve 2.000 yazma alan bir profil servisi, 0,5 ms round trip'li 10 node'luk paylaşılan bir cache ve maliyeti 4 ms olan bir veritabanı okuması varsayalım. Bu bölümdeki tüm sayılar örnek amaçlıdır.
+
+### Veritabanı Yükünü Miss Oranı Belirler
+
+Veritabanının okuma yükü, miss oranı çarpı okuma hızıdır; hit ratio `h` için `R * (1 - h)`. Bir miss'i başarısız `GET`, veritabanı okuması ve `SET` olarak saydığımızda ortalama okuma gecikmesi `0.5 + (1 - h) * 4.5` ms olur.
+
+`h = 0.90` iken veritabanı saniyede 5.000 okuma sunar ve ortalama gecikme 0,95 ms'dir. `h = 0.95` iken saniyede 2.500 okuma ve 0,73 ms. `h = 0.99` iken saniyede 500 okuma ve 0,55 ms. %95'ten %99'a çıkmak ortalama gecikmeden 0,18 ms kazandırır, bunu hiçbir kullanıcı fark etmez; veritabanı okuma yükünü ise beşte birine indirir ve veritabanının ne kadar büyük olması gerektiğine bu karar verir. Hit ratio öncelikle bir kapasite kaldıracıdır. Gecikme etkisi ise kuyrukta ortaya çıkar: %95'te her yirmi istekten biri 5 ms'lik yolu izler; dolayısıyla 20 cache okuması yapan bir sayfa en az birinde `1 - 0.95^20` yani yaklaşık %64 olasılıkla veritabanına gider.
+
+### Invalidation Miss Oranına Taban Koyar
+
+Yazmada silme altında her yazma bir anahtarı kaldırır. Yazılan her anahtarın bir sonraki yazmasından önce yeniden okunduğunu varsayalım; profil verisi için olağan durum budur. Bu durumda her yazma tam olarak bir fazladan miss'e yol açar ve yalnızca yazma hızı miss oranına `2,000 / 50,000 = 4%` katkı yapar. Okumaların %1'i kapasite ve süre dolumu nedeniyle miss alırsa hit ratio yaklaşık %95 olur ve cache belleği eklemek bunu yükseltemez, çünkü %4'ün nedeni eviction değil yazmalardır.
+
+Yazma yolunu write-through'a (veritabanı commit'i, ardından yeni değerin `SET`'i) çevirmek yazma sonrası miss'i ortadan kaldırır ve hit ratio'yu %99'a doğru taşır: veritabanı okumaları saniyede 2.500'den 500'e düşer. Bedeli; silme yerine artık değer taşıyan saniyede 2.000 cache yazması, aynı yazma gecikmesi (bir `SET` bir silmeyle aynı round trip'e mal olur), yeniden okunsun ya da okunmasın yazılan anahtarlara harcanan cache belleği ve yukarıda anlatılan, yazmada silmenin sahip olmadığı eşzamanlı yazıcı race'idir. Bu iş yükü için, her anahtarın aynı anda tek bir yazıcısı varsa, örneğin yazmalar kullanıcıya göre yönlendiriliyorsa, iyi bir takastır. Birkaç servisin eşzamanlı yazdığı bir anahtar için değildir.
+
+### Veritabanı Cache'e Bağımlı Hâle Gelir
+
+Şimdi 10 cache node'undan birini kaybedelim. [Consistent hashing](/distributed-systems/tr/data-management/data-partitioning/consistent-hashing/) ile onun anahtarları, yani anahtar uzayının yaklaşık %10'u ve popülerliğin tekdüze olduğu varsayımıyla okumaların %10'u, kalan node'lara soğuk olarak taşınır. Veritabanı yükü, ayakta kalan %90'daki miss'ler artı kaybedilen %10'un tüm okumaları olur: `0.9 * R * (1 - h) + 0.1 * R`.
+
+```mermaid
+xychart-beta
+    title "Database reads per second vs. hit ratio (illustrative, 50k reads/s)"
+    x-axis "Hit ratio" ["0.80", "0.85", "0.90", "0.95", "0.97", "0.98", "0.99", "0.995"]
+    y-axis "DB reads per second" 0 --> 15000
+    line [10000, 7500, 5000, 2500, 1500, 1000, 500, 250]
+    line [14000, 11750, 9500, 7250, 6350, 5900, 5450, 5225]
+```
+*Alt çizgi: tüm cache node'ları sağlıklı. Üst çizgi: on node'dan biri kaybedilmiş, onun anahtar payı soğuk. Anahtar popülerliğinin tekdüze olduğu varsayılmıştır.*
+
+Hit ratio yükseldikçe iki çizgi arasındaki fark göreli olarak açılır. %80'de bir node'u kaybetmek veritabanı yükünü 1,4 kat artırır; %99'da ise 10,9 kat, saniyede 500'den 5.450 okumaya. %99'daki kararlı durum yüküne göre boyutlandırılmış bir veritabanı tek bir cache node'unun kaybını kaldıramaz. Çizgiler ancak soğuk anahtarlar yeniden doldukça birbirine yaklaşır ve bu da miss hızının kendisiyle olur: popüler anahtarlar saniyeler içinde, kuyruk ise bir TTL boyunca geri döner. Bu, iki operasyonel kuralın sayısal temelidir: veritabanını (ya da önündeki koruyucu katmanı) kararlı duruma göre değil, en az bir cache node'unun kaybından sonraki miss hızına göre boyutlandırın; cache kapasite planlamasını da veritabanı kapasite planlaması olarak ele alın. Facebook'un yanıtı bir gutter pool oldu: memcache makalesine göre bir cluster'ın yaklaşık %1'i kadar küçük bir yedek cache sunucusu kümesi, çöken sunucuların anahtarlarını geçici olarak devralır; böylece miss'ler veritabanlarına düşmez.
+
+### Write-Behind Ne Kazandırır, Neyi Riske Atar
+
+Bunun yerine saniyede 2.000 yazmanın 5 s yazma gecikmesi ve açık coalescing ile bir write-behind cache'ten geçtiğini, bunların %60'ının 1.000 sıcak anahtara (sayaçlar) yapılan artırmalar, %40'ının da farklı anahtarlara gittiğini varsayalım.
+
+Sıcak anahtarlar saniyede 1.200, 5 s'lik pencere başına 6.000 yazma alır; bunlar pencere başına 1.000 store'a, yani saniyede 200'e birleşir. Farklı anahtarlar saniyede 800 store üretir. Veritabanı saniyede 2.000 yerine yaklaşık 1.000 yazma alır, üstelik toplu olarak; bu da yazma başına ek maliyeti daha da azaltır. İstemci yazma gecikmesi yaklaşık 4,5 ms'den yaklaşık 0,5 ms'ye iner.
+
+Risk dirty kümedir. Kararlı durumda kuyruklar yaklaşık 5 s'lik yazma, coalescing sonrası kabaca 5.000 farklı girdi tutar; her biri bir primary'de ve bir backup'ta. Tek bir üyenin çökmesi hiçbir şey kaybettirmez; bir girdiyi tutan iki üyenin de o girdi flush edilmeden çökmesi, o partition için onaylanmış en fazla 5 s'lik yazmayı kaybettirir. Şimdi veritabanının 15 dakika erişilemez olduğunu düşünelim. Flush'lar başarısız olur ve yeniden kuyruğa girer; sıcak anahtarlar 1.000 girdide kalır, farklı anahtarlar ise `800 * 900 = 720,000` girdi biriktirir. Girdi başına varsayılan 1 KB ile dirty küme yaklaşık 0,72 GB, backup'larla 1,44 GB olur ve sıradan veriye göre boyutlandırılmış cache belleğinde tutulur. Veritabanı geri gelip örneğin saniyede 3.000 yazma kabul ettiğinde backlog, yeni yazmalar düşüldükten sonra saniyede `3,000 - 1,000 = 2,000` girdi hızla erir; bu da yaklaşık altı dakika sürer. Bu 21 dakika boyunca, kesinti başladığından beri onaylanan her yazma yalnızca cache belleğinde var olur.
+
+:::danger[Write-behind, veritabanında olmayan yazmaları onaylar]
+Write-behind cache'te onaylanmış bir yazma, veritabanı kadar değil cache'in replikasyonu kadar dayanıklıdır. Dirty bir girdiyi tutan tüm üyeler girdi flush edilmeden çökerse yazma, hiçbir istemciye hata dönmeden kaybolur; bir veritabanı kesintisi de bu pencereyi yazma gecikmesinden kesinti süresi artı boşaltma süresine uzatır. Write-behind'ı yalnızca bu pencere içinde kaybı kabul edilebilir veriler (sayaçlar, görüntülenme takibi, oran istatistikleri) için kullanın ya da kuyruğun cache'ten bağımsız yaşaması için cache ile veritabanı arasına dayanıklı bir log koyun.
+:::
+
+## Stratejilerin Production'da Karşılaştırılması
+
+Stratejiler yalnızca okuma ve yazma mekaniklerinde değil; kritik yola koydukları bileşenlerde ve hata davranışlarında da ayrışır.
+
+| Strateji | Yazmadan sonra okuma tazeliği | Yazma gecikmesi | Onaylanmış yazmaların dayanıklılığı | Cache kesintisi demek | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Cache-aside + silme | Sonraki okuma yeni değeri yükler; dar bir stale-fill race'i | Veritabanı artı bir silme | Veritabanı | Daha yavaş okumalar, veritabanı yük sıçraması | Asıl kayıt sistemi veritabanı olan, çok yazıcılı, okuma ağırlıklı veri için varsayılan |
+| Read-through + silme | Yukarıdaki gibi, miss'lerin anahtar başına coalescing'i ile | Veritabanı artı bir silme | Veritabanı | Doğrudan bir yedek yol yoksa okuma yok | Eşzamanlı miss'leri birleştirilmesi gereken sıcak anahtarlar; loader cache'te olabilir |
+| Write-around | TTL'e kadar bayat | Yalnızca veritabanı | Veritabanı | Daha yavaş okumalar | Bir kez yazılan ya da nadiren yeniden okunan veri; toplu yüklemeler |
+| Write-through | Yeni değer yazmada cache'lenir; cache anahtar başına sıralamazsa eşzamanlı yazıcı yer değişimi | Veritabanı artı cache yazması | Veritabanı | Cache zorunluysa yazmalar başarısız olur | Anahtar başına tek yazıcıyla yazmadan sonra okuma desenleri; invalidation miss'leri baskın |
+| Write-behind | Cache'te taze; veritabanı gecikme artı backlog kadar geride | Bellek yazması | Flush edilene kadar yalnızca cache replikasyonu | Flush edilmemiş girdiler için veri kaybı | Yazma ağırlıklı, kayba toleranslı, tek yazıcılı veri; birleştirilebilir güncellemeler |
+| Refresh-ahead (ek) | Yenileme aralığıyla sınırlı | Değişmez | Değişmez | Temel strateji gibi | Senkron bir miss'in fazla yavaş olduğu küçük sıcak anahtar kümesi |
+
+Tablonun genelinde iki gözlem geçerlidir. Birincisi, tazelikte ya da yazma gecikmesinde cache-aside'ı geçen her strateji bunu, cache'i cache-aside'ın uzak tuttuğu bir yola koyarak yapar: read-through her okumaya, write-through her yazmaya, write-behind dayanıklılığa. İkincisi, hiçbiri okuyucunun gözlemlediği tutarlılık modelini, sınırlı pencereli [eventual consistency](/distributed-systems/tr/data-management/consistency-models/eventual-consistency/)'den daha güçlü bir şeye çevirmez. Bir transferden önce bakiye kontrolü gibi en güncel değere göre karar vermesi gereken bir yol, [Linearizability](/distributed-systems/tr/data-management/consistency-models/linearizability/) sayfasında tartışıldığı gibi asıl kayıt sistemini okumalıdır.
+
+### Gerçek Sistemler Stratejileri Nasıl Uygular
+
+Nishtala ve arkadaşlarının NSDI 2013'te anlattığı Facebook memcache'i, kanonik cache-aside kurulumudur. Web sunucuları miss'te cache'i doldurur ve yazmada anahtarları siler; silmeler ayrıca mcsqueal adlı bir daemon tarafından veritabanı commit log'undan da üretilir. Bu daemon commit edilmiş SQL ifadelerinden invalidation'ları çıkarır ve cache cluster'larına yayar; böylece bir web sunucusunun kaybettiği bir invalidation log'dan yeniden oynatılır. Makaledeki lease'ler hem stale-fill race'ini hem de stampede'leri hedefler: bir miss, anahtara bağlı 64 bitlik bir token döndürür, bir silme bekleyen token'ları geçersiz kılar ve böylece geç gelen bir `SET` reddedilir; token'lar anahtar başına en fazla 10 saniyede bir verilir. Thundering herd'e yatkın bir anahtar kümesi için lease'ler en yüksek veritabanı sorgu hızını saniyede 17.000'den 1.300'e düşürmüştür.
+
+DAX, DynamoDB için iki cache'i olan yönetilen bir read-through ve write-through cache'tir: `GetItem` ve `BatchGetItem` için primary key'e göre anahtarlanan ve varsayılan TTL'i 5 dakika olan bir item cache ile `Query` ve `Scan` sonuçları için istek parametrelerine göre anahtarlanan bir query cache. Yazmalar önce DynamoDB'ye, ardından DAX'e gider. Strongly consistent okumalar DAX'i atlar ve cache'lenmez; bu, karar veren okumaların kaynağa gitmesi gerektiği kuralının yönetilen hâlidir. Dokümantasyon write-through'u yazılan item'lar üzerinden anlatır; bir yazmanın cache'lenmiş sorgu sonuçlarını yenilemediğini, onların kendi TTL'leriyle sona erdiğini varsayarak tasarlayın. DAX'i atlayıp doğrudan DynamoDB'ye yazılan bir item, süre dolumuna ya da eviction'a kadar item cache'e yansımaz.
+
+Hazelcast'in `MapStore`'u read-through'u `MapLoader` üzerinden uygular ve yazma stratejisini tek bir ayarla seçer: `write-delay-seconds` için 0 write-through, pozitif her değer write-behind'dır. `write-batch-size` dirty girdileri `storeAll` çağrılarında gruplar, `write-coalescing` (varsayılan `true`) anahtar başına yalnızca en son değeri tutar ve üye başına kuyruk kapasitesi `hazelcast.map.write.behind.queue.capacity` sistem özelliğiyle sınırlanabilir. 5.2'den bu yana `MapStore` çağrıları varsayılan olarak partition thread'lerinden ayrı bir executor'a aktarılır; böylece yavaş bir veritabanı aynı partition'daki ilgisiz işlemleri artık bloklamaz. Apache Ignite aynı yapıyı cache yapılandırmasındaki `writeBehindEnabled`, flush sıklığı, flush boyutu, batch boyutu ve coalescing ayarlarıyla sunar.
+
+```yaml
+hazelcast:
+  map:
+    profiles:
+      map-store:
+        enabled: true
+        class-name: com.example.ProfileStore  # implements MapStore (load, store, delete)
+        write-delay-seconds: 5      # 0 = write-through, >0 = write-behind
+        write-batch-size: 500       # entries per storeAll call
+        write-coalescing: true      # keep only the latest value per key in the window
+        initial-mode: LAZY          # load on first access, not at startup
+      backup-count: 1               # also replicates the write-behind queue
+      time-to-live-seconds: 600     # backstop expiry for entries loaded via MapLoader
+```
+
+Yapılandırma, stratejileri birbirinden ne kadar az satırın ayırdığını gösterir. `write-delay-seconds` değerini 0'dan 5'e çevirmek, istemci kodunda hiçbir değişiklik olmadan map'in dayanıklılık sözleşmesini "onaylandı, veritabanında demektir"den "onaylandı, iki üyenin belleğinde demektir"e değiştirir; bu ayarın bir veritabanının commit modu kadar dikkatli incelenmesi gerekmesinin nedeni budur.
+
+Süreç içi cache'ler aynı stratejileri daha küçük ölçekte uygular. Caffeine'in loading cache'leri anahtar başına hesaplamayla read-through ve `refreshAfterWrite` ile refresh-ahead sağlar; yerleşik bir write-behind'ı yoktur ve aynı süreç içinde bir uygulama kuyruğundan kurulan bir write-behind, yukarıdaki tüm riskleri hiç replika olmadan devralır. Redis ve Memcached pasif depolardır: doğrudan kullanıldıklarında yalnızca cache-aside'ı desteklerler ve onlarla read-through ya da write-behind uygulama veya framework kodudur; bu ayrım [Memcached ve Redis](/distributed-systems/tr/data-management/distributed-caching/memcached-vs-redis/) sayfasında karşılaştırılır.
+
+### Önemli Parametreler
+
+TTL, fark edilmemiş her bayatlığın ömrünü ve bir negatif cache girdisinin süresini sınırlar; negatif TTL'i pozitif olandan çok daha kısa tutun, çünkü yanlışlıkla yok görünen bir satır genellikle biraz eski bir satırdan daha fazla göze batar. Write-behind'daki yazma gecikmesi, veritabanı yazma azaltımı (uzun gecikmeler daha çok birleştirir) ile kayıp penceresi (uzun gecikmeler daha çok riske atar) arasında doğrudan bir takastır. Batch boyutu, veritabanı round trip'lerini birlikte başarısız olan birimin boyutuyla takas eder: tek bir hatalı kayıtta başarısız olan bir `storeAll`, uygulamaya bağlı olarak tüm batch'i yeniden kuyruğa alabilir. Kuyruk kapasitesi, bir veritabanı kesintisi sırasındaki bellek kullanımını sınırlar; kapasiteye ulaşıldığında cache yazmaları ya reddetmeli ya da bloklamalıdır ve ikisi de heap'in tükenmesinden iyidir. Cache istemcisindeki timeout'lar, yavaş bir cache'in okumaları veritabanı yoluna düşürüp düşürmeyeceğine ya da onları bekletip bekletmeyeceğine karar verir; cache-aside için veritabanı timeout'unun epey altında bir cache timeout'u, yedek yolun gerçekten devreye girmesini sağlar.
+
+## Hata Modları ve İmzaları
+
+Cache hatalarının çoğu hata fırlatmaz. Ya sessizce yanlış veri döndürür ya da yükü planlanmadığı bir yere taşır.
+
+### Cache-Aside'da Stale-Fill Race'i
+
+Tetikleyici: bir okuma miss alır, satırı yükler ve bir yazmanın commit edip anahtarı silmesine yetecek kadar gecikir (bir garbage collection duraklaması, yavaş bir ağ yolu, bir scheduler takılması); ancak bundan sonra okumanın `SET`'i ulaşır. Bir türevi gecikmeli bir replikadan okumaktır: okuma silmeden sonra miss alır, eski satırı leader'ın gerisindeki bir follower'dan yükler ve onu set eder; bu durum [Replikasyon Gecikme Sorunları](/distributed-systems/tr/data-management/replication/replication-lag/) sayfasında anlatılır.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Reader
+    participant C as Cache
+    participant D as Database
+    participant W as Writer
+    R->>C: GET user:42
+    C-->>R: miss
+    R->>D: SELECT user 42
+    D-->>R: version 7
+    rect rgb(70, 40, 40)
+    Note over R: Reader stalls (GC pause)
+    W->>D: UPDATE user 42, commit version 8
+    W->>C: DELETE user:42
+    Note over C: Key absent, nothing to delete
+    R->>C: SET user:42 version 7, TTL 300s
+    end
+    Note over C,D: Cache holds 7, database holds 8, until TTL or next write
+```
+*Stale-fill race'i. 6. adımdaki silme 7. adımdaki bayat set'ten önce gerçekleştiği için hiçbir şeyi korumaz.*
+
+Race için okuyucunun yüklemesinin (3. adım) commit'ten (5. adım) önce, set'inin (7. adım) ise silmeden (6. adım) sonra olması gerekir. Belirtiler: bir kullanıcı bir alanı değiştirir, değişikliği görür ve dakikalar sonra eski değeri yeniden görür; veritabanı doğrudur, cache değildir ve bir cache flush'ı sorunu "düzeltir". Tespit: okumaları örnekleyip cache'teki değerde tutulan bir versiyonu ya da güncelleme zaman damgasını veritabanınınkiyle karşılaştırın; okuma anında versiyonu kaynağınkinden eski olan cache girdilerini sayın. Önleme: lease'ler ya da versiyonlu koşullu set'ler race'i kapatır; kısa bir TTL onu sınırlar; yazmadan sabit bir gecikme sonra yeniden silmek anlamına gelen "double delete" ise pencereyi daraltır ama kapatmaz, çünkü gecikmeden uzun bir takılma yine kazanır. Kurtarma: etkilenen anahtarları silin ya da TTL'i bekleyin.
+
+### Commit Öncesi Invalidation
+
+Tetikleyici: silme bir veritabanı transaction'ının içinde, commit'ten önce yapılır; çoğunlukla güncellemede çalışan bir ORM hook'u ya da repository metodu tarafından. Silme ile commit arasında bir okuyucu miss alır, hâlâ commit edilmiş durumdaki eski satırı yükler ve onu cache'ler; ardından commit, veritabanını cache'ten daha yeni hâle getirir ve arkasından gelecek başka bir silme yoktur. Transaction rollback olursa silme zararsızdır. Belirtiler stale-fill race'ine benzer ama çok daha sık görülür; sıklık, nadir takılmalarla değil yazma eşzamanlılığı ve transaction süresiyle orantılıdır. Tespit: aynı versiyon örneklemesi ve ek olarak bayat girdilerin uzun transaction'larla ilişkilendirilmesi. Önleme: cache işlemlerini yalnızca commit'ten sonra, after-commit hook'larıyla yapın ya da invalidation'ları commit log'undan [Change Data Capture](/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) veya [Outbox Pattern](/distributed-systems/tr/coordination/distributed-transactions/outbox-pattern/) ile türetin; bu yöntem commit ile silme arasında uygulamanın çökmesine de dayanır.
+
+:::caution[ORM cache hook'ları çoğu zaman commit'ten önce çalışır]
+"on update" ya da "after save" gibi adlar taşıyan framework hook'ları sıklıkla transaction commit edildiğinde değil, ifade çalıştırıldığında tetiklenir. Buraya yerleştirilen bir cache silmesi invalidation'ı fazla erken yapar ve eşzamanlı bir okumayı eski satırı cache'lemeye davet eder. Hook'un hangi aşamada çalıştığını framework'ün dokümantasyonundan doğrulayın; açıkça commit'ten sonra çalışan hook'ları ya da veritabanının kendi değişiklik akışından üretilen invalidation'ları tercih edin.
+:::
+
+### Write-Through'da Kaybolan ya da Sırası Bozulan Cache Güncellemeleri
+
+Tetikleyici: veritabanı commit'i başarılı olur ve cache güncellemesi başarısız olur (timeout, cache node failover'ı) ya da iki yazıcının cache güncellemeleri commit'lerinin tersi sırada ulaşır. Belirtiler: yazma hata döndürmüştür ama veritabanı yeni değeri gösterir; ya da nadiren yazılan anahtarlarda cache, veritabanından daha eski bir değeri süresiz tutar. Tespit: veritabanı adımından sonra başarısız olan write-through işlemlerini sayın ve yukarıdaki versiyon karşılaştırmasını çalıştırın. Önleme: cache güncellemesi başarısız olursa anahtarı silmeye geri dönün, silme de başarısız olursa anahtarı asenkron yeniden deneme için kaydedin; eşzamanlı yazıcılar için yazmaları cache katmanında anahtar başına sıraya koyun ya da set'i versiyona koşullayın. Kurtarma: etkilenen anahtarları silin.
+
+### Cache Kaybı ve Miss Fırtınası
+
+Tetikleyici: bir cache node'u çöker, bir cluster yeniden başlar, bir deploy filonun tamamında süreç içi bir cache'i boşaltır ya da bir anahtar şeması değişikliği tüm anahtarları bir anda yeni hâle getirir. Belirtiler: cache küçüldüğü anda veritabanı CPU'su ve bağlantı sayısı sıçrar; tüm endpoint'lerde gecikme artar; veritabanı doyarsa timeout'lar retry'ları tetikler ve aşırı yük, cache toparlandıktan sonra da sürebilir; bu, [Retry Fırtınaları ve Metastabil Hatalar](/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasında anlatılan örüntüdür. Tespit: cache node'u başına hit ratio ve miss hızı, veritabanı saniye başına sorgu sayısı ve bağlantı havuzu doygunluğu, birlikte çizilmiş olarak. Önleme: sayısal örnekteki tek-node-kaybı çizgisine göre boyutlandırın, yerine gelen node'u trafik almadan önce ısıtın, şema değişikliklerini versiyonlu önekler ile anahtar anahtar yayın, miss'leri birleştirin ve veritabanı çağrılarının kuyrukta birikmesine izin vermek yerine yük atın ya da [circuit breaker](/distributed-systems/tr/resilience/protection-patterns/circuit-breaker/) ile kesin. Bu hatanın filo ölçeğindeki hâli [Hata Yayılımı](/distributed-systems/tr/foundations/system-models/cascading-failure/) sayfasında anlatılır.
+
+### Write-Behind Backlog'u ve Kaybı
+
+Tetikleyici: yazmalar sürerken asıl kayıt sistemi yavaşlar ya da erişilemez olur veya dirty girdiler tutan bir üye çifti çöker.
+
+```mermaid
+timeline
+    title Illustrative write-behind incident (5 s delay, 2,000 writes/s)
+    T+0 min : Database primary fails over
+            : Stores fail and entries are re-queued
+    T+5 min : Dirty set at 240,000 entries
+            : Cache heap rises, garbage-collection pauses lengthen
+    T+12 min : One cache member stalls in a long GC pause
+             : Its partitions migrate and backups are promoted
+    T+15 min : Database returns, backlog drains at 2,000 per second net
+    T+18 min : A second member crashes before its backlog flushes
+             : Unflushed entries held on both it and the stalled member are lost
+    T+21 min : Backlog drained, lost writes found only by reconciliation
+```
+*Bir veritabanı kesintisinin write-behind'ın saniyeler süren penceresini onlarca dakikalık bir kayıp penceresine nasıl çevirdiğini gösteren varsayımsal bir zaman çizelgesi; gerçek bir olay değildir.*
+
+Zaman çizelgesi write-behind hatalarının neden birbirini büyüttüğünü gösterir. Veritabanı kesintisi tek başına hiçbir şey kaybettirmez ama dirty kümeyi büyütür; bu heap baskısını artırır, heap baskısı garbage collection duraklamalarını uzatır, uzayan duraklamalar üyeleri çökmüş gibi gösterir ve dirty küme en büyük hâlindeyken partition taşımasını tetikler. Tespit: üye başına kuyruk boyutu (Hazelcast'in yerel map istatistikleri bir dirty entry sayısı raporlar), store hata sayıları, en eski dirty girdinin yaşı ve heap kullanımı; alarmı en eski dirty girdinin yaşına kurun, çünkü gerçek risk penceresi odur. Önleme: yazmaların belleği tüketmek yerine reddedilmesi ya da yavaşlatılması için kuyruk kapasitesini sınırlayın, en az bir backup tutun, kapasiteye ulaşılmadan çok önce alarm verin ve önemli veriler için cache ile veritabanı arasına dayanıklı bir log koyun. Kurtarma mutabakat gerektirir: etkilenen pencere için cache'in görünümünü ya da istemcilerin kayıtlarını veritabanıyla karşılaştırın, çünkü cache neyi kaybettiğini bildirmez.
+
+### Penetration ve Sıcak Miss'ler
+
+Tetikleyici: var olmayan anahtarlar için okumalar (rastgele ID'ler, silinmiş kayıtlar, tarayıcılar) ya da süresinin dolduğu anda tek bir aşırı sıcak anahtar için okumalar. Belirtiler: genel hit ratio sağlıklı görünürken veritabanı yükü artar, çünkü miss'ler küçük bir anahtar kümesinde yoğunlaşır. Tespit: en çok miss alan anahtarlar, veritabanının yavaş sorgu ve sorgu sıklığı görünümlerinin parametreye göre gruplanması ve anahtar öneki başına miss oranı. Önleme: kısa TTL'li negatif önbellekleme, varlık için bir Bloom filter, istemci başına rate limit ve sıcak anahtarlar için coalescing ya da erken yenileme; bunlar [Cache Stampede ve Thundering Herd](/distributed-systems/tr/data-management/distributed-caching/cache-stampede/) ile [Çarpıklık ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfalarında anlatılır.
+
+### Hata İmzalarına Toplu Bakış
+
+| Hata | Strateji | Dışarıdan belirti | Tespit sinyali | Önleme |
+|---|---|---|---|---|
+| Stale-fill race'i | Cache-aside, read-through | Bir yazmadan dakikalar sonra eski değer yeniden görünür | Örneklenen okumalarda versiyon uyuşmazlığı | Lease'ler ya da versiyonlu set'ler; kısa TTL |
+| Commit öncesi invalidation | Uygulamanın sildiği her strateji | Uzun transaction'lara bağlı sık bayat girdiler | Transaction süresiyle ilişkili bayat girdiler | After-commit hook'ları, CDC ya da outbox ile invalidation |
+| Kaybolan ya da sırası bozulan güncelleme | Write-through | Yazmada hata ama DB güncellenmiş; eski değer kalıcı | DB sonrası hata sayısı, versiyon uyuşmazlığı | Hatada silme; anahtar başına sıralama; koşullu set |
+| Miss fırtınası | Hepsi, en kötüsü yüksek hit ratio'da | Cache küçülünce veritabanı doyar | DB QPS ve bağlantılarla birlikte node başına miss hızı | Node kaybına göre kapasite, ısıtma, coalescing, yük atma |
+| Backlog ve kayıp | Write-behind | Veritabanı çok geride; üye hatalarından sonra sessiz kayıp | En eski dirty girdinin yaşı, kuyruk boyutu, store hataları | Kuyruk sınırları, backup'lar, dayanıklı log, mutabakat |
+| Penetration | Negatif önbelleklemesi olmayan hepsi | Var olmayan anahtarlardan gelen DB yükü | En çok miss alan anahtarlar, parametreye göre sorgu sıklığı | Negatif önbellekleme, Bloom filter, rate limit |
+
+## Strateji Seçimi
+
+Cache'in neyde ve ne kadar süreyle yanılmasına izin verildiğinden başlayın, sonra bu sınır içinde kalan en ucuz stratejiyi seçin.
+
+Veritabanı asıl kayıt sistemi olduğunda, veriyi birden fazla servis ya da instance yazdığında, okumalar yazmalardan baskın olduğunda ve okuma yolu nadir race durumunda TTL ile sınırlı bayatlığa tahammül edebildiğinde, varsayılan olarak commit sonrası silmeli ve TTL'li cache-aside kullanın. Bu, cache'i dayanıklılık yolunun dışında tutar ve cache kapalıyken okumaların veritabanına düşmesine izin verir. Stale-fill race'i gözlemlendiyse ya da verinin bayatlığı kullanıcıya görünüyorsa lease'ler veya versiyonlu set'ler ekleyin; tek tek anahtarlar eşzamanlı miss'lerin önem taşıyacağı kadar sıcaksa coalescing ekleyin.
+
+Cache katmanı loader'a sahip olabiliyorsa (bir veri grid'i, DAX gibi yönetilen bir servis ya da süreç içi bir loading cache) ve anahtar başına coalescing, cache'i her okuma yoluna koymaya değiyorsa read-through kullanın. Erişilebilirlik için cache'in isteğe bağlı olması gerekiyorsa ve doğrudan bir yedek yolu sürdüremiyorsanız kullanmayın.
+
+Okumalar aynı anahtara yapılan yazmaları sık sık izliyorsa, yani miss oranına invalidation miss'leri hâkimse, ve bir anahtara yapılan yazmalar tek bir yazıcı ya da yazmaları anahtar başına sıralayan bir cache tarafından sıraya konuyorsa write-through kullanın. Bağımsız süreçlerden eşzamanlı yazıcıları olan anahtarlar için uygulama seviyesinde write-through kullanmayın; bunun yerine yeniden sıralamaya karşı idempotent olan yazmada silmeyi kullanın.
+
+Write-behind'ı yalnızca şunların hepsi geçerliyse kullanın: verinin tek yazıcısı cache'tir; onaylanmış yazmaların son yazma gecikmesi kadarlık kısmını (ve bir veritabanı kesintisi sırasında daha fazlasını) kaybetmek kabul edilebilirdir ya da dayanıklı bir log ile karşılanmıştır; veritabanının alt akış tüketicileri gecikmeli ve birleştirilmiş bir geçmişi kabul edebilir; ekip en eski dirty girdinin yaşını izler. Sayaçlar, presence bilgisi, görüntülenme istatistikleri ve oturum etkinliği tipik uygun örneklerdir. Para, sipariş, envanter ya da bir veritabanı kısıtının veya başka bir servisin hemen görmesi gereken hiçbir şey için kullanmayın; bu yazmalar asıl kayıt sisteminin commit'ine ihtiyaç duyar ve maliyetini düşürmek için bellekten onay yerine batching, [idempotent](/distributed-systems/tr/communication/api-gateway/idempotency/) asenkron işleme ya da daha hızlı bir depo daha iyi bir yoldur.
+
+Veri okunduğu kadar sık yazılıyorsa, her okumanın en son commit edilmiş durumu yansıtması gerekiyorsa ya da veritabanı okuma yükünü zaten gecikme hedefi içinde ve payla birlikte karşılıyorsa hiç cache kullanmayın; bu durumlar için eklenen bir cache, bir kapasite sorununu çözmeden bir tutarlılık sorunu ekler. Yüksek bir hit ratio'nun yalnızca kararlı duruma göre boyutlandırılmış bir veritabanını haklı çıkarmasına da izin vermeyin: bir cache'i değerli kılan hit ratio, veritabanının o cache olmadan ne kadar kötü çökeceğini ölçen sayının ta kendisidir.
+
+:::note[Cache'ler, replikalar ve materialized view'lar farklı şeylerdir]
+Bir cache kaynağın verisinin bir alt kümesini tutar, herhangi bir girdiyi herhangi bir anda düşürebilir ve okumalarla doldurulur. Bir read replica verinin tamamını tutar ve kaynağın replikasyon log'uyla doldurulur; bayatlığı [replikasyon gecikmesi](/distributed-systems/tr/data-management/replication/replication-lag/)'dir. Bir [materialized view](/distributed-systems/tr/microservice-patterns/data-management-patterns/materialized-view/) verinin türetilmiş bir biçimini tutar, eksiksizdir ve olaylarla güncel tutulur. Method ve URI'ye göre anahtarlanan ve standart tazelik başlıklarını kullanan HTTP ve CDN önbelleklemesi [REST](/distributed-systems/tr/communication/synchronous-protocols/rest/) sayfasında anlatılır.
+:::
+
+## İleri Okuma
+
+- Rajesh Nishtala, Hans Fugal, Steven Grimm, Marc Kwiatkowski, Herman Lee, Harry C. Li, Ryan McElroy, Mike Paleczny, Daniel Peek, Paul Saab, David Stafford, Tony Tung, and Venkateshwaran Venkataramani, *Scaling Memcache at Facebook*, USENIX NSDI, 2013.
+- Amazon Web Services, *DAX: How It Works* and *DAX and DynamoDB Consistency Models*, Amazon DynamoDB Developer Guide (current edition).
+- Hazelcast, *Configuring a MapStore* and *Loading and Storing Persistent Data*, Hazelcast Platform documentation (5.x).
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017.
+- John L. Hennessy and David A. Patterson, *Computer Architecture: A Quantitative Approach*, Morgan Kaufmann, 6th edition, 2017 (write-through and write-back policies in hardware caches).

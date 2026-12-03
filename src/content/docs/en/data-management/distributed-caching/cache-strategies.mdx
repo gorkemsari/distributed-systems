@@ -1,5 +1,335 @@
 ---
 title: "Cache Strategies: Cache-Aside, Read-Through, Write-Through, Write-Behind"
-sidebar:
-  order: 1
+description: "How caching strategies order cache and database operations, which races and loss windows that order creates, and how to size hit ratio and write-behind risk."
+lastUpdated: 2026-12-03
 ---
+
+A cache strategy is the protocol that decides, for every read and every write, which of two copies of a value is touched first and who touches it: the application, or the cache acting on the application's behalf. Cache-aside and read-through answer the read question (who loads a missing value from the database). Write-through, write-behind, and plain invalidation answer the write question (when the database is written relative to the cache, and whether the cache copy is updated, deleted, or left alone). The two questions are independent, so real systems combine one answer from each: Facebook's memcache tier is cache-aside with delete-on-write, Amazon DynamoDB Accelerator (DAX) is read-through with write-through, and a Hazelcast map with a `MapStore` is read-through with either write-through or write-behind depending on one setting.
+
+The core trade-off is that the cache and the database are two stores with no shared transaction. Any write path that touches both executes two operations that can be reordered, interleaved with other clients, or half-completed by a crash. Each strategy chooses where that gap sits. Invalidation-based strategies accept extra misses and a narrow race to keep the database as the only source of truth. Write-through accepts higher write latency and a dual-write inconsistency to keep recently written values hot. Write-behind accepts a window of acknowledged writes that exist only in cache memory in exchange for write latency close to a memory store's and for coalescing many writes into one. No strategy makes the cache linearizable with the database; they differ in how stale a read can be, for how long, and what a crash costs.
+
+A second trade-off is coupling. The higher the hit ratio, the less load the database carries in normal operation and the more completely it depends on the cache being present. A database sized for a 99% hit ratio is not a backstop for the cache; it is a component that fails when the cache does. This page covers the strategies' mechanics, their ordering arguments, and their failure modes. How entries become invalid over time (TTL, event-driven invalidation, versioned keys) is covered in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/); concurrent misses on one key in [Cache Stampede and Thundering Herd](/distributed-systems/en/data-management/distributed-caching/cache-stampede/); and in-process versus shared caches in [Distributed vs. Local Cache](/distributed-systems/en/data-management/distributed-caching/distributed-vs-local/).
+
+```mermaid
+flowchart LR
+    subgraph READ["Read side: who fills on a miss"]
+        CA["Cache-aside: application reads DB and sets cache"]
+        RT["Read-through: cache calls a loader"]
+        RA["Refresh-ahead: cache reloads before expiry"]
+    end
+    subgraph WRITE["Write side: when the DB is written"]
+        INV["Invalidate: write DB, delete key"]
+        WA["Write-around: write DB, leave cache to TTL"]
+        WT["Write-through: write DB and cache before ack"]
+        WB["Write-behind: write cache, ack, flush DB later"]
+    end
+    READ ---|"any read choice combines with any write choice"| WRITE
+```
+*The two independent decisions behind every cache strategy. Refresh-ahead is a read-through variant; write-around is invalidation without the delete.*
+
+The left group differs in where the miss-handling code lives and whether concurrent misses on one key are merged; the right group differs in when the database sees a write and what happens to the cached copy. The diagram is also a reminder that names like "cache-aside" usually describe only the read side: a team that says it uses cache-aside has not yet said whether writes delete the key, update it, or ignore it, and that choice decides most of the anomalies below.
+
+## Read Path: Who Fills the Cache on a Miss
+
+Every read strategy has the same three outcomes: a hit returns the cached value, a miss loads the value from the system of record, and the loaded value is stored with some expiry. They differ in which process performs the load, how concurrent misses for one key interact, and whether a value can be reloaded before it expires.
+
+### Cache-Aside: The Application Owns the Miss
+
+In cache-aside (also called look-aside, and described by Facebook as a demand-filled look-aside cache), the cache is a passive key-value store that knows nothing about the database. The application reads the cache; on a miss it queries the database, writes the result into the cache with a TTL (time to live, the duration after which the entry expires), and returns it. On a write, the application updates the database and then deletes the cache key, so that the next read misses and loads the new value.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as App instance
+    participant C as Cache
+    participant D as Database
+    A->>C: GET user:42
+    C-->>A: miss
+    A->>D: SELECT user 42
+    D-->>A: row (version 7)
+    A->>C: SET user:42 v7 TTL 300s
+    Note over A,D: Later, a write to the same row
+    A->>D: UPDATE user 42 (commit, version 8)
+    D-->>A: committed
+    A->>C: DELETE user:42
+    A->>C: GET user:42
+    C-->>A: miss, reload sees version 8
+```
+*Cache-aside read and delete-on-write. The cache never talks to the database; every arrow into the database originates in application code.*
+
+Steps 1 to 5 are the fill path, and step 5 is an unconditional `SET`: the cache accepts whatever value the application presents, with no check that it is newer than what it may already hold. Steps 7 to 9 are the write path, and the order matters: the database commits first, the delete follows. Deleting rather than updating is a deliberate choice; the memcache paper gives the reason that deletes are idempotent. A delete can be retried, duplicated, or reordered with another delete without leaving a wrong value, whereas two concurrent `SET` calls carrying different versions can arrive in either order and leave the older one in place. Deleting also avoids populating the cache with values nobody reads.
+
+Cache-aside has two structural properties that follow from the application owning the miss. First, failure of the cache degrades to a slower path rather than an outage: if `GET` fails or times out, the application can read the database directly, which is why most large deployments start here. Second, nothing merges concurrent misses. A thousand requests that miss on the same key at the same moment run a thousand identical database queries and a thousand `SET` calls, unless the application adds coalescing or leases, techniques covered in [Cache Stampede and Thundering Herd](/distributed-systems/en/data-management/distributed-caching/cache-stampede/).
+
+### Read-Through: The Cache Owns the Loader
+
+In read-through, the application calls only the cache. On a miss the cache invokes a loader (a callback or plugin registered with the cache) that reads the system of record, stores the result, and returns it. The read logic is the same as cache-aside; what changes is where it runs and what the cache can therefore guarantee.
+
+Because the cache sees every miss for a key, it can serialize them. Caffeine's `LoadingCache`, the in-process Java library, computes a missing entry once per key while concurrent callers for that key wait for the same result. Spring's `@Cacheable(sync = true)` requests the same behavior from the underlying provider. A distributed read-through cache such as Hazelcast's `MapLoader` performs the load on the member that owns the key's partition, so one member, not every client, issues the query. Coalescing is the main practical reason to prefer read-through: it bounds database load for a hot key at one query per key per load duration, independent of the number of clients.
+
+The price is coupling. The cache is now on the critical path for every read and holds the database credentials, connection pool, and query logic. If the cache cluster is unavailable, the application has no code path to the data unless it keeps a direct fallback, which reintroduces cache-aside. Read-through also moves schema knowledge into the cache tier: changing what a key maps to requires deploying the loader, not only the application.
+
+### Refresh-Ahead and Negative Caching
+
+Refresh-ahead is a read-through refinement that reloads an entry before it expires, so that a frequently read key never takes a synchronous miss. Caffeine's `refreshAfterWrite` marks an entry eligible for refresh after a duration; the first read after that point triggers an asynchronous reload and still returns the old value, and only an entry past its hard expiry blocks the caller. Refresh-ahead turns the staleness bound into the refresh interval plus load time, and it spends database capacity on keys that might not be read again; it is worth it for a small set of hot keys whose miss latency matters, and wasteful applied to a long tail.
+
+Negative caching stores the fact that a key does not exist, typically as a sentinel value with a TTL much shorter than that of real entries. Without it, every read of a nonexistent key misses and reaches the database, and a client (buggy or hostile) that requests random IDs bypasses the cache entirely, an attack sometimes called cache penetration. The sentinel converts those reads into hits; its short TTL bounds how long a newly created row appears missing. When the key space of possible misses is too large to cache, a [Bloom filter](/distributed-systems/en/data-management/storage-engines/bloom-filters/) of existing keys in front of the cache rejects most nonexistent keys without either store.
+
+## Write Path: Invalidate, Write Through, or Write Behind
+
+The write strategies decide two things: whether the client's acknowledgment waits for the database, and what happens to the cached copy. Those two choices determine durability, write latency, and how long a reader can see an old value.
+
+### Invalidation and Write-Around
+
+With invalidation, the application writes the database and then deletes the key, as in steps 7 to 9 of the cache-aside diagram. With write-around, it writes the database and does not touch the cache at all, relying on TTL for freshness. Write-around is appropriate only when the read path tolerates staleness up to the full TTL, or when writes are to keys that are rarely read soon afterward (bulk imports, log-like data), where touching the cache would only evict useful entries.
+
+Both keep the database as the single source of truth, which is their main strength: a crash at any point loses nothing that was acknowledged, because acknowledgment follows the database commit. Their main cost is that every write creates a future miss. If a key is written and then read again before its next write, the read after the write always goes to the database, so the write rate imposes a floor on the miss rate that no amount of cache memory removes. The worked example below quantifies that floor.
+
+### Write-Through: Synchronous Update of Both Copies
+
+In write-through, a write updates the system of record and the cache before the client is acknowledged. When the cache owns the writer, as in Hazelcast with `write-delay-seconds` set to 0 or in DAX, the client sends one write to the cache and the cache performs both. DAX documents its order explicitly: data is first written to the DynamoDB table and then to the DAX cluster, and the operation succeeds only if both writes succeed. Hazelcast calls `MapStore.store` before `put` returns and propagates any exception from the store to the caller.
+
+Database-first is the only safe order. If the cache were written first and the database write then failed, readers would see a value that never existed in the system of record, and it would persist until the entry expired or was overwritten. With the database first, a failure after the database commit but before the cache update leaves the cache holding the previous value, which is stale but was once true. This is the residual dual-write problem of write-through: the operation reports failure to the client even though the database committed, and the cache disagrees with the database until the next write or expiry. A client that retries the write repairs it; a client that gives up leaves the stale entry for up to one TTL.
+
+Write-through keeps recently written values hot, which removes the post-write miss that invalidation creates. It does not make concurrent writers safe. When two clients write the same key, each performs "write database, then write cache" as two steps, and nothing forces the cache updates to occur in the same order as the database commits. Writer A can commit first and update the cache last, leaving A's older value in the cache after B's newer one, with no expiry short of the TTL to correct it. A cache that owns the writer can close this gap by serializing writes per key on the owning member, which is what partitioned data grids do; application-level write-through across independent instances cannot, unless the cache update is conditional on a version, the mechanism covered under versioned keys in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/).
+
+### Write-Behind: Acknowledge From Memory, Flush Later
+
+In write-behind (also called write-back, the term used for CPU and operating-system caches), the cache applies a write to its own copy, records the entry as dirty, acknowledges the client, and writes to the system of record later in the background. Write latency becomes that of a memory store, the database sees batched writes instead of individual ones, and repeated writes to the same key between flushes can be merged into one. The same mechanism governs the Linux page cache, where a `write()` returns once the page is dirty in memory and the kernel's flusher threads persist it later, which is why a durable database calls `fsync` as covered in [Write-Ahead Log](/distributed-systems/en/data-management/storage-engines/write-ahead-log/).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Clean: loaded or flushed
+    Clean --> Dirty: write acknowledged to client
+    Dirty --> Dirty: further write, coalesced into one entry
+    Dirty --> Flushing: write delay elapsed, batch formed
+    Flushing --> Clean: store succeeded
+    Flushing --> Dirty: store failed, entry re-queued
+    Dirty --> Lost: owner and backup fail before flush
+    Lost --> [*]
+```
+*Lifecycle of one entry under write-behind. Only the Clean state is durable in the system of record.*
+
+The state machine shows where write-behind's guarantees end. A client's acknowledgment happens on the transition into Dirty, but durability in the database happens only on the transition back to Clean. Every acknowledged write spends at least the configured write delay in a state that exists only in cache memory, and longer if the database is slow or down, because a failed store returns the entry to Dirty rather than discarding it. Hazelcast documents both halves of this behavior: dirty entries are queued on the primary member and on a backup member for fault tolerance, and an entry whose store fails is retried and then re-queued with a log message. The Lost transition is what remains after replication: if every member holding a dirty entry fails before the flush, the write is gone, and the client that received an acknowledgment is never told.
+
+Coalescing is the second source of write-behind's value and the second source of its semantic change. With coalescing on (Hazelcast's `write-coalescing` defaults to `true`), only the latest value of a key within the delay window reaches the database. A counter incremented a thousand times in five seconds produces one database write. The intermediate states never exist in the system of record, so anything that consumes the database's change stream, such as [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/), an audit trigger, or a replica used for analytics, sees a compressed and delayed history. With coalescing off, every change is written in order, which preserves history but removes the write-reduction benefit.
+
+Write-behind also changes who the system of record is. For the duration of the window, the cache holds the only current copy, so any reader that goes to the database directly (a reporting job, another service sharing the database, an operator running a query during an incident) reads an older value. If another writer updates the database directly, the next flush overwrites that update with the cache's version without any conflict detection. Write-behind is correct only when the cache is the single writer of the data it fronts.
+
+### Why Delete-After-Commit Is the Least Bad Order
+
+Application-managed write paths have four possible orderings of the database write and the cache operation. Comparing them under concurrency shows why the industry default is "commit, then delete", and what that default still allows.
+
+| Order | Anomaly under concurrency | Anomaly on partial failure | Staleness persists until | When to prefer |
+|---|---|---|---|---|
+| Set cache, then write DB | Cache can hold a value the DB never committed | DB write fails, cache holds a phantom value | Next write or TTL | Never for data with a system of record |
+| Write DB, then set cache | Concurrent writers can leave the older value cached | Cache set fails, old value stays | Next write or TTL | Single writer per key, or a cache that serializes per key |
+| Delete cache, then write DB | A read between delete and commit refills the old value | DB write fails, harmless extra miss | TTL | Never alone; only as the first half of a double delete |
+| Write DB, then delete cache | A read that loaded before the commit can set after the delete | Delete fails, old value stays | TTL | Default for cache-aside |
+
+The last row is not race-free. The remaining race, examined in the failure section, requires a read to miss, load the old row before the write commits, and then complete its `SET` after the writer's delete, so the read's whole load-and-set must straddle the write's commit-and-delete. That window is typically far narrower than the windows in the other rows, which open on every concurrent write. Because it is narrow rather than closed, every cache-aside entry also needs a TTL: the TTL is the only mechanism that bounds the lifetime of a value left behind by a race nobody detected. Closing the race requires making the fill conditional, either with a lease issued on miss and invalidated by the delete, as Facebook's memcache does, or with a version compared on `SET`; both are covered in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/).
+
+:::tip[A TTL is a correctness backstop, not only a memory policy]
+Every strategy on this page has at least one path that leaves a stale value without any later event to correct it: a lost delete, an out-of-order set, a write-through that failed halfway. A finite TTL turns each of those from a permanent error into a bounded one. Choose the TTL from the staleness the business can tolerate after a missed invalidation, not from memory pressure, and treat "no TTL" as a decision that requires a provably complete invalidation path.
+:::
+
+## Worked Example: Hit Ratio, Invalidation Misses, and Write-Behind Exposure
+
+Assume a profile service with 50,000 reads per second and 2,000 writes per second over 5 million rows, a shared cache on 10 nodes with 0.5 ms round trips, and a database read costing 4 ms. All numbers in this section are illustrative.
+
+### Database Load Is Set by the Miss Rate
+
+The database's read load is the miss rate times the read rate, `R * (1 - h)` for hit ratio `h`. Mean read latency, counting a miss as the failed `GET`, the database read, and the `SET`, is `0.5 + (1 - h) * 4.5` ms.
+
+At `h = 0.90`, the database serves 5,000 reads per second and mean latency is 0.95 ms. At `h = 0.95`, it serves 2,500 reads per second at 0.73 ms. At `h = 0.99`, it serves 500 reads per second at 0.55 ms. Moving from 95% to 99% saves 0.18 ms of mean latency, which no user notices, and cuts database read load by a factor of five, which decides how large the database must be. Hit ratio is primarily a capacity lever. The latency effect appears in the tail instead: at 95%, one request in twenty takes the 5 ms path, so a page that issues 20 cache reads hits the database on at least one of them with probability `1 - 0.95^20`, about 64%.
+
+### Invalidation Puts a Floor Under the Miss Rate
+
+Under delete-on-write, each write removes a key. Assume every written key is read again before its next write, the common case for profile data. Then each write causes exactly one extra miss, and the write rate alone contributes `2,000 / 50,000 = 4%` to the miss rate. With 1% of reads missing for capacity and expiry reasons, the hit ratio is about 95%, and adding cache memory cannot raise it, because the 4% is caused by writes, not by eviction.
+
+Switching the write path to write-through (database commit, then `SET` of the new value) removes the post-write miss and moves the hit ratio toward 99%: database reads fall from 2,500 to 500 per second. The cost is 2,000 cache writes per second that now carry values instead of deletes, the same write latency (a `SET` costs the same round trip as a delete), cache memory spent on written keys whether or not they are reread, and the concurrent-writer race described above, which delete-on-write does not have. For this workload, that is a good trade if each key has a single writer at a time, for example because writes are routed by user. For a key written concurrently by several services, it is not.
+
+### The Database Becomes Dependent on the Cache
+
+Now lose one of the 10 cache nodes. With [consistent hashing](/distributed-systems/en/data-management/data-partitioning/consistent-hashing/), its keys, about 10% of the key space and, assuming uniform popularity, 10% of reads, move to the remaining nodes cold. The database load becomes the misses on the surviving 90% plus all reads of the lost 10%: `0.9 * R * (1 - h) + 0.1 * R`.
+
+```mermaid
+xychart-beta
+    title "Database reads per second vs. hit ratio (illustrative, 50k reads/s)"
+    x-axis "Hit ratio" ["0.80", "0.85", "0.90", "0.95", "0.97", "0.98", "0.99", "0.995"]
+    y-axis "DB reads per second" 0 --> 15000
+    line [10000, 7500, 5000, 2500, 1500, 1000, 500, 250]
+    line [14000, 11750, 9500, 7250, 6350, 5900, 5450, 5225]
+```
+*Lower line: all cache nodes healthy. Upper line: one of ten nodes lost, its share of keys cold. Uniform key popularity is assumed.*
+
+The gap between the lines widens in relative terms as hit ratio rises. At 80%, losing a node raises database load by 1.4x; at 99%, by 10.9x, from 500 to 5,450 reads per second. A database sized for its steady-state load at 99% cannot absorb the loss of a single cache node. The lines converge again only as the cold keys refill, which happens at the miss rate itself, so popular keys return within seconds and the tail over one TTL. This is the quantitative basis for two operational rules: size the database (or a protective layer in front of it) for the miss rate after losing at least one cache node, not for the steady state, and treat cache capacity planning as database capacity planning. Facebook's answer was a gutter pool, a small set of spare cache servers, about 1% of a cluster according to the memcache paper, that temporarily take over the keys of failed servers so that misses do not land on the databases.
+
+### What Write-Behind Buys and Risks
+
+Assume instead that the 2,000 writes per second go through a write-behind cache with a 5 s write delay and coalescing enabled, and that 60% of them are increments to 1,000 hot keys (counters) while 40% go to distinct keys.
+
+The hot keys receive 1,200 writes per second, 6,000 per 5 s window, which coalesce to 1,000 stores per window, or 200 per second. The distinct keys produce 800 stores per second. The database receives about 1,000 writes per second instead of 2,000, and in batches, which reduces per-write overhead further. Client write latency drops from about 4.5 ms to about 0.5 ms.
+
+The exposure is the dirty set. In steady state the queues hold about 5 s of writes, roughly 5,000 distinct entries after coalescing, each on a primary and one backup. A single member failure loses nothing; losing both members that hold an entry before it flushes loses up to 5 s of acknowledged writes for that partition. Now let the database be unavailable for 15 minutes. Flushes fail and re-queue, the hot keys stay at 1,000 entries, and the distinct keys accumulate `800 * 900 = 720,000` entries. At an assumed 1 KB per entry, the dirty set is about 0.72 GB, 1.44 GB with backups, held in cache memory that was sized for ordinary data. When the database returns and accepts, say, 3,000 writes per second, the backlog drains at `3,000 - 1,000 = 2,000` entries per second net of new writes, which takes about six minutes. For those 21 minutes, every acknowledged write since the outage began exists only in cache memory.
+
+:::danger[Write-behind acknowledges writes the database does not have]
+An acknowledged write in a write-behind cache is as durable as the cache's replication, not as the database. If all members holding a dirty entry fail before it is flushed, the write is lost with no error to any client, and a database outage extends that window from the write delay to the outage duration plus the drain time. Use write-behind only for data whose loss within that window is acceptable (counters, view tracking, rate statistics), or put a durable log between the cache and the database so that the queue survives the cache.
+:::
+
+## Comparing the Strategies in Production
+
+The strategies differ in more than their read and write mechanics; they place different components on the critical path and fail differently.
+
+| Strategy | Read freshness after a write | Write latency | Durability of acknowledged writes | Cache outage means | When to prefer |
+|---|---|---|---|---|---|
+| Cache-aside + delete | Next read loads new value; narrow stale-fill race | Database plus one delete | Database | Slower reads, database load spike | Default for read-heavy data with a database of record and many writers |
+| Read-through + delete | As above, with per-key coalescing of misses | Database plus one delete | Database | No reads unless a direct fallback exists | Hot keys whose concurrent misses must be merged; cache can own the loader |
+| Write-around | Stale up to TTL | Database only | Database | Slower reads | Write-once or rarely reread data; bulk loads |
+| Write-through | New value cached at write; concurrent-writer reorder unless the cache serializes per key | Database plus cache write | Database | Writes fail if the cache is required | Read-after-write patterns with a single writer per key; invalidation misses dominate |
+| Write-behind | Fresh in cache; database lags by delay plus backlog | Memory write | Cache replication only, until flushed | Data loss for unflushed entries | Write-heavy, loss-tolerant, single-writer data; coalescable updates |
+| Refresh-ahead (add-on) | Bounded by refresh interval | Unchanged | Unchanged | As the base strategy | Small set of hot keys where a synchronous miss is too slow |
+
+Two observations cut across the table. First, every strategy that improves freshness or write latency over cache-aside does so by putting the cache on a path that cache-aside keeps it off: read-through on every read, write-through on every write, write-behind on durability. Second, none of them changes the consistency model the reader observes into something stronger than [eventual consistency](/distributed-systems/en/data-management/consistency-models/eventual-consistency/) with a bounded window. A path that must decide something on the latest value, such as checking a balance before a transfer, must read the system of record, as discussed in [Linearizability](/distributed-systems/en/data-management/consistency-models/linearizability/).
+
+### How Real Systems Implement the Strategies
+
+Facebook's memcache, described by Nishtala et al. at NSDI 2013, is the canonical cache-aside deployment. Web servers fill the cache on miss and delete keys on write; deletes are also generated from the database commit log by a daemon called mcsqueal, which extracts invalidations from committed SQL statements and broadcasts them to cache clusters, so that an invalidation lost by a web server is replayed from the log. The paper's leases address both the stale-fill race and stampedes: a miss returns a 64-bit token bound to the key, a delete invalidates outstanding tokens so a late `SET` is rejected, and tokens are issued at most once every 10 seconds per key. For one set of keys prone to thundering herds, leases reduced the peak database query rate from 17,000 to 1,300 per second.
+
+DAX is a managed read-through and write-through cache for DynamoDB with two caches: an item cache for `GetItem` and `BatchGetItem`, keyed by primary key with a default TTL of 5 minutes, and a query cache for `Query` and `Scan` results, keyed by request parameters. Writes go to DynamoDB first and then to DAX. Strongly consistent reads bypass DAX and are not cached, which is the managed form of the rule above that deciding reads go to the source. The documentation describes write-through in terms of written items; design as if a write does not refresh cached query results, which expire on their own TTL. An item written directly to DynamoDB, bypassing DAX, is not reflected in the item cache until expiry or eviction.
+
+Hazelcast's `MapStore` implements read-through through `MapLoader` and selects the write strategy with one setting: `write-delay-seconds` of 0 is write-through, any positive value is write-behind. `write-batch-size` groups dirty entries into `storeAll` calls, `write-coalescing` (default `true`) keeps only the latest value per key, and the per-member queue capacity can be capped with the `hazelcast.map.write.behind.queue.capacity` system property. Since 5.2, `MapStore` calls are offloaded from partition threads to a separate executor by default, so a slow database no longer blocks unrelated operations on the same partition. Apache Ignite exposes the same shape through `writeBehindEnabled`, flush frequency, flush size, batch size, and coalescing settings on its cache configuration.
+
+```yaml
+hazelcast:
+  map:
+    profiles:
+      map-store:
+        enabled: true
+        class-name: com.example.ProfileStore  # implements MapStore (load, store, delete)
+        write-delay-seconds: 5      # 0 = write-through, >0 = write-behind
+        write-batch-size: 500       # entries per storeAll call
+        write-coalescing: true      # keep only the latest value per key in the window
+        initial-mode: LAZY          # load on first access, not at startup
+      backup-count: 1               # also replicates the write-behind queue
+      time-to-live-seconds: 600     # backstop expiry for entries loaded via MapLoader
+```
+
+The configuration shows how few lines separate the strategies. Changing `write-delay-seconds` from 0 to 5 changes the map's durability contract from "acknowledged means in the database" to "acknowledged means in the memory of two members", without any change to client code; that is why the setting deserves the same review as a database's commit mode.
+
+In-process caches implement the same strategies at a smaller scale. Caffeine's loading caches provide read-through with per-key computation and refresh-ahead through `refreshAfterWrite`; it has no built-in write-behind, and one assembled from an application queue in the same process inherits every risk above with no replica at all. Redis and Memcached are passive stores: used directly, they support only cache-aside, and read-through or write-behind with them is application or framework code, a distinction compared in [Memcached vs. Redis](/distributed-systems/en/data-management/distributed-caching/memcached-vs-redis/).
+
+### Parameters That Matter
+
+The TTL bounds the lifetime of any undetected staleness and the duration of a negative-cache entry; set the negative TTL much shorter than the positive one, because a falsely missing row is usually more visible than a slightly old one. The write delay in write-behind is a direct trade between database write reduction (longer delays coalesce more) and the loss window (longer delays expose more). Batch size trades database round trips against the size of the unit that fails together: a `storeAll` that fails on one bad record may re-queue the whole batch, depending on the implementation. Queue capacity bounds memory use during a database outage; when it is reached, the cache must either reject writes or block them, and both are preferable to running out of heap. Timeouts on the cache client decide whether a slow cache degrades reads to the database path or stalls them; for cache-aside, a cache timeout well below the database timeout lets the fallback actually happen.
+
+## Failure Modes and Their Signatures
+
+Most cache failures do not raise errors. They return wrong data quietly, or they move load somewhere it was not planned for.
+
+### The Stale-Fill Race in Cache-Aside
+
+Trigger: a read misses, loads the row, and is delayed (a garbage-collection pause, a slow network path, a scheduler stall) long enough that a write commits and deletes the key before the read's `SET` arrives. A variant is reading from a lagging replica: the read misses after the delete, loads the old row from a follower behind the leader, and sets it, as described in [Replication Lag](/distributed-systems/en/data-management/replication/replication-lag/).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Reader
+    participant C as Cache
+    participant D as Database
+    participant W as Writer
+    R->>C: GET user:42
+    C-->>R: miss
+    R->>D: SELECT user 42
+    D-->>R: version 7
+    rect rgb(70, 40, 40)
+    Note over R: Reader stalls (GC pause)
+    W->>D: UPDATE user 42, commit version 8
+    W->>C: DELETE user:42
+    Note over C: Key absent, nothing to delete
+    R->>C: SET user:42 version 7, TTL 300s
+    end
+    Note over C,D: Cache holds 7, database holds 8, until TTL or next write
+```
+*The stale-fill race. The delete in step 6 happens before the stale set in step 7, so it protects nothing.*
+
+The race needs the reader's load (step 3) to precede the commit (step 5) and its set (step 7) to follow the delete (step 6). Symptoms: a user changes a field, sees the change, and minutes later sees the old value again; the database is correct, the cache is not, and a cache flush "fixes" it. Detection: sample reads and compare a version or update timestamp in the cached value with the database's; count cache entries whose version is older than the source's at read time. Mitigation: leases or versioned conditional sets close the race; a short TTL bounds it; a "double delete", deleting again a fixed delay after the write, narrows it but does not close it, because a stall longer than the delay still wins. Recovery: delete the affected keys, or wait for TTL.
+
+### Invalidation Before Commit
+
+Trigger: the delete is issued inside a database transaction, before the commit, often by an ORM hook or a repository method that runs on update. Between the delete and the commit, a reader misses, loads the still-committed old row, and caches it; the commit then makes the database newer than the cache with no further delete coming. If the transaction rolls back, the delete was harmless. Symptoms resemble the stale-fill race but occur far more often, at a rate proportional to write concurrency and transaction duration rather than to rare stalls. Detection: the same version sampling, plus correlation of stale entries with long transactions. Mitigation: issue cache operations only after commit, through after-commit hooks, or derive invalidations from the commit log with [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) or the [Outbox Pattern](/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/), which also survives an application crash between commit and delete.
+
+:::caution[ORM cache hooks often run before the commit]
+Framework hooks named "on update" or "after save" frequently fire when the statement executes, not when the transaction commits. A cache delete placed there invalidates too early and invites a concurrent read to cache the old row. Verify the hook's phase in the framework's documentation, and prefer hooks that explicitly run after commit or invalidations emitted from the database's own change stream.
+:::
+
+### Lost or Reordered Cache Updates in Write-Through
+
+Trigger: the database commit succeeds and the cache update fails (timeout, cache node failover), or two writers' cache updates arrive in the opposite order from their commits. Symptoms: the write returned an error but the database shows the new value, or the cache holds an older value than the database indefinitely for keys that are rarely written. Detection: count write-through operations that fail after the database step, and run the version comparison above. Mitigation: on cache-update failure, fall back to deleting the key, and on delete failure, record the key for asynchronous retry; for concurrent writers, serialize writes per key in the cache tier or make the set conditional on version. Recovery: delete affected keys.
+
+### Cache Loss and the Miss Storm
+
+Trigger: a cache node fails, a cluster restarts, a deploy flushes an in-process cache across the fleet, or a key-schema change makes every key new at once. Symptoms: database CPU and connection count spike at the moment the cache shrinks; latency rises across all endpoints; if the database saturates, timeouts trigger retries and the overload can persist after the cache recovers, the pattern described in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). Detection: hit ratio and miss rate per cache node, database queries per second, and connection pool saturation, plotted together. Mitigation: size for the one-node-lost line in the worked example, warm a replacement before it takes traffic, roll schema changes key by key with versioned prefixes, coalesce misses, and shed or [circuit-break](/distributed-systems/en/resilience/protection-patterns/circuit-breaker/) database calls rather than let them queue. The fleet-scale version of this failure is covered in [Cascading Failures](/distributed-systems/en/foundations/system-models/cascading-failure/).
+
+### Write-Behind Backlog and Loss
+
+Trigger: the system of record slows or becomes unavailable while writes continue, or a member pair fails while holding dirty entries.
+
+```mermaid
+timeline
+    title Illustrative write-behind incident (5 s delay, 2,000 writes/s)
+    T+0 min : Database primary fails over
+            : Stores fail and entries are re-queued
+    T+5 min : Dirty set at 240,000 entries
+            : Cache heap rises, garbage-collection pauses lengthen
+    T+12 min : One cache member stalls in a long GC pause
+             : Its partitions migrate and backups are promoted
+    T+15 min : Database returns, backlog drains at 2,000 per second net
+    T+18 min : A second member crashes before its backlog flushes
+             : Unflushed entries held on both it and the stalled member are lost
+    T+21 min : Backlog drained, lost writes found only by reconciliation
+```
+*A hypothetical timeline showing how a database outage turns write-behind's seconds-long window into a loss window of tens of minutes; not a real incident.*
+
+The timeline shows why write-behind failures compound. The database outage itself loses nothing, but it grows the dirty set, which raises heap pressure, which lengthens garbage-collection pauses, which makes members look failed and triggers partition migration while the dirty set is at its largest. Detection: queue size per member (Hazelcast's local map statistics report a dirty entry count), store failure counts, age of the oldest dirty entry, and heap usage; alert on the age of the oldest dirty entry, because it is the actual exposure window. Mitigation: cap queue capacity so writes are rejected or slowed instead of exhausting memory, keep at least one backup, alert well before capacity, and for important data put a durable log between the cache and the database. Recovery requires reconciliation: compare the cache's view or the clients' records with the database for the affected window, because the cache does not report what it lost.
+
+### Penetration and Hot Misses
+
+Trigger: reads for keys that do not exist (random IDs, deleted records, scanners), or reads for a single extremely hot key at the moment it expires. Symptoms: database load rises while the hit ratio looks healthy overall, because the misses concentrate on a small set of keys. Detection: top missed keys, the database's slow-query and query-frequency views grouped by parameter, and miss rate per key prefix. Mitigation: negative caching with a short TTL, a Bloom filter for existence, rate limits per client, and coalescing or early refresh for hot keys, as covered in [Cache Stampede and Thundering Herd](/distributed-systems/en/data-management/distributed-caching/cache-stampede/) and [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/).
+
+### Failure Signatures at a Glance
+
+| Failure | Strategy | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|---|
+| Stale-fill race | Cache-aside, read-through | Old value reappears minutes after a write | Version mismatch on sampled reads | Leases or versioned sets; short TTL |
+| Invalidate before commit | Any with application deletes | Frequent stale entries tied to long transactions | Stale entries correlated with transaction duration | After-commit hooks, CDC or outbox invalidation |
+| Lost or reordered update | Write-through | Error on write but DB updated; old value persists | Post-DB failure count, version mismatch | Delete on failure; per-key serialization; conditional set |
+| Miss storm | All, worst at high hit ratio | Database saturates when cache shrinks | Miss rate per node with DB QPS and connections | Capacity for node loss, warming, coalescing, load shedding |
+| Backlog and loss | Write-behind | Database far behind; silent loss after member failures | Oldest dirty entry age, queue size, store failures | Queue caps, backups, durable log, reconciliation |
+| Penetration | All without negative caching | DB load from nonexistent keys | Top missed keys, query frequency by parameter | Negative caching, Bloom filter, rate limits |
+
+## Choosing a Strategy
+
+Start from what the cache is allowed to be wrong about, and for how long, then pick the cheapest strategy that stays within that.
+
+Use cache-aside with delete-after-commit and a TTL as the default when the database is the system of record, several services or instances write the data, reads dominate writes, and the read path tolerates staleness bounded by the TTL in the rare race case. It keeps the cache off the durability path and lets reads fall back to the database when the cache is down. Add leases or versioned sets when the stale-fill race has been observed or the data's staleness is user-visible, and add coalescing when individual keys are hot enough for concurrent misses to matter.
+
+Use read-through when the cache tier can own the loader (a data grid, a managed service like DAX, or an in-process loading cache) and per-key coalescing is worth having the cache on every read path. Do not use it when the cache must be optional for availability and you cannot maintain a direct fallback path.
+
+Use write-through when reads frequently follow writes to the same key, so that invalidation misses dominate the miss rate, and when writes to a key are serialized, either by a single writer or by a cache that orders writes per key. Do not use application-level write-through for keys with concurrent writers from independent processes; use delete-on-write instead, which is idempotent under reordering.
+
+Use write-behind only when all of these hold: the cache is the only writer of the data, losing the last write-delay's worth of acknowledged writes (and more during a database outage) is acceptable or covered by a durable log, downstream consumers of the database can accept delayed and coalesced history, and the team monitors the oldest dirty entry's age. Counters, presence, view statistics, and session activity are typical fits. Do not use it for money, orders, inventory, or anything a database constraint or another service must see promptly; those writes need the system of record's commit, and the latency they cost is better reduced with batching, [idempotent](/distributed-systems/en/communication/api-gateway/idempotency/) asynchronous processing, or a faster store than with a memory acknowledgment.
+
+Do not cache at all when the data is written about as often as it is read, when every read must reflect the latest committed state, or when the database already serves the read load within its latency objective with headroom; a cache added for those cases adds a consistency problem without removing a capacity problem. And do not let a high hit ratio justify a database sized only for steady state: the hit ratio that makes a cache valuable is the same number that measures how badly the database fails without it.
+
+:::note[Caches, replicas, and materialized views are different things]
+A cache holds a subset of the source's data, may drop any entry at any time, and is filled by reads. A read replica holds all of the data and is filled by the source's replication log; its staleness is [replication lag](/distributed-systems/en/data-management/replication/replication-lag/). A [materialized view](/distributed-systems/en/microservice-patterns/data-management-patterns/materialized-view/) holds a derived shape of the data, is complete, and is maintained by events. HTTP and CDN caching, keyed by method and URI with standard freshness headers, are covered in [REST](/distributed-systems/en/communication/synchronous-protocols/rest/).
+:::
+
+## Further Reading
+
+- Rajesh Nishtala, Hans Fugal, Steven Grimm, Marc Kwiatkowski, Herman Lee, Harry C. Li, Ryan McElroy, Mike Paleczny, Daniel Peek, Paul Saab, David Stafford, Tony Tung, and Venkateshwaran Venkataramani, *Scaling Memcache at Facebook*, USENIX NSDI, 2013.
+- Amazon Web Services, *DAX: How It Works* and *DAX and DynamoDB Consistency Models*, Amazon DynamoDB Developer Guide (current edition).
+- Hazelcast, *Configuring a MapStore* and *Loading and Storing Persistent Data*, Hazelcast Platform documentation (5.x).
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017.
+- John L. Hennessy and David A. Patterson, *Computer Architecture: A Quantitative Approach*, Morgan Kaufmann, 6th edition, 2017 (write-through and write-back policies in hardware caches).
