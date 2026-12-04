@@ -1,5 +1,358 @@
 ---
 title: "Cache Invalidation: TTL, Event-Based, and Versioned Keys"
-sidebar:
-  order: 2
+description: "How TTL expiry, change events, and versioned keys bound cache staleness, why fills need version guards or leases, and how lost or early invalidations surface."
+lastUpdated: 2026-12-04
 ---
+
+Cache invalidation is the mechanism that ends the life of a cached copy once the source of truth has moved past it. Three mechanisms do this, and they differ in where the information that a copy is stale comes from. Time-based invalidation (a time to live, TTL) assumes every copy becomes stale after a fixed age and needs no information about writes at all. Event-based invalidation delivers a message to every cache that may hold the key when the source changes. Versioned keys attach the source's version to the key or to the cached value, so that a reader or a writer can recognize an old copy by comparison rather than by waiting for a message. Which copy the application writes first on update (delete, write-through, write-behind) is covered in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/); this page covers how stale copies are found and removed, and how fills are prevented from putting them back.
+
+The core trade-off is between a staleness bound that holds unconditionally and one that is tight. A TTL bounds staleness even when every other component fails, but the bound is the TTL itself, and shortening it converts directly into more misses and more database load. Event-based invalidation reduces staleness to the propagation delay of a message, typically milliseconds to seconds, but only for messages that arrive and arrive in the right order relative to the data; a lost message leaves a stale copy that nothing else corrects. Versioned keys make staleness detectable by construction, but they move the problem to whoever must learn the current version, and they leave unreachable entries in memory until eviction removes them.
+
+None of the three makes a cache linearizable with its database, and none makes two caches agree with each other at any instant. Production systems therefore layer them: events for freshness, versions or leases to reject reordered fills, and a TTL as the backstop that converts every undetected failure of the first two into a bounded error.
+
+```mermaid
+flowchart LR
+    W["Write commits in DB"] --> T["TTL: no signal, copy dies at age T"]
+    W --> E["Event: delete message sent to caches"]
+    W --> V["Version: source version increases"]
+    T --> B1["Bound: T, holds if all else fails"]
+    E --> B2["Bound: propagation delay, only if delivered"]
+    V --> B3["Bound: version lookup delay, readers detect old copy"]
+    B1 & B2 & B3 --> L["Layered: event for freshness, version to reject races, TTL as backstop"]
+```
+*The three invalidation families and where each one's staleness bound comes from.*
+
+The left side of the diagram is the same event, a committed write, seen through three channels. The TTL channel ignores it entirely, which is both its weakness and its strength: nothing about the write can be lost because nothing about the write is used. The event channel depends on a message that can be delayed, duplicated, reordered, or dropped. The version channel depends on a number that the source increments and that some reader or writer must compare. The bottom node is not a fourth mechanism: each channel covers a failure of the others.
+
+## What Invalidation Must Guarantee and What It Cannot
+
+Staleness of a cached value is measured against the source: a read is stale if it returns a version older than the newest version committed before the read began. An invalidation scheme aims at three properties, in increasing order of difficulty.
+
+The first is convergence: if writes stop, every cache eventually holds either the newest version or nothing. A TTL alone guarantees this, since every copy expires. The second is bounded staleness: every cached copy is removed or replaced within a time `D` after a newer version commits. A TTL guarantees this with `D` equal to the TTL plus the age the value already had when it was read from the source; event-based invalidation achieves a much smaller `D` but only probabilistically, conditioned on delivery. The third is monotonicity: once a reader has seen version 8 from the cache, no later read from that cache returns version 7. This property is the one most often lost, because a fill that read the database before a write can arrive at the cache after that write's invalidation and reinstall the old version, the stale-fill race described in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). Neither TTL nor event delivery prevents it; only a comparison of versions or a lease at fill time does.
+
+No invalidation scheme gives read-your-writes across different caches or across a cache and a lagging replica, a problem treated in [Replication Lag](/distributed-systems/en/data-management/replication/replication-lag/). It does not give atomic visibility of several keys changed in one transaction: an order and its line items invalidated by two messages can be observed half-updated. Nor can any scheme make the delete and the commit one atomic action, because the cache is not a participant in the database's transaction.
+
+Three distinct defects produce stale reads, and they call for different mechanisms. A missing invalidation is a write whose delete never reached a cache that held the key: a crashed application, a dropped pub/sub message, a cache node that was unreachable when the delete was sent. A premature invalidation is a delete that reached the cache before the data it refers to was visible to the cache's next fill: issued before commit, or delivered in a region before the replica there applied the write. A resurrection is a fill carrying an old version that arrives after the delete. TTL bounds all three. Durable, after-commit event delivery addresses the first. Deriving events from the same replica the fill reads from addresses the second. Version comparison or leases address the third.
+
+## Time-Based Expiry: The Backstop That Cannot Be Lost
+
+A TTL attaches an absolute deadline to each entry at write time. The cache stores the deadline, not a countdown, and the entry is invisible once the deadline passes. How the memory is reclaimed is a separate matter from visibility, and the two are often confused.
+
+### How Expiry Is Enforced in Memory
+
+Redis enforces expiry in two ways. Passive (lazy) expiry checks the deadline when a key is accessed; an expired key is deleted and the read returns nothing, so an expired value is never served. Active expiry runs periodically in the background, samples keys from the set that carry a TTL, and deletes those found expired, repeating while the share of expired keys in the sample stays high. Keys that are never read again are therefore reclaimed only probabilistically, and at any moment a fraction of memory can be held by keys that are logically gone. Redis 6.0 rewrote the active expiry cycle for faster reclamation and made its effort tunable through `active-expire-effort`; higher values spend more CPU to leave fewer expired keys in memory. The practical consequence is that a workload with many short-TTL keys written once and never read can show memory usage well above the live data set, and capacity tests must include that.
+
+Memcached also expires lazily on access and reclaims memory through its LRU and a background crawler. Its protocol has a trap: an expiration value up to 30 days is interpreted as seconds from now, and a larger value as an absolute Unix timestamp. A TTL of 31 days expressed in seconds (2,678,400) is read as a moment in January 1970, which is in the past, so every such item is expired on arrival. Client libraries differ in whether they convert this for you.
+
+:::caution[Overwriting a key can silently remove its TTL]
+In Redis, a plain `SET` without an expiration option discards any existing TTL on the key. A code path that refreshes a cached value with `SET key value` after the original fill used `SET key value EX 300` turns a bounded entry into a permanent one, and the only remaining protection against a lost invalidation disappears for that key. Use `EX`, `PX`, or `KEEPTTL` on every write to a cache key, and alert on keys without a TTL in cache databases with `INFO keyspace`, which reports how many keys have an expiry.
+:::
+
+### Absolute, Sliding, and Soft Expiry
+
+An absolute TTL counts from the fill. A sliding TTL (Caffeine's `expireAfterAccess`, many in-process caches' "idle timeout") restarts the clock on every read. Sliding expiry is a memory-management policy, not an invalidation policy: a key read more often than its TTL never expires, so its staleness is unbounded. A sliding TTL is safe only for data that cannot change, or when an event or version mechanism carries the full burden of freshness. For mutable data, use an absolute TTL (`expireAfterWrite`) as the staleness bound and, if needed, a separate size bound for memory.
+
+A soft TTL splits the deadline in two. Before the soft deadline the value is fresh; between the soft and hard deadlines it is still served, but the read triggers a background reload; after the hard deadline it is a miss. This is the HTTP `stale-while-revalidate` idea, covered for HTTP caches in [REST](/distributed-systems/en/communication/synchronous-protocols/rest/), applied to an application cache, and it is the refresh-ahead variant described in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). Its value for invalidation is that it lets the hard TTL, the true staleness bound under failure, be long without making ordinary reads wait on reloads. The staleness bound is the hard deadline, not the soft one: a reload that keeps failing keeps serving the old value until the hard deadline.
+
+Two other details decide whether a TTL bound is real. The bound starts at the age the value already had when it was read: a fill from a replica lagging by 30 seconds produces a value that is 30 seconds stale at birth and up to `TTL + 30` seconds stale at death. And TTLs that are all set at the same moment expire at the same moment. A cache warmed by a batch job, or a set of keys filled together after a deploy, will miss together exactly one TTL later. Adding random jitter, for example a uniform 0-10% of the TTL, spreads those expiries; prevention of the resulting synchronized miss bursts is covered in [Cache Stampede and Thundering Herd](/distributed-systems/en/data-management/distributed-caching/cache-stampede/).
+
+### The Cost of a Short TTL
+
+The load a TTL imposes on the database follows from a renewal argument. Consider one key read at a Poisson rate `lambda`. After a miss, the key is filled and lives exactly `T` seconds; the first read after expiry is the next miss, which comes on average `1 / lambda` seconds later. Each cycle has one miss and a mean length of `T + 1 / lambda`, so the key generates `1 / (T + 1 / lambda)` misses per second. Summed over `N` keys with similar rates, the expiry-driven load is `N / (T + 1 / lambda)`. For keys read much more often than they expire, this is close to `N / T`: halving the TTL doubles the refill load. For keys read rarely, the TTL barely matters, because most of them have expired before their next read anyway.
+
+Staleness falls linearly in the other direction. Under TTL alone, a write to a cached key leaves the old value in place for the entry's remaining life. Because the write lands at a random point in the entry's life, the remaining life is uniform on `[0, T]` and averages `T / 2`. A TTL is therefore a direct exchange rate between database load and mean staleness, and the worked example below puts numbers on it.
+
+```mermaid
+xychart-beta
+    title "Expiry-driven DB reads vs. TTL (100k keys, 0.2 reads/s each)"
+    x-axis "TTL seconds" [10, 30, 60, 300, 900, 3600]
+    y-axis "DB reads per second" 0 --> 7000
+    bar [6667, 2857, 1538, 328, 110, 28]
+```
+*Illustrative model: misses per second = N / (T + 1/lambda) with N = 100,000 and lambda = 0.2. Mean staleness after a write under TTL alone is T/2.*
+
+The curve is steep at the left and flat at the right. Going from a 10-second to a 60-second TTL removes more than three quarters of the refill load; going from 15 minutes to an hour removes 82 reads per second, which no database notices. Mean staleness moves the opposite way: 5 seconds at the left edge, 30 minutes at the right. This is why a TTL alone rarely suits data that users edit and then look at: the TTL short enough for users not to notice is in the steep part of the curve. It is equally why a long TTL is cheap as a backstop once another mechanism handles freshness: on the right side, the TTL costs almost nothing and still bounds every failure.
+
+## Event-Based Invalidation: Delivering the Change
+
+Event-based invalidation sends a message saying "key K changed" to every place that may hold K. The design questions are who produces the message, how it is delivered, and what it contains.
+
+### Who Emits the Invalidation
+
+There are three producers in practice. The application can delete the key after its own commit, the default in cache-aside; it is simple, but a process crash between commit and delete loses the invalidation, and every code path that writes the data, including scripts, migrations, and other services sharing the database, must remember to do it. The database's commit log can be the producer: a tailer reads committed changes, maps rows to cache keys, and emits deletes, which makes invalidation as complete as the log and independent of which program performed the write. This is the approach Facebook describes for memcache, where a daemon named mcsqueal reads the MySQL commit log and broadcasts deletes, and it is the usual purpose of [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) pipelines when used for caches. Finally, the cache server itself can be the producer for caches layered on top of it: Redis tracks which clients read which keys and pushes invalidations to those clients' local caches, and Hazelcast does the same for near caches in front of its partitioned maps.
+
+```mermaid
+flowchart LR
+    APP["Services write DB"] --> DB[("Primary DB")]
+    DB --> LOG["Commit log"]
+    LOG --> TAIL["Tailer: row to cache keys"]
+    TAIL --> BUS["Durable log or broker"]
+    BUS --> I1["Invalidator, region A"]
+    BUS --> I2["Invalidator, region B"]
+    I1 --> C1[("Cache cluster A")]
+    I2 --> C2[("Cache cluster B")]
+    C1 -.->|"server-assisted push"| N1["Client local caches"]
+```
+*A commit-log-driven invalidation pipeline. Each arrow is a place where a message can be delayed; the durable log is what allows a crashed consumer to resume instead of losing deletes.*
+
+The pipeline gives two properties that application-issued deletes cannot. Completeness: every committed change appears in the log, whatever wrote it. Ordering relative to commit: the tailer only sees committed changes, so it can never invalidate before the commit. The cost is one hop of latency per arrow and a new dependency whose lag is now part of the staleness bound. The fragile part is the mapping from rows to keys: a cache entry derived from several tables, or a rendered fragment that embeds a user's name, needs every source row mapped to every key derived from it, and a rule that misses a derived key produces invalidations that are delivered perfectly and remove the wrong thing. The [Outbox Pattern](/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/) is the alternative when the application knows the derived keys but needs the delete to be as durable as the commit: the key list is written in the same transaction and relayed afterward.
+
+### Why Invalidations Are Deletes
+
+An invalidation message can carry the new value (update-in-place) or only the key (delete). Deletes are preferred for a structural reason. A delete is idempotent and commutes with other deletes: applying "delete K" twice, or applying two deletes in either order, leaves the same state. Messages carrying values do not commute: if updates for versions 7 and 8 arrive in the order 8, 7, the cache ends at 7, and nothing later corrects it short of the TTL. A delivery path that is at-least-once, the only kind that can be built without losing messages (see [Delivery Semantics](/distributed-systems/en/communication/async-messaging/delivery-semantics/)), produces exactly the duplicates and reorderings that deletes tolerate. Update-in-place messages are safe only when each carries a version and the cache applies it conditionally, which is the versioned approach of the next section.
+
+The correctness argument for delete-based invalidation has a precise shape. Suppose every commit of a new version `V` of key K produces, after the commit, a delete that is eventually delivered to every cache holding K. Then any copy of K older than `V` present in a cache when the delete arrives is removed. A copy installed after the delete arrives was filled by a read of the source, and if that read happened after the commit, the copy is at least `V`. The argument fails at exactly one point: a fill whose read happened before the commit but whose set happened after the delete. Event delivery, however reliable, cannot exclude that interleaving. The stale-fill race is not a delivery problem, which is why reliable pipelines still need versions or leases.
+
+### Server-Assisted Client-Side Caching in Redis
+
+Redis 6 added a protocol for keeping in-process caches coherent with a Redis server, and its design shows every trade-off of event-based invalidation in one place. A client enables `CLIENT TRACKING`. In the default mode, the server records, in a global invalidation table, which client IDs read which keys with read-only commands. When a tracked key is modified, expires, or is evicted, the server sends an invalidation to each recorded client and drops the key's entry, so a client receives at most one invalidation per read and must read the key again to be tracked again. The invalidation table has a fixed capacity, configured with `tracking-table-max-keys`; when it is full, the server evicts an older entry by sending an invalidation for it as though the key had changed. Correctness is kept, at the price of spurious misses in clients.
+
+The broadcasting mode (`BCAST`) inverts the cost. The server remembers no keys, only prefixes registered by clients, and sends an invalidation for every modified key matching a prefix to every client registered for it. Server memory becomes independent of the number of keys cached, while message volume and client CPU grow with the write rate across the whole prefix, including keys the client never cached. `OPTIN` limits tracking to reads the client explicitly marks, and `NOLOOP` suppresses invalidations for a client's own writes. With RESP2, invalidations arrive on a second connection subscribed to the `__redis__:invalidate` channel, with the data connection redirected to it; with RESP3 they arrive as push messages. A `FLUSHALL` or `FLUSHDB` sends a null invalidation, meaning "drop everything".
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as Local cache
+    participant D as Data connection
+    participant I as Invalidation connection
+    participant S as Redis server
+    participant O as Other client
+    L->>L: mark foo as fill in progress
+    D->>S: GET foo
+    O->>S: SET foo new
+    S-->>I: invalidate foo
+    I->>L: delete foo entry, including the marker
+    S-->>D: reply old value of foo
+    D->>L: marker gone, discard reply
+    Note over L,S: Without the marker, step 6 would cache the old value after step 5 removed nothing
+```
+*The two-connection race in Redis client-side caching and the placeholder that closes it, as recommended in the Redis documentation.*
+
+Steps 2 to 6 are the stale-fill race in miniature. The reply to the `GET` was computed before the other client's write, but with RESP2 it travels on a different connection from the invalidation, and here it arrives after it. Had the local cache simply stored whatever the `GET` returned, it would hold the old value with no further invalidation coming, because the server stopped tracking `foo` for this client when it sent step 4. The placeholder written in step 1 is a local version guard: the invalidation deletes it, and the fill in step 7 refuses to proceed when its placeholder is gone. The race disappears with RESP3 on a single connection, because the server orders the reply and the push on one stream. The Redis documentation makes two further demands that apply to any push-invalidated cache: flush the local cache whenever the invalidation connection is lost, since invalidations sent during the gap are gone, and put a maximum TTL on every local entry, even for keys that have none on the server, to bound the damage of any bug in this machinery.
+
+### Detecting Lost Invalidations
+
+A delete that never arrives produces no error anywhere. The only defenses are making loss detectable and bounding it with a TTL. Hazelcast's near cache shows the detection approach. Invalidations from cluster members to near caches are fire-and-forget and batched (by default up to 100 per batch, or every 10 seconds when a batch does not fill). A reconciliation task, every 60 seconds by default, compares invalidations generated by members with those received by the near cache, and once the count of missed invalidations exceeds a tolerance (10 by default), the affected cached data is made unreachable so that subsequent reads go to the cluster. The near cache trades a minute of possible staleness for not needing reliable delivery.
+
+The same principle works for any pipeline. Number invalidations per source partition, have each consumer track the highest sequence it has applied, and treat a gap or a connection loss as a reason to drop the affected range rather than as a log line. Where numbering is impractical, measure. Meta's Polaris service, described in its 2022 engineering post on cache consistency, behaves as a cache server to receive invalidation events, then queries cache replicas to check whether they reflect the change, rechecking a mismatch after a delay and reporting only inconsistencies that persist at a chosen timescale, such as one, five, or ten minutes. Meta reports that TAO's consistency, measured that way at the five-minute timescale, improved over the years from six nines to ten nines, fewer than one in ten billion cache writes inconsistent after five minutes. The number is less important than the method: a consistency measurement that runs continuously, separate from the invalidation path, turns invisible staleness into a metric with an alert.
+
+:::tip[Measure staleness instead of inferring it]
+Invalidation pipelines usually expose lag (consumer offset behind the head of the log) but not correctness. Add a sampler that, for a small fraction of invalidation events, waits a fixed delay and then compares the cached version with the source's version for that key. Report the fraction of mismatches per delay bucket. A rising mismatch rate with normal pipeline lag points at mapping errors, premature invalidations, or resurrecting fills, none of which a lag metric can show.
+:::
+
+## Versioned Keys and Conditional Fills
+
+Versions make staleness a property a reader or writer can check locally. The source assigns each committed state of an object a number that only increases: a `version` column incremented in the same `UPDATE`, a row's commit log sequence number (LSN), or a hybrid logical timestamp. There are three ways to use it.
+
+### Version in the Key
+
+The first puts the version into the key: the value of user 42 at version 8 is stored under `user:42:v8`. A given key's content never changes, so a reader holding the right key cannot read stale data, and no invalidation message is needed: the next write creates `user:42:v9`, and `user:42:v8` becomes unreachable and is reclaimed by eviction or TTL. Content-addressed asset URLs work this way. The freshness problem has moved to the pointer that tells a reader the current version: read from the source on every request, it costs a round trip that may be most of what the cache saved; cached itself, its own TTL or invalidation bounds staleness. The approach pays off when the pointer is cheap while the value is large or expensive to compute, such as a rendered page keyed by the versions of the rows it was built from.
+
+Rails 5.2's recyclable cache keys remove the garbage: the key stays fixed (`posts/1`), the version derived from `updated_at` is stored with the value, a read presenting a different version is a miss, and a new write replaces the old version in the same slot. The reader still needs the current version, which in Rails comes from the record it has already loaded.
+
+### Generation Keys for Bulk Invalidation
+
+The second use is a namespace generation: a counter stored under its own key, embedded in the names of many other keys. The catalog's entries are stored as `catalog:g17:item:991`; invalidating the whole catalog is one increment of the generation to 18, after which every lookup builds `g18` names and misses. One operation invalidates millions of entries with no enumeration and no message fan-out. This long-standing Memcached technique, usually called namespacing, is also how schema or serialization changes are rolled out safely: a code version in the key prefix makes old and new code read disjoint keys during a rolling deploy.
+
+The cost is twofold. Every read now needs the generation first, so the generation key becomes the hottest key in the cache and is usually cached in process with a short TTL, which itself bounds how quickly a bump is seen. And a bump on a large namespace under load is a deliberate cache flush, with the load spike quantified in the worked example.
+
+### Conditional Fills, Tombstones, and Leases
+
+The third use guards the cache's contents rather than the reader's choice of key. The cached value carries its version, and every write to the cache, fill or invalidation, is applied only if it does not move the version backward. A delete becomes a tombstone: instead of removing the key, the invalidation for version `V` leaves a short-lived marker recording `V`, and a later fill carrying any version below `V` is rejected. This closes the resurrection defect: the stale fill in the race read the source before the commit, so its version is below `V` and the tombstone refuses it. The fill that read after the commit carries `V` or more and is accepted.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Reader
+    participant W as Writer
+    participant D as Database
+    participant C as Cache
+    R->>C: GET user:42
+    C-->>R: miss
+    R->>D: SELECT user 42
+    D-->>R: row at version 7
+    W->>D: UPDATE user 42, commit version 8
+    W->>C: tomb user:42 at version 8
+    R->>C: fill user:42 at version 7
+    C-->>R: rejected, 7 is below tombstone 8
+    R->>C: GET user:42 (next request)
+    C-->>R: miss, reload reads version 8
+```
+*A version-guarded fill rejects the stale write that plain delete-based invalidation would accept.*
+
+Step 7 is where plain cache-aside goes wrong: an unconditional set would store version 7 after the writer's delete in step 6. With the tombstone, the cache compares and refuses. Two lifetimes make this correct only within bounds. The tombstone must outlive the longest possible fill, the time between a reader's database read and its cache set, including garbage-collection pauses and retries; a tombstone that expires first reopens the race. And the tombstone must not be evicted under memory pressure before it expires. Meta's cache-consistency post describes exactly this weakness of version fields: if the newer version is evicted before a stale fill arrives, the cache has lost the information needed to reject it. A cache running near its memory limit with an LRU policy evicts small, rarely read tombstones first, so the protection is weakest when the cache is fullest.
+
+Version comparison also requires versions that uniquely identify content. Meta's post describes a bug found by Polaris in which a cache held metadata 0 at version 4 while the database held metadata 1 at version 4: a rare transaction updating two tables interleaved with a fill and left the cache with the newest version number but stale content, and a later error-handling path that drops a cache item only if its version is lower than a given one left it in place indefinitely. A version that is assigned per table, or incremented outside the transaction that changes the content, can make a stale value look current to every guard that trusts it.
+
+Redis has no built-in "set if newer" for numeric versions; its `SET` gained `IFEQ` and `IFDEQ` conditions in Redis 8.4, which compare the current value or its digest for equality, useful for compare-and-swap but not for ordering. A short Lua script gives the ordered guard atomically, since Redis runs a script without interleaving other commands.
+
+```text
+-- Redis Lua (EVAL). One cache key stored as a hash: v = version, d = payload.
+-- ARGV[1] = "fill" or "tomb", ARGV[2] = version, ARGV[3] = payload, ARGV[4] = ttl
+local cur = tonumber(redis.call('HGET', KEYS[1], 'v') or '-1')
+local ver = tonumber(ARGV[2])
+if ARGV[1] == 'tomb' then
+  if ver <= cur then return 0 end
+  -- keep the deleted version so a late fill of an older read is rejected
+  redis.call('DEL', KEYS[1])
+  redis.call('HSET', KEYS[1], 'v', ver)
+else
+  if ver < cur then return 0 end  -- never move the cache backward
+  redis.call('HSET', KEYS[1], 'v', ver, 'd', ARGV[3])
+end
+redis.call('EXPIRE', KEYS[1], ARGV[4])  -- tombstones get a shorter ttl than values
+return 1
+```
+
+Readers treat a hash without the `d` field as a miss. Accepting an equal version on fill keeps duplicate fills idempotent, which is safe only if a version identifies exactly one content. Memcached offers the equality form natively: `gets` returns a 64-bit CAS identifier with the item, and `cas` stores only if no one has modified the item since; the identifier is the cache's own counter, so it orders writes to the cache, not versions of the source.
+
+Leases achieve the same exclusion without the source's version. In the memcache design described by Nishtala et al., a miss returns a 64-bit lease token bound to the key; the fill must present the token; a delete for the key invalidates every outstanding token, so a fill that started before the delete is rejected however late it arrives. The lease is a version issued by the cache at miss time instead of by the database at commit time, which makes it usable when the source has no version column. Its window is the token's validity, and the same token also rate-limits concurrent misses on one key, which is its role in stampede prevention. The general idea, a monotonic token checked by the party that holds the state, is the same one behind [Fencing Tokens](/distributed-systems/en/coordination/distributed-locking/fencing-tokens/) for stale lock holders.
+
+:::danger[Event-only invalidation without TTL or guard can be permanently wrong]
+A cache fed by a reliable invalidation pipeline but with no TTL and unconditional fills has no mechanism to remove a value reinstated by a stale fill or left by an invalidation lost during a consumer failover. Such entries persist until the key is written again, which for rarely edited data can be months, and every read in that period returns silently wrong data with a 100% hit rate on the key. Every cache entry derived from mutable data needs a finite TTL, and caches where staleness is user-visible need a version guard or lease on fill.
+:::
+
+## Sizing and Combining the Mechanisms
+
+### Worked Example: A Product Catalog
+
+Assume a product catalog with 100,000 hot items, each read on average 0.2 times per second (20,000 reads per second in total), and 50 price or stock updates per second across them. The database serves its other workloads and can absorb about 2,000 additional reads per second. All numbers in this section are illustrative.
+
+With TTL alone, the TTL must keep expiry-driven load under budget. From the model above, `N / (T + 1 / lambda)` with `N = 100,000` and `1 / lambda = 5` seconds gives 2,857 reads per second at `T = 30` seconds and 1,538 at 60 seconds, so 60 seconds is the shortest TTL that fits. Staleness after a price change averages 30 seconds and reaches 60. The share of reads that are stale follows from Little's law: 50 writes per second, each leaving its key stale for an average of 30 seconds, means about 1,500 keys are stale at any moment, 1.5% of the hot set, so roughly 1.5% of reads return an outdated price. If the business requires price changes to be visible within 5 seconds, no TTL satisfies both the database and the requirement: 5 seconds would cost 10,000 reads per second.
+
+With commit-log invalidation, freshness no longer comes from the TTL. Suppose the pipeline delivers deletes with a mean delay of 0.5 seconds and a 99th percentile of 2 seconds under normal load. Each write now leaves its key stale for about 0.5 seconds, so about 25 keys are stale at any moment, 0.025% of reads. Each delete also forces one refill, adding at most 50 reads per second. The TTL now only bounds failures, so it can sit on the flat part of the curve: at one hour, expiry costs 28 reads per second, and total load is under 80 reads per second against a budget of 2,000.
+
+The TTL's job is to bound what the pipeline loses. Suppose one invalidation in 100,000 is lost to consumer failovers and edge cases, an assumption that should be replaced by the measured mismatch rate from a sampler like the one described above. That is 0.0005 lost deletes per second, about 43 per day. With a one-hour TTL each leaves a stale entry for an average of 30 minutes, so at any moment about one key is wrong. With a 10-minute TTL the expiry load rises to 165 reads per second, still within budget, and the average stale lifetime falls to 5 minutes. Neither choice is forced by the database; the choice is how long a lost price change may be visible, and the arithmetic shows it costs almost nothing to shorten it.
+
+Resurrection is the remaining defect. A stale-fill race needs a refill's read-to-set interval to straddle a write's commit and delete. With the event path above, the cache takes about 78 misses per second across 100,000 keys, 0.00078 per key per second, and each fill is in flight for about 5 milliseconds, so a given write finds a fill of its key in flight with probability at most `0.00078 * 0.005`, roughly 4 in a million. At 50 writes per second that is up to about 17 resurrections per day, each living for a full TTL because no further delete is coming. A tombstone guard with a 10-second tombstone TTL closes the race for any fill shorter than 10 seconds and costs 50 small entries per second, about 500 live tombstones at any moment.
+
+Finally, consider a currency-conversion change that invalidates every price at once by bumping a generation key. All 100,000 entries miss together, and the first read of each goes to the database. In the first second after the bump, 20,000 reads arrive and almost all are misses on distinct keys; the database's budget is 2,000. Even with perfect request coalescing per key, the refill needs about 100,000 database reads in the time it takes the hot set to be read once, roughly 5 seconds, which is 10 times the budget. A bulk invalidation of this size has to be paced: either bump generations per category in sequence, or keep serving the old generation while a background job warms the new one and then switch the pointer. The stampede mechanics are covered in [Cache Stampede and Thundering Herd](/distributed-systems/en/data-management/distributed-caching/cache-stampede/).
+
+### Comparing the Mechanisms
+
+The three families are layers with different jobs, and the table compares them on the dimensions that decide how they are combined.
+
+| Mechanism | Staleness bound | Survives lost messages | Prevents resurrection | Main cost | When to prefer |
+|---|---|---|---|---|---|
+| Absolute TTL | TTL plus age at fill | Yes, by design | No, only bounds it | Refill load proportional to `N / T` | Always as backstop; alone for data whose staleness tolerance is on the flat part of the load curve |
+| Soft TTL with background reload | Hard TTL | Yes | No | Reloads of keys that may not be read again | Hot keys whose miss latency matters and whose staleness tolerance equals the soft TTL |
+| App-issued delete after commit | Delete latency | No | No | Every writer must remember it | Single service owning its data, with a TTL backstop |
+| Commit-log invalidation | Pipeline lag | Yes, if the log is durable and consumers resume | No | Pipeline to operate; row-to-key mapping | Many writers or services on one database; cross-region caches |
+| Server-assisted push (Redis tracking, near cache) | Push latency | Only with loss detection and flush on disconnect | Only with a placeholder or version guard | Server memory (default mode) or message volume (broadcast) | In-process caches in front of a shared cache |
+| Version in key or generation | Pointer staleness | Yes, nothing to lose | Yes, content per key never changes | Pointer lookup; garbage until eviction | Large or expensive values with a cheap version pointer; bulk invalidation; schema rollouts |
+| Version-guarded fill or lease | Same as the delete path it guards | No | Yes, within tombstone or lease lifetime | Version plumbing, tombstone memory | User-visible data where the stale-fill race has been observed or cannot be tolerated |
+
+### How Real Systems Combine Them
+
+Facebook's memcache deployment, as described in the NSDI 2013 paper, combines all three layers: application deletes, mcsqueal deletes from the commit log, leases on fill, and TTLs. Across regions, invalidations in replica regions come from each region's own database replica rather than from the master region, so a delete never reaches a region's caches before the replica there has the data; the remote-marker mechanism for read-your-writes across regions is covered in [Replication Lag](/distributed-systems/en/data-management/replication/replication-lag/). For TAO, Meta pairs versioned cache entries with continuous measurement through Polaris, which turned consistency from a belief into a number.
+
+Redis client-side caching and Hazelcast near caches, described above, apply the same layering one level closer to the application: push for freshness, a placeholder or reconciliation for correctness, a local TTL as backstop. CDNs, which cannot be reached by a database's commit log, expose purge APIs instead: Fastly's surrogate keys tag responses with arbitrary labels so one request purges every object carrying a label, a generation key implemented by the cache, and a soft purge marks objects stale instead of removing them, so they can still be served while the origin is revalidated or failing. Freshness headers and validators for HTTP caches are covered in [REST](/distributed-systems/en/communication/synchronous-protocols/rest/).
+
+### Parameters That Matter
+
+| Parameter | Effect | Guidance |
+|---|---|---|
+| Hard TTL | Bounds every undetected failure; sets refill load | Choose from the tolerable lifetime of a lost invalidation; check against `N / (T + 1/lambda)` |
+| TTL jitter | Spreads synchronized expiry | A few percent of the TTL, uniform; more for keys filled in bulk |
+| Soft TTL | Point at which reads trigger a reload | Equal to the freshness target when no event path exists |
+| Tombstone or lease lifetime | Longest fill the guard protects | Above the 99.9th percentile of read-to-set time including pauses and retries |
+| Invalidation pipeline retention | How long a crashed consumer can be down without losing deletes | Longer than the longest plausible consumer outage; on overrun, flush affected caches |
+| `tracking-table-max-keys` (Redis) | Size of the invalidation table in default tracking mode | Size to the client-cached key set; overflow causes spurious invalidations, not stale data |
+| Reconciliation interval and miss tolerance (Hazelcast) | Window in which a lost near-cache invalidation can serve stale data | Defaults 60 seconds and 10 misses; lower for data where a minute matters |
+
+## Failure Modes and Their Signatures
+
+Invalidation failures share one trait: the cache keeps reporting hits, so they are invisible to hit ratio and latency metrics and visible only to a comparison of cached and source versions.
+
+### Lost Invalidations
+
+Trigger: an application crash between commit and delete; a pub/sub channel with at-most-once delivery (Redis pub/sub drops messages for disconnected subscribers); an invalidation consumer that restarts from the latest offset instead of its committed one; a log whose retention expires during a long consumer outage. Symptoms: individual keys stay stale for up to one TTL, scattered rather than clustered, often reported by users as "my change reverted". Detection: version mismatch rate from a sampler; consumer offset gaps; invalidation consumer restarts correlated with stale-read reports.
+
+```mermaid
+timeline
+    title Illustrative invalidation consumer outage with 1-hour TTL
+    Minute 0 : Consumer node fails, partition rebalance stalls
+    Minutes 0 to 20 : 60000 deletes accumulate in the log
+                   : Cache hit ratio unchanged, stale entries grow
+    Minute 20 : Replacement consumer starts at latest offset
+          : Backlog of 60000 deletes skipped
+    Minutes 20 to 80 : Edited items show old values on random reads
+                   : Support tickets report reverted prices
+    Minute 80 : Last skipped entries expire by TTL
+          : Mismatch sampler returns to baseline
+```
+*A hypothetical timeline; the skipped backlog, not the outage, causes the stale reads, and the TTL alone ends them.*
+
+The timeline separates the two halves of the failure. During the outage itself, staleness grows but would have been repaired when the consumer resumed from its committed offset. The decision in the third entry, starting at the latest offset to "catch up", converts a delay into a loss, and from then on the TTL is the only repair. Mitigation: consumers always resume from committed offsets; if the backlog cannot be replayed (retention exceeded, offsets lost), flush or generation-bump the affected caches, accepting a paced refill over an hour of silent staleness. Recovery: replay from the earliest available offset, which is safe because deletes are idempotent.
+
+### Invalidation Ahead of the Data
+
+Trigger: the delete reaches a cache before the store that the next fill reads has the new version. Within one region this is the delete-before-commit bug from [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). Across regions, or with fills from read replicas, it happens even with after-commit deletes: the delete is sent as soon as the primary commits, but the replica feeding the fill lags.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Writer, region A
+    participant P as Primary DB, region A
+    participant Q as Replica DB, region B
+    participant C as Cache, region B
+    participant R as Reader, region B
+    W->>P: UPDATE item 7, commit version 12
+    P-->>C: delete item:7 (from primary commit)
+    R->>C: GET item:7
+    C-->>R: miss
+    R->>Q: SELECT item 7
+    Q-->>R: version 11, replica lag 800 ms
+    R->>C: SET item:7 version 11
+    P-->>Q: replication applies version 12
+    Note over C,R: Cache holds version 11 until TTL, no further delete is coming
+```
+*A cross-region premature invalidation: the delete outruns replication, and the next fill reads the lagging replica.*
+
+Steps 2 and 8 are the crux: two independent streams leave the primary, and the delete arrives first. The fill in step 7 is legitimate from the reader's point of view; it reads the only database it can reach. Symptoms: stale reads concentrated in replica regions and growing with replica lag; a mismatch sampler shows staleness only outside the primary region. Detection: compare mismatch rates per region and correlate with replica lag. Mitigation: derive each region's invalidations from that region's replica stream, as Facebook's memcache does, so the delete cannot precede the data; alternatively, guard fills with the version from the primary's commit and reject replica reads below it. Recovery: delete affected keys after replication catches up, or wait for the TTL.
+
+### Resurrection by Stale Fill
+
+Trigger: the read-before-commit, set-after-delete interleaving shown earlier. Symptoms: a value reverts right after a confirmed change and stays reverted for a full TTL, more often under fill latency, garbage-collection pauses, and retried sets. Detection: sampled mismatches where the cached version is exactly one below the source's. Mitigation: tombstones or leases. Recovery: delete the key; if mismatches persist with guards enabled, check tombstone eviction (`evicted_keys` rising) and whether versions uniquely identify content.
+
+### Bulk Invalidation and Flush Storms
+
+Trigger: a generation bump, a `FLUSHALL`, a cache key-format change in a deploy, or a Redis client reconnect that flushes every local cache in the fleet at once. Symptoms: hit ratio collapses, database load jumps, and if the database saturates, timeouts and retries can keep it saturated after the cache refills, the pattern in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). Detection: miss rate and database query rate plotted against generation changes and deploys. Mitigation: pace bulk invalidation by subset, warm the new generation before switching, stagger client reconnects, and coalesce misses per key. Recovery: shed load at the database until the hot set is refilled.
+
+### Invalidation Fan-Out Overload
+
+Trigger: a write-hot key cached by many clients with push invalidation, or a broadcast-mode prefix covering a write-heavy keyspace. Each write generates one message per tracking client: for example, a key written 1,000 times per second and cached by 500 application instances produces 500,000 invalidation messages per second, all to remove values that were never read between writes. Symptoms: high client CPU in invalidation handling, network egress from the cache server rising with client count, and near-zero local hit ratio for the hot keys. Detection: invalidation messages per second per client against local hit ratio per key prefix. Mitigation: exclude write-hot keys from local caching (`OPTIN`, or a per-prefix allowlist), shorten local TTLs for such keys instead of pushing, and avoid broadcast prefixes that cover write-heavy keys. Which data belongs in local caches at all is covered in [Distributed vs. Local Cache](/distributed-systems/en/data-management/distributed-caching/distributed-vs-local/).
+
+### Expiry That Does Not Happen as Configured
+
+Trigger: the TTL traps described earlier (an overwrite without an expiration option, a sliding TTL on a hot key, a relative Memcached TTL above 30 days), or absolute expiry timestamps (`EXAT`, Memcached's absolute form) computed on a client whose clock differs from the server's, see [Physical Clocks](/distributed-systems/en/foundations/time-and-ordering/physical-clocks/). Symptoms: keys that never expire, or keys that expire immediately and turn a cache into a pass-through. Detection: count of keys without TTL, TTL distribution sampled with `TTL` or `OBJECT IDLETIME` (Redis), hit ratio near zero for one key family. Mitigation: wrap cache writes in one library that always sets a relative TTL, and reject writes without one.
+
+| Failure | Symptom | Detection | Mitigation |
+|---|---|---|---|
+| Lost invalidation | Scattered reverts lasting up to one TTL | Version sampler, offset gaps, consumer restarts | Durable log, resume from committed offset, flush on unrecoverable gap |
+| Invalidation ahead of data | Staleness in replica regions, tracks lag | Per-region mismatch vs. replica lag | Invalidate from local replica stream; version-guard replica fills |
+| Resurrection | Revert right after a write, lasts a full TTL | Cached version one below source | Tombstones or leases; protect tombstones from eviction |
+| Bulk invalidation storm | Hit ratio collapse, DB saturation | Miss rate vs. generation bumps and deploys | Paced bumps, pre-warming, miss coalescing |
+| Fan-out overload | Client CPU, egress, no local hits on hot keys | Invalidations per client vs. local hit ratio | Do not locally cache write-hot keys |
+| Misconfigured expiry | Keys never expire or never hit | Keys without TTL, TTL distribution | One write path that always sets a relative TTL |
+
+## When to Use Which
+
+Use TTL alone when the data's tolerable staleness sits on the flat part of the load curve for its key count and read rate: reference data, configuration that changes by deploy, aggregates that are recomputed periodically anyway. Do not use TTL alone for data users edit and then read back, because a TTL short enough for them is expensive and a TTL cheap enough is visible.
+
+Use application-issued deletes after commit when one service owns the data and all its write paths, and keep a TTL measured in minutes as the backstop. Use commit-log invalidation when several services, jobs, or administrators write the same database, when caches exist in several regions, or when lost deletes have been observed; do not build it for a single-writer service whose deletes have never gone missing, because the pipeline adds a failure domain and a mapping layer to maintain. Use server-assisted push for in-process caches in front of a shared cache, with a flush on disconnect and a maximum local TTL; do not use it for keys that are written more often than they are read.
+
+Use versions in keys when values are large or expensive to build and the current version is cheap to obtain, and generation keys for invalidating sets of keys or rolling out schema changes; do not use generation bumps as routine invalidation of large namespaces under load. Use version-guarded fills or leases when stale reads are user-visible or financially relevant and the stale-fill race is possible, which it is in every cache-aside deployment with concurrent readers and writers; do not rely on them when versions are not assigned in the same transaction as the content they label.
+
+:::note[Invalidation is not replication and not consensus]
+A cache invalidated by events is still a cache: it holds a subset, may drop any entry, and has no obligation to hold anything. Data that must be complete and current in several places is a replication problem, see [Replication Lag](/distributed-systems/en/data-management/replication/replication-lag/), or a derived view maintained from a log, see [Materialized View](/distributed-systems/en/microservice-patterns/data-management-patterns/materialized-view/). Reads that must observe the latest write need [Linearizability](/distributed-systems/en/data-management/consistency-models/linearizability/), which no invalidation mechanism provides; session-level guarantees such as read-your-writes are covered in [Causal Consistency and Session Guarantees](/distributed-systems/en/data-management/consistency-models/causal-consistency-session-guarantees/).
+:::
+
+## Further Reading
+
+- Rajesh Nishtala et al., *Scaling Memcache at Facebook*, 10th USENIX Symposium on Networked Systems Design and Implementation (NSDI), 2013.
+- Nathan Bronson et al., *TAO: Facebook's Distributed Data Store for the Social Graph*, USENIX Annual Technical Conference, 2013.
+- Meta Engineering, *Cache Made Consistent*, engineering.fb.com, 2022.
+- Redis documentation, *Client-side caching reference*, redis.io.
+- Hazelcast documentation, *Near Cache*, docs.hazelcast.com.
+- Fastly documentation, *Purging with surrogate keys* and *Soft purges*, fastly.com.
