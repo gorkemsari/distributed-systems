@@ -1,5 +1,332 @@
 ---
 title: "Redis Cluster Architecture: Sharding, Replication, Sentinel"
-sidebar:
-  order: 3
+description: How Redis Cluster splits keys into 16,384 slots, fails over through epochs and gossip, where async replication loses writes, and when Sentinel fits instead.
+lastUpdated: 2026-12-05
 ---
+
+Redis Cluster is the built-in mode in which a set of Redis processes divides the keyspace into 16,384 hash slots, gives each slot to exactly one primary, replicates each primary asynchronously to zero or more replicas, and replaces a failed primary with one of its replicas without an external coordinator. Redis Sentinel is the older, separate high-availability system: a group of monitoring processes that watch one primary with its replicas, promote a replica when a majority of them agree the primary is gone, and tell clients where the primary now is. Sentinel adds failover to a single dataset; Cluster adds both sharding and failover, at the cost of changing what a client must know and which commands still work.
+
+The problem both solve is the shape of a single Redis server. Commands execute on one thread, so one process is bounded by one core for command execution and by one machine's memory for data. A single process is also a single failure domain: if it dies, every key is unavailable until it restarts and reloads its snapshot or append-only file from disk, which for tens of gigabytes takes minutes. Replicas fix the reload time only if something promotes them and redirects clients, and only partitioning across primaries lifts the memory and core ceiling.
+
+The core trade-off is that Redis applies agreement to the configuration and never to the data. Both Sentinel and Cluster use majority votes and monotonically increasing epochs to decide who is primary, so two failovers cannot both win. Neither waits for a replica before acknowledging a write: replication is an asynchronous stream, the primary answers the client first, and a failover promotes whatever the chosen replica had received. The result is low, predictable write latency and failover in seconds, paid for with two windows in which acknowledged writes disappear: the replication lag at the moment a primary dies, and the time an isolated primary keeps accepting writes before it notices it is in the minority. Redis Cluster is therefore not linearizable and not durable in the consensus sense. That is acceptable for a cache whose source of truth lives elsewhere, as the [cache strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/) assume, and dangerous for data that exists only in Redis.
+
+```mermaid
+flowchart LR
+    C["Client with cached slot map"] -->|"GET user:42, slot 15880"| P3
+    subgraph S1["Shard 1: slots 0-5460"]
+        P1[("Primary A")] -->|"async stream"| R1[("Replica A1")]
+    end
+    subgraph S2["Shard 2: slots 5461-10922"]
+        P2[("Primary B")] -->|"async stream"| R2[("Replica B1")]
+    end
+    subgraph S3["Shard 3: slots 10923-16383"]
+        P3[("Primary C")] -->|"async stream"| R3[("Replica C1")]
+    end
+    P1 <-.->|"cluster bus, data port + 10000"| P2
+    P2 <-.-> P3
+    P1 <-.-> P3
+```
+*A minimal three-shard Redis Cluster. Solid arrows carry data; dotted arrows are the cluster bus, a full mesh of TCP links between all nodes, replicas included (replica links omitted for readability).*
+
+Three things in the diagram define the architecture. The client, not a proxy, decides where a command goes, using a slot map it caches and corrects on redirection. Each shard is an independent primary-replica pair with its own asynchronous stream; shards never coordinate on a write. And all nodes talk to all nodes on a second port, the cluster bus, over which they exchange heartbeats, gossip about each other's health, and vote in failovers. Every failure behavior on this page follows from these three facts.
+
+## Shards: Slot Ownership, Routing, and Replication
+
+### Slots, Hash Tags, and What the Client Must Do
+
+A key's slot is `CRC16(key) mod 16384`, using the XMODEM variant of CRC16. If the key contains a non-empty substring between the first `{` and the following `}`, only that substring is hashed, so `user:{42}:profile` and `user:{42}:cart` share a slot. This hash tag is the only way to make multi-key commands, transactions, and Lua scripts work: Redis Cluster executes a command that names several keys only if all of them map to the same slot, and otherwise answers `CROSSSLOT`. Why fixed slots rather than modulo over the node count, and how slots compare with consistent hashing, is covered in [Hash Partitioning](/distributed-systems/en/data-management/data-partitioning/hash-partitioning/); grouping keys on purpose is the subject of [Colocated Joins](/distributed-systems/en/data-management/data-partitioning/colocated-joins/).
+
+Hash tags trade balance for atomicity. All keys sharing a tag live on one primary, so a tag chosen at too coarse a level, a tenant ID for a tenant that holds a fifth of the data, recreates the hot partition that slots were meant to prevent. The cluster has no mechanism to split a slot; the unit of placement is the slot, and the unit of load is whatever the application put into it. [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/) covers how to detect and break such keys.
+
+A cluster-aware client fetches the slot-to-node map at startup with `CLUSTER SHARDS` (Redis 7.0 and later) or the older `CLUSTER SLOTS`, computes each key's slot locally, and sends the command straight to the owning primary. When the map is stale, the node that receives the command answers `MOVED` with the slot and the correct address, and the client updates its map. During a slot migration the source answers `ASK` for keys it has already handed over, which the client follows for that one command without updating the map. The redirection protocol and the classic key-by-key migration are described in [Dynamic Rebalancing](/distributed-systems/en/data-management/data-partitioning/dynamic-rebalancing/), together with the atomic slot migration introduced in Redis 8.4; Valkey 9.0 ships its own atomic slot migration.
+
+Cluster mode removes some features of a standalone server. Only database 0 exists in Redis Cluster; Valkey 9.0 restored multiple databases in cluster mode behind `cluster-databases`. Classic `PUBLISH` is broadcast over the cluster bus to every node, so its cost grows with cluster size; Redis 7.0 added sharded Pub/Sub (`SSUBSCRIBE`, `SPUBLISH`), which hashes the channel name to a slot and keeps messages inside one shard. Commands that scan the keyspace (`KEYS`, `SCAN`, `FLUSHALL`) act on one node and must be sent to every primary by the client.
+
+### The Replication Stream Inside a Shard
+
+Within a shard, the primary sends each replica the stream of write commands it executes, including the deletes it synthesizes when keys expire or are evicted. Every primary has a replication ID, a random string that names one history of the dataset, and an offset that counts the bytes of stream produced in that history. The pair (replication ID, offset) identifies an exact dataset version: two nodes with the same pair hold the same data.
+
+When a replica connects, it sends `PSYNC` with the replication ID and offset it last processed. If the primary still knows that ID and its replication backlog, a circular buffer of the most recent stream bytes, still covers the offset, the primary sends only the missing suffix: a partial resynchronization. Otherwise it performs a full resynchronization. It forks, the child serializes the dataset as an RDB snapshot, the snapshot is transferred to the replica (straight over the socket with diskless replication, the default since Redis 7.0, or through a file on disk), and every write the primary executes in the meantime is buffered in the replica's output buffer to be sent after the snapshot. The replica discards its own data, loads the snapshot, and then applies the buffered stream.
+
+Failover would force a full resynchronization of every replica if replication IDs were not handled with care. A promoted replica therefore keeps two IDs: it creates a new main ID, because its history now diverges from anything the old primary might still be writing, and it keeps the old primary's ID as a secondary ID, valid up to the offset at which it was promoted. Sibling replicas that ask to continue the old history up to that offset get a partial resynchronization from the new primary. This mechanism, introduced as PSYNC2 in Redis 4.0, is why a failover in a healthy shard costs seconds of network traffic rather than a full copy of the dataset per replica.
+
+Two mechanisms narrow, but do not close, the asynchronous gap. `WAIT numreplicas timeout` blocks the calling client until that many replicas have acknowledged all of its previous writes; the Redis documentation states that it does not make Redis strongly consistent, because a failover may still promote a replica that never acknowledged, and a `WAIT` that times out leaves the write applied on the primary anyway. `min-replicas-to-write` and `min-replicas-max-lag` make a primary refuse writes when fewer than the given number of replicas have acknowledged within the given number of seconds; replicas acknowledge once per second, so this caps how long an isolated primary keeps accepting writes. Both are discussed with the general theory of asynchronous replication in [Leader-Based Replication](/distributed-systems/en/data-management/replication/leader-based-replication/).
+
+Replicas do not expire keys on their own. A replica waits for the primary's synthesized deletes; to keep reads sane meanwhile, a replica reports a logically expired key as missing to read commands while still holding it in memory. Once promoted, it starts expiring keys itself. Reads from replicas in a cluster require the client to send `READONLY` on that connection; without it, a replica answers every key command with `MOVED` to its primary. Replica reads are stale by the replication lag, with the consequences described in [Replication Lag Problems](/distributed-systems/en/data-management/replication/replication-lag/).
+
+:::danger[A primary without persistence must not restart automatically]
+If a primary runs with RDB and AOF disabled and a supervisor restarts it after a crash faster than failover detection, it comes back empty under the same identity. Its replicas reconnect, find that they cannot continue its history, perform a full resynchronization from an empty dataset, and delete their own copies. The Redis replication documentation describes exactly this sequence and its conclusion: when replication is used without persistence on the primary, disable automatic restart of the process. In Redis Cluster the window is narrower, because a restarted primary waits about two seconds before declaring itself writable and its replicas may already have taken over, but the same rule applies.
+:::
+
+## Failure Detection and Failover on the Cluster Bus
+
+Redis Cluster has no coordinator and no consensus log. Nodes learn about each other through heartbeats and gossip, detect failures by aggregating opinions, and choose a new primary by a vote among the surviving primaries. The design is simpler than [Raft](/distributed-systems/en/coordination/consensus-algorithms/raft/) and decides less: it agrees on who owns each slot, not on which writes exist.
+
+### Heartbeats, Gossip, and the Cost of a Full Mesh
+
+Each node opens a TCP connection to every other node on the cluster bus, by default the data port plus 10,000, configurable with `cluster-port`. Every second, a node pings a few randomly chosen peers, and it also pings any peer from which it has not received a pong for more than half of `cluster-node-timeout`. Every ping and pong carries a fixed header: the sender's node ID, its `currentEpoch` and `configEpoch`, its role flags, a 16,384-bit bitmap of the slots it serves (or its primary serves), its primary's ID if it is a replica, its address and ports, and its view of the cluster state. The header alone is about 2.2 KB, dominated by the 2 KB slot bitmap. After the header comes a gossip section describing other nodes: in the current implementation, a tenth of the known nodes with a minimum of three, each entry about 100 bytes, plus every node the sender currently suspects.
+
+The slot bitmap in every heartbeat is the mechanism that keeps routing tables consistent. A node that receives a heartbeat in which another node claims slots with a higher `configEpoch` than the current owner's updates its table. If the sender claims slots that the receiver knows to be owned at a higher epoch, the receiver sends back an `UPDATE` message carrying the newer configuration. Stale configuration therefore heals on contact, without a central store.
+
+The guarantee that every peer is pinged at least every half node timeout makes heartbeat traffic quadratic in the cluster size. With `N` nodes and timeout `T`, each node sends at least `(N - 1) / (T / 2)` pings per second and answers the same number with pongs, and each message grows with `N` because the gossip section does.
+
+```mermaid
+xychart-beta
+    title "Cluster bus bandwidth per node, node timeout 15 s (approximate)"
+    x-axis "Nodes in cluster" [6, 24, 60, 100, 200, 400, 600, 1000]
+    y-axis "KB per second sent per node" 0 --> 3500
+    line [8.6, 20.9, 51.1, 93.6, 238.8, 695.5, 1374.1, 3396.9]
+```
+*Pings plus pongs sent per node, computed as `2 * ((N - 1) / 7.5 + 1) * (2256 + 104 * max(3, N / 10))` bytes per second. Header extensions and messages other than heartbeats are ignored; real figures are somewhat higher.*
+
+The curve is flat for the clusters most teams run, a few kilobytes per second for a dozen nodes, and then bends upward: at 1,000 nodes each node sends roughly 3.4 MB/s of heartbeats, and the cluster as a whole moves about 3.4 GB/s of control traffic, while every node's event loop spends time parsing a few hundred incoming heartbeats per second on the same thread that executes commands. This is the practical reason the specification suggests about 1,000 nodes as the upper bound, far below the 16,384 primaries that the slot count would allow. Raising `cluster-node-timeout` halves the ping rate per doubling, at the cost of slower failure detection; the two goals pull in opposite directions.
+
+### From Suspicion to Agreement: PFAIL and FAIL
+
+Failure detection has two levels, local suspicion and cluster-wide agreement, so that a single node with a bad network link cannot trigger a failover.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Reachable
+    Reachable --> PFAIL: ping unanswered for node timeout
+    PFAIL --> Reachable: pong received
+    PFAIL --> FAIL: majority of primaries report PFAIL or FAIL within 2x node timeout
+    Reachable --> FAIL: FAIL message received from another node
+    PFAIL --> FAIL: FAIL message received from another node
+    FAIL --> Reachable: reachable again and is a replica or serves no slots
+    FAIL --> Reachable: reachable primary, no replica promoted after 2x node timeout
+    FAIL --> Demoted: replica promoted with higher configEpoch
+    Demoted --> [*]
+```
+*How one node's view of a peer evolves. PFAIL is a private opinion; FAIL is a cluster-wide fact once broadcast.*
+
+A node marks a peer `PFAIL` (possible failure) when a ping to it has been outstanding for longer than `cluster-node-timeout`. PFAIL is local and harmless: it changes nothing except that the node now mentions the peer in the gossip section of its own heartbeats. Each node collects these reports. A primary that sees PFAIL or FAIL reports about the same peer from a majority of primaries, counting itself, all received within twice the node timeout, marks the peer `FAIL` and broadcasts a FAIL message that makes every reachable node set the flag immediately, whatever its own opinion. The log line `Marking node ... as failing (quorum reached)` on one node and `FAIL message received from ...` on the others mark this step.
+
+FAIL is nearly one-way. It is cleared when the failed node becomes reachable and is a replica, or is a primary without slots, because no failover is needed for those. For a primary that serves slots, the flag is cleared only if the node is reachable again and no replica has taken over after twice the node timeout: that rule lets a cluster recover from a primary that was briefly unreachable and has no eligible replica.
+
+The majority in "majority of primaries" counts primaries that serve at least one slot. Replicas do not vote and do not count. This sets the minimum shape of a fault-tolerant cluster: with two primaries, losing one leaves one of two, which is not a majority, and nothing can be failed over. Three primaries is the minimum, and their placement across failure domains decides which outages the cluster survives, a point the worked example below makes concrete.
+
+### Replica Election and Epochs
+
+Once its primary is in FAIL, a replica may start an election if its primary served slots and its link to the primary has not been down too long. The staleness limit is `cluster-node-timeout * cluster-replica-validity-factor + repl-ping-replica-period`: with the defaults of 15 s, 10, and 10 s, a replica that has not heard from its primary for more than 160 seconds refuses to stand. The replica then waits a delay of 500 ms, plus a random 0 to 500 ms, plus 1,000 ms times its rank, where rank 0 is the replica with the highest replication offset among its siblings. The fixed part gives the FAIL message time to propagate so that primaries will grant votes; the random part keeps siblings from colliding; the rank term makes the most up-to-date replica ask first.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B1 as Replica B1 (rank 0)
+    participant B2 as Replica B2 (rank 1)
+    participant PA as Primary A
+    participant PC as Primary C
+    participant CL as Client
+    Note over PA,PC: Primary B unreachable longer than node timeout
+    PA->>PC: gossip, B is PFAIL
+    PA->>PA: 2 of 3 primaries report B, mark FAIL
+    PA->>B1: FAIL B (broadcast to all)
+    PA->>B2: FAIL B
+    Note over B1: wait 500 + rand(0..500) ms
+    Note over B2: wait 500 + rand(0..500) + 1000 ms
+    B1->>PA: FAILOVER_AUTH_REQUEST, currentEpoch 8
+    B1->>PC: FAILOVER_AUTH_REQUEST, currentEpoch 8
+    PA-->>B1: FAILOVER_AUTH_ACK for epoch 8
+    PC-->>B1: FAILOVER_AUTH_ACK for epoch 8
+    B1->>B1: majority reached, configEpoch = 8, claim slots 5461-10922
+    B1->>B2: PONG with new slots and epoch, B2 replicates B1
+    CL->>PA: GET user:42:profile (slot 9133, stale map)
+    PA-->>CL: MOVED 9133 to B1
+```
+*A replica election in a three-shard cluster. Epoch values are illustrative; the message names are those of the cluster bus protocol.*
+
+In step 7 the winning replica increments its `currentEpoch`, the cluster-wide logical clock, and asks every primary for a vote in that epoch. A primary grants the vote (steps 9 and 10) only if the replica's primary is flagged FAIL in its own view, the request's epoch is not older than its own `currentEpoch`, it has not voted in that epoch already, it has not voted for any replica of the same failed primary within twice the node timeout, and the replica does not claim slots with a `configEpoch` older than what the voter's table already records for them. A refused vote is silence, not a rejection. The replica wins with votes from a majority of primaries within twice the node timeout (at least two seconds); otherwise it abandons the attempt and may retry after four times the node timeout (at least four seconds). Primaries make no attempt to pick the best replica; the rank delay is the only mechanism that favors the replica with the most data, and it is a heuristic, not a guarantee.
+
+The winner sets its `configEpoch` to the epoch of the election, starts serving the slots, and broadcasts pongs that carry the new slot bitmap and epoch (step 11). Its sibling, receiving that pong, reconfigures itself to replicate from the winner, using the secondary replication ID for a partial resynchronization. Clients with stale maps learn the change on their next command to a node that knows it (steps 13 and 14). A manual `CLUSTER FAILOVER` run on a replica follows the same path with one addition that removes data loss: the primary first pauses its clients, sends its current replication offset, and the replica starts the election only after it has applied the stream up to that offset. The log line `Received replication offset for paused master manual failover` precedes the election in that case.
+
+### Why a Slot Cannot Have Two Elected Owners
+
+The correctness argument has three parts, and it is worth stating precisely because it is narrower than it looks.
+
+First, at most one replica wins per epoch. Each primary votes at most once per epoch, a win requires votes from a majority of the primaries that serve slots, and two majorities of the same set intersect. Two replicas asking in the same epoch cannot both collect a majority.
+
+Second, every node converges on the winner. Slot ownership behaves like a last-writer-wins register per slot whose timestamp is the claimant's `configEpoch`: a node replaces the owner of a slot only with a claim carrying a strictly higher `configEpoch`. Because an elected replica's epoch is greater than any epoch the voters had seen, its claim dominates every older one, and heartbeats plus `UPDATE` messages carry it to every node that the network lets them reach. This is the sense of "last failover wins" in the specification.
+
+Third, epochs must be unique among primaries for the second rule to be unambiguous. Elections guarantee uniqueness for the epochs they assign, but some operations bump `configEpoch` without agreement: the final step of a slot migration and `CLUSTER FAILOVER TAKEOVER`, which promotes a replica without any vote. If two primaries end up advertising the same `configEpoch`, the one with the lexicographically smaller node ID increments `currentEpoch` and takes the result as its new `configEpoch`. After a finite number of such steps all primaries hold distinct epochs.
+
+What the argument does not give is just as precise. It does not say that the old primary has stopped serving the slots when the new one starts; the old primary learns of its demotion only when it can hear the cluster again. It does not say that the new primary holds every acknowledged write; the vote checks the failed primary's status and the claimant's epoch, not its replication offset. And it does not make reads linearizable, because a client can read from a deposed primary that does not yet know it was deposed. Redis Cluster runs consensus on configuration with a one-shot vote per epoch and leaves the data to asynchronous replication, which is the opposite of what a Raft-replicated store does. Why no system can be both available during a partition and linearizable is the subject of the [CAP theorem](/distributed-systems/en/data-management/consistency-models/cap-theorem/).
+
+### The Minority Side Stops Itself
+
+A primary isolated from most of the cluster cannot know whether the others are down or it is cut off, and it keeps serving writes until it decides. Each node continuously recomputes a cluster state. It sets the state to `fail` if any slot is unassigned or owned by a node in FAIL (when `cluster-require-full-coverage` is `yes`, the default), or if fewer than a majority of slot-serving primaries are reachable, meaning not flagged PFAIL or FAIL in its own view. In state `fail` the node refuses commands with a `CLUSTERDOWN` error, unless `cluster-allow-reads-when-down` permits reads.
+
+Because a primary on the minority side flags the unreachable primaries PFAIL after the node timeout, it stops accepting writes at roughly the same time the majority side starts to elect its replacement. When the partition heals, a primary that was in the minority waits a rejoin delay, its node timeout clamped between 0.5 and 5 seconds, before returning to state `ok`, to give the cluster a chance to tell it that it was replaced. A primary that has just started waits two seconds before becoming writable for the same reason.
+
+Replica migration repairs redundancy after failures without an operator. If a primary ends up with no working replica, a replica of the primary that has the most replicas may move to the orphaned primary, provided its donor keeps at least `cluster-migration-barrier` working replicas (1 by default). Running one extra replica somewhere in the cluster thus covers a replica failure in any shard, since the spare migrates to wherever it is needed.
+
+### Worked Example: Loss Windows and Recovery Time for a 12-Shard Cluster
+
+Assume a cache of 300 GB serving 480,000 operations per second, of which 120,000 are writes, with the default `cluster-node-timeout` of 15 seconds. Every number in this example is illustrative.
+
+The operator chooses 12 primaries of 25 GB each with one replica per primary, 24 nodes in three availability zones, four primaries and four replicas per zone, each replica in a different zone from its primary. Each primary owns about 1,365 slots and serves 40,000 operations per second, including 10,000 writes. Heartbeat traffic, from the formula above, is about 21 KB/s per node, negligible.
+
+**Primary crash.** Primary P5 loses power at `t = 0`. Peers ping it at least every 7.5 seconds, so the ping that will go unanswered is sent between 0 and 7.5 seconds after the crash, and PFAIL arrives 15 seconds later, between 15 and 22.5 seconds. Each node sends about four heartbeats per second, and suspected nodes are always included in gossip, so a majority of 7 of the 12 primaries holds reports within roughly a second; assume FAIL at about 16 to 23.5 seconds. The single replica has rank 0 and waits 0.5 to 1 second, then collects votes within milliseconds. The 1,365 slots, one twelfth of the keyspace, are unwritable for roughly 17 to 25 seconds; the rest of the cluster is unaffected. If the replica lagged by 1 ms at the moment of the crash, about 10 acknowledged writes (10,000 writes/s times 1 ms) are lost. For a cache, those keys hold stale values until their next write or TTL expiry, which is why [cache invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) treats TTL as the last line of defense.
+
+**Zone isolation.** Zone A, with four primaries and a third of the application servers, is cut off from zones B and C. The eight primaries in B and C are a majority of 12, so they mark A's four primaries FAIL and elect their replicas, all located in B or C, after the same 17 to 25 seconds. Inside zone A, each primary sees eight of the other eleven primaries unreachable, so it holds only four of twelve and goes to state `fail` once those eight are PFAIL, 15 to 22.5 seconds after the cut. Until then it accepts writes from zone A clients: a third of its 10,000 writes per second, about 3,300 per second, for up to 22.5 seconds, roughly 75,000 writes per primary and 300,000 across the four. All of them are discarded when the partition heals and the four nodes rejoin as replicas of their replacements. With `min-replicas-to-write 1` and `min-replicas-max-lag 10`, each isolated primary stops after its replica's last acknowledgment is 10 seconds old, cutting the window to about 10 to 11 seconds and the loss to about 35,000 writes per primary.
+
+**Placement decides survival.** Had the operator used two zones with seven primaries in one and five in the other, losing the seven-primary zone would leave five of twelve, no majority, and no failover anywhere: the five surviving primaries would also go to `fail` because they cannot reach a majority, and the whole cluster would be down until the zone returns. With three zones and an even split, any single zone outage leaves eight of twelve.
+
+**Rebuilding a replica.** After the crash, P5 is replaced by a fresh node that must take a full resynchronization of 25 GB. Assume the fork-and-serialize phase and the transfer and load take 150 seconds in total. Writes during that time accumulate in the replica's output buffer: at 10,000 writes per second of 200 bytes each, about 2 MB/s, or 300 MB over 150 seconds. The default `client-output-buffer-limit replica 256mb 64mb 60` disconnects the replica when its buffer exceeds 256 MB, or stays above 64 MB for 60 seconds; this sync hits the soft limit after about 32 seconds of buffering (64 MB at 2 MB/s) plus 60 seconds, and is killed. The replica reconnects, starts another full synchronization, and fails again, the loop described under failure modes. Either the limits must exceed the write volume of a full sync, here at least 512 MB hard with a soft limit above 300 MB, or the shards must be smaller so that a sync finishes before the buffer fills.
+
+## Sentinel: Failover Without Sharding
+
+Sentinel manages a classic topology, one primary and its replicas holding the whole dataset, and adds what that topology lacks: failure detection, promotion, and service discovery. It suits datasets that fit on one machine and workloads that need multi-key operations over arbitrary keys, which a cluster forbids across slots.
+
+```mermaid
+flowchart TD
+    subgraph ZA["Zone A"]
+        M[("Primary")]
+        SA["Sentinel 1"]
+    end
+    subgraph ZB["Zone B"]
+        R1[("Replica 1")]
+        SB["Sentinel 2"]
+    end
+    subgraph ZC["Zone C"]
+        R2[("Replica 2")]
+        SC["Sentinel 3"]
+    end
+    M -->|"async stream"| R1
+    M -->|"async stream"| R2
+    SA & SB & SC -.->|"PING, INFO, publish hello every 2 s"| M
+    APP["Sentinel-aware client"] -->|"get-master-addr-by-name"| SB
+    APP -->|"commands"| M
+```
+*A three-Sentinel deployment. Sentinels monitor the primary and replicas and discover each other through the `__sentinel__:hello` channel; clients ask a Sentinel where the primary is.*
+
+Each Sentinel monitors the primary named in its configuration, discovers the replicas by querying the primary's `INFO`, and discovers other Sentinels because every Sentinel publishes its address and run ID to the `__sentinel__:hello` Pub/Sub channel of every monitored node every two seconds. A Sentinel that gets no valid reply from the primary for `down-after-milliseconds` (30,000 in the shipped sample configuration) considers it subjectively down (SDOWN). When at least `quorum` Sentinels report SDOWN, the primary becomes objectively down (ODOWN). The quorum only detects; to act, one Sentinel must be elected leader for the failover by a majority of all Sentinels, and receives a configuration epoch that no other failover can reuse. It then picks the replica by `replica-priority`, replication offset, and run ID, promotes it, and reconfigures the others, at most `parallel-syncs` at a time. The election rules, the ranking, and the isolated-primary split-brain they cannot prevent are covered in [Failover and Leader Election](/distributed-systems/en/data-management/replication/failover-leader-election/), which this page does not repeat.
+
+Two consequences of the design matter for deployment. The quorum and the majority are different numbers: with five Sentinels and quorum 2, two Sentinels can declare ODOWN but three must agree before anything changes, so the quorum tunes sensitivity and the majority guarantees safety. And Sentinels must sit in independent failure domains, at least three on three separate machines, or the side of a partition that holds the majority of Sentinels may be the side that holds no data. Sentinel's documentation also warns about Docker port mapping and NAT, which break discovery because a Sentinel announces an address that others cannot reach; `sentinel announce-ip` and `announce-port` exist for that case.
+
+Clients do not connect to a fixed address. A Sentinel-aware client asks any Sentinel `SENTINEL get-master-addr-by-name`, connects to the answer, and confirms with `ROLE` that the node really is a primary, because a Sentinel separated from the others can return an outdated address. On failover, Sentinels publish a `+switch-master` event, but connections that clients already hold to the old primary stay open; once that node is demoted, writes on them fail with `READONLY` errors, and the client must treat that error as a signal to rediscover the primary. Sentinel also enters TILT mode when it detects that its own clock or process paused, a time jump of two seconds or more between its timer ticks, and then stops acting for 30 seconds, a defense against basing decisions on stale timestamps.
+
+## Deployment Topologies and the Settings That Matter
+
+The open-source choices are standalone with replicas, Sentinel, and Cluster. Beside them stand proxy-based designs and managed services that change the failure semantics in ways that matter more than their API compatibility suggests.
+
+| Topology | Sharding | Who decides failover | Acknowledged-write loss on failover | Client requirement | When to prefer |
+|---|---|---|---|---|---|
+| Standalone primary with replicas | None | Operator | Up to the lag at promotion | Any client | Development, or data rebuilt cheaply after a restart |
+| Sentinel | None | Majority of Sentinels | Lag at promotion plus the isolated-primary window | Sentinel-aware discovery | Dataset fits one machine; multi-key operations over arbitrary keys |
+| Redis Cluster (OSS, Valkey) | 16,384 slots, client-routed | Majority of primaries | Lag at promotion plus up to about one node timeout on the minority side | Cluster-aware client, hash tags for multi-key | Dataset or write rate beyond one machine, keys groupable by tag |
+| Proxy in front of shards (Envoy, Redis Enterprise) | Proxy-routed | Product-specific | Same asynchronous exposure unless the product adds more | Any client, one endpoint | Clients that cannot be made cluster-aware; many short-lived connections |
+| Managed with a durable log (Amazon MemoryDB) | Slots | Service | Writes acknowledged after a multi-zone log commit | Cluster-aware client | Redis as a primary store where losing acknowledged writes is unacceptable |
+
+The table's fourth column is the one teams most often misread. Every open-source topology loses acknowledged writes on failover; they differ in how large the window is and who decides. Only designs that commit writes to a replicated log before acknowledging, such as MemoryDB's multi-zone transaction log, change that, and they pay for it in write latency. Redis-Raft, an experimental module that replicated Redis commands through Raft, was analyzed by Jepsen in 2020 and has remained experimental; neither the Redis nor the Valkey release line offers consensus-replicated writes as a supported mode.
+
+The project landscape changed in 2024. After Redis Ltd. moved Redis away from the BSD license with version 7.4, the Linux Foundation forked Redis 7.2.4 as Valkey, and Redis 8 later added the AGPLv3 as a licensing option. The cluster protocol described here is common to both lines, and clients interoperate, but features now diverge: Redis 8.4 and Valkey 9.0 each have their own atomic slot migration, and Valkey 9.0 added multiple databases in cluster mode. Check which line and version a managed service runs before relying on a recent feature. Proxy designs differ further: Redis Enterprise runs many shards per node behind a proxy and manages failover through its own cluster manager, and Envoy's Redis proxy discovers a Redis Cluster's topology and routes for clients that cannot.
+
+The settings below decide failure behavior. Defaults are those of the shipped `redis.conf`.
+
+```text
+# redis.conf, cluster node. Defaults unless marked otherwise.
+cluster-enabled yes
+cluster-node-timeout 15000            # ms; PFAIL threshold and base of every other cluster timer
+cluster-replica-validity-factor 10    # replica too stale to stand after 10 x timeout + ping period; 0 = always stand
+cluster-migration-barrier 1           # donor primary keeps at least 1 replica when a replica migrates
+cluster-require-full-coverage yes     # one uncovered slot puts every node in state fail
+cluster-allow-reads-when-down no      # yes keeps serving reads for owned slots in state fail
+cluster-replica-no-failover no        # yes pins a replica (e.g. a remote zone) to manual failover only
+min-replicas-to-write 1               # NOT default (0): refuse writes with no replica ack in max-lag
+min-replicas-max-lag 10               # seconds
+repl-backlog-size 1mb                 # default is small; size to write rate x longest link blip
+client-output-buffer-limit replica 256mb 64mb 60   # must exceed writes buffered during a full sync
+```
+
+`cluster-node-timeout` is the master dial. Lowering it from 15 to 5 seconds cuts the crash recovery window in the worked example from about 17 to 25 seconds to about 6 to 9 seconds, but every pause longer than 5 seconds, from a fork of a large dataset on a slow hypervisor, a `KEYS` call, deletion of a multi-gigabyte key, or memory swapping, now risks a failover of a healthy primary. `cluster-replica-validity-factor` trades data age against availability: a high value lets a replica that lost its link minutes ago take over with old data, and 0, which the configuration file describes as the only value guaranteeing that the cluster can always continue after partitions heal, lets any replica stand. `cluster-require-full-coverage no` and `cluster-allow-reads-when-down yes` both trade consistency for availability in a way that suits caches: with them, the loss of one shard costs only that shard's slots, not the whole cluster. `repl-backlog-size` should hold the write volume of the longest replication link interruption to be survived without a full resynchronization: at 2 MB/s of stream, the default 1 MB covers half a second.
+
+:::note[The cluster bus has no authentication of its own]
+`requirepass` and ACLs protect the client port, not the cluster bus. Any host that can reach the bus port can send `MEET` and join the cluster, after which its gossip is trusted. Restrict the bus port with network policy to cluster members only, or enable `tls-cluster yes` with a dedicated certificate authority, which makes peers authenticate each other with certificates.
+:::
+
+## Failure Modes in Production
+
+### Writes Lost on the Minority Side of a Partition
+
+Trigger: a network partition separates a primary, together with some of its clients, from the majority of primaries. Symptoms: during the partition, clients on the minority side see successful writes for up to about one node timeout, then `CLUSTERDOWN` errors; after the partition heals, the values they wrote are gone, replaced by older values or by writes made on the majority side. Nothing logs the discarded writes individually.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CA as Clients in zone A
+    participant P1 as Primary P1 (zone A)
+    participant MJ as Primaries in zones B, C
+    participant R1 as Replica of P1 (zone B)
+    participant CB as Clients in zone B
+    rect rgb(70, 40, 40)
+    Note over P1,MJ: t = 0, partition isolates zone A
+    CA->>P1: SET cart:42 A
+    P1-->>CA: OK, P1 still in state ok
+    Note over MJ: t = 15 to 23 s, P1 PFAIL then FAIL by majority
+    MJ->>R1: FAIL P1, votes granted for epoch 9
+    R1->>R1: promoted, owns P1 slots at configEpoch 9
+    CB->>R1: SET cart:42 B
+    R1-->>CB: OK
+    Note over P1: t = 15 to 22.5 s, majority unreachable, state fail
+    CA->>P1: SET cart:42 C
+    P1-->>CA: CLUSTERDOWN
+    end
+    Note over P1,MJ: Partition heals
+    MJ->>P1: UPDATE, slots owned at epoch 9 by R1
+    P1->>R1: becomes replica, resynchronizes, value A discarded
+```
+*Minority-side write loss in Redis Cluster with the default 15-second node timeout. Times and keys are illustrative; the sequence follows the specification.*
+
+Step 2 is the loss: an acknowledged write on a node that the rest of the cluster is about to replace. Steps 8 and 10 show that the two sides stop and start independently, each from its own timer, so there is no instant at which exactly one primary is writable; for a few seconds around the threshold either both or neither may accept writes. Step 12 discards the minority's writes silently, because the old primary resynchronizes from a history that does not contain them. Detection: `cluster_current_epoch` jumps and `Failover election won` appears in replica logs; a node that changes from primary to replica logs `Configuration change detected. Reconfiguring myself`; per-node `role` metrics show overlapping primary periods for the same slots. Mitigation: `min-replicas-to-write 1` with a short `min-replicas-max-lag` bounds the window by the lag limit rather than the node timeout; placing primaries evenly over three or more zones keeps a majority after any single zone loss; for data where this loss is unacceptable, use a store that commits through consensus. Recovery: there is none after resynchronization. If the writes matter, capture the old primary's AOF before it rejoins, which requires stopping it from resynchronizing automatically.
+
+### False Failover From a Stalled Primary
+
+Trigger: a primary stops answering pings for longer than the node timeout while still alive. Common causes are a fork of a large dataset (for `BGSAVE`, AOF rewrite, or a full sync) on a host where copying page tables is slow, a long-running command (`KEYS`, a Lua script, `DEL` of a huge collection without `UNLINK`), memory swapping, or a virtual machine pause. Symptoms: a failover without a crash; the old primary returns, learns it was replaced, and rejoins as a replica, sometimes with a full resynchronization that triggers another fork elsewhere. Detection: `latest_fork_usec` in `INFO stats` close to the node timeout, the slow log, latency monitor events, and failovers clustered around snapshot schedules. Mitigation: keep shards small enough that forks stay short, disable transparent huge pages as the Redis documentation advises, replace blocking commands with `SCAN` and `UNLINK`, and set the node timeout above the worst observed stall rather than to the desired recovery time. Recovery: no data repair is needed beyond the asynchronous window; manually fail back if the topology must keep primaries in particular zones.
+
+### Full-Resynchronization Loop
+
+Trigger: a replica's output buffer on the primary exceeds `client-output-buffer-limit replica` during a full synchronization, as in the worked example, or the backlog is too small to cover a short link interruption so every blip forces a full sync. Symptoms: a replica that never reaches `master_link_status:up`, the primary forking repeatedly, memory and network saturation on the primary, and loss of redundancy for that shard. Detection: `Client ... scheduled to be closed ASAP for overcoming of output buffer limits` in the primary's log, `sync_full` increasing while `sync_partial_ok` stays flat, and `sync_partial_err` growing after short disconnects. Mitigation: size the replica buffer limits to the write volume of a full sync and `repl-backlog-size` to the longest expected blip; keep shards small; enable diskless loading on replicas where memory allows. Recovery: raise the limits at runtime with `CONFIG SET`, and stagger replica rebuilds so that one primary does not serve several full syncs at once.
+
+### Whole Cluster Down From One Uncovered Shard
+
+Trigger: a primary and all of its replicas are lost, or a primary fails while its only replica is too stale to stand. Symptoms: every node returns `CLUSTERDOWN` for every key, although only one shard's slots are actually missing. Detection: `cluster_state:fail` with `cluster_slots_fail` greater than zero in `CLUSTER INFO` on every node; `redis-cli --cluster check` lists the uncovered slots. Mitigation: at least one replica per primary in another failure domain, a spare replica for migration, and `cluster-require-full-coverage no` for caches, so that the loss of a shard costs only its keys. Recovery: restore the shard from persistence or assign the slots to a node and let the cache refill, accepting the resulting load on the backing store; a sudden refill of a twelfth of the keyspace is a [cache stampede](/distributed-systems/en/data-management/distributed-caching/cache-stampede/) risk.
+
+### Client Topology and Connection-State Bugs
+
+Trigger: the client holds a stale slot map, refreshes it too aggressively, or corrupts connection state. After a failover, every application process that receives `MOVED` may call `CLUSTER SHARDS` at once, so thousands of clients request the full topology from the same few nodes, adding load during the moment of least capacity. A client that reconnects with no backoff after `CLUSTERDOWN` extends the outage it reacts to, the dynamic described in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). Connection pooling across cancelled requests can be worse than slow: OpenAI's postmortem of the 20 March 2023 ChatGPT incident traced the exposure of some users' data to other users to a bug in the asyncio redis-py client for Redis Cluster, in which a request cancelled after it was sent left its connection in a state where the next request on that connection received the previous response. Detection: `MOVED` and `ASK` rates per client, topology refresh counts, and, for state bugs, sampled validation that a response's key matches the requested key. Mitigation: rate-limit topology refreshes, jitter reconnects, use maintained client versions, and close rather than return to the pool any connection whose request was cancelled or timed out mid-flight.
+
+:::caution[WAIT does not turn Redis into a consensus store]
+A common fix for "Redis loses writes on failover" is to call `WAIT 1 100` after every write. It helps against a single primary crash, but the write is already applied on the primary when `WAIT` starts, a timeout does not undo it, and the election does not prefer the replica that acknowledged. Under a partition, the minority primary still accepts the write and `WAIT` simply times out. Use it to shrink a window, measure it as added latency, and never present it to a reviewer as durability.
+:::
+
+The settings above interact. The following commands give the state needed to diagnose every failure mode in this section.
+
+```shell
+redis-cli -h 10.0.1.5 -p 6379 CLUSTER INFO       # cluster_state, cluster_slots_pfail/fail, cluster_current_epoch
+redis-cli -h 10.0.1.5 -p 6379 CLUSTER SHARDS     # slot ranges, roles, health and replication offset per node (7.0+)
+redis-cli --cluster check 10.0.1.5:6379          # coverage, open (migrating) slots, replicas per primary
+redis-cli -h 10.0.1.5 -p 6379 INFO replication   # role, master_repl_offset, per-replica offset and lag
+redis-cli -h 10.0.2.7 -p 6379 CLUSTER FAILOVER   # on a replica: planned handover without losing writes
+```
+
+:::tip[Fail over before maintenance, not by it]
+Restarting a primary for an upgrade or kernel patch turns planned work into an unplanned failover with a node-timeout outage and a lag-sized loss. Running `CLUSTER FAILOVER` on its replica first hands the slots over with clients paused only while the replica catches up, bounded by a five-second manual failover timeout, and no acknowledged write lost. Then upgrade the demoted node, and fail back if the zone layout requires it.
+:::
+
+## Choosing Between Standalone, Sentinel, and Cluster
+
+Use Redis Cluster when the dataset or the write rate exceeds what one primary can serve, when keys that must be updated together can share a hash tag without creating hot slots, and when the application can tolerate losing a bounded window of acknowledged writes on failover. A cache in front of a database, rate-limit counters, session stores whose loss logs users out, and leaderboards rebuilt from a source of truth fit this description. Use at least three primaries spread evenly over at least three failure domains, one replica per primary in a different domain, and a cluster-aware client whose topology handling has been tested under failover.
+
+Use Sentinel when the data fits on one machine with headroom and the workload needs transactions, Lua scripts, or multi-key commands over keys that cannot be grouped under one tag. It keeps the full command set and the simplest client model at the price of a single write ceiling. Run three or five Sentinels on independent hosts and use a client that rechecks `ROLE` after discovery.
+
+Do not use either as the only copy of data whose acknowledged writes must survive a failover: account balances, inventory reservations, idempotency records for payments, or lock state on which correctness depends. The asynchronous windows described above are part of the design, not configuration errors. For locks in particular, the debate about building them on Redis is covered in [Redlock](/distributed-systems/en/coordination/distributed-locking/redlock/), and why a lock must be paired with a fencing token in [Fencing Tokens](/distributed-systems/en/coordination/distributed-locking/fencing-tokens/). Do not adopt Cluster for a small dataset only to get failover: the hash-tag discipline, the `CROSSSLOT` restrictions, and the client requirements cost more than Sentinel does. Do not grow a single cluster toward a thousand nodes because the slot count allows it; split by workload long before heartbeat traffic and gossip parsing compete with commands. Whether a remote cache is the right layer at all, compared with an in-process one, is covered in [Distributed vs. Local Cache](/distributed-systems/en/data-management/distributed-caching/distributed-vs-local/), and how Redis compares with Memcached as an engine in [Memcached vs. Redis](/distributed-systems/en/data-management/distributed-caching/memcached-vs-redis/).
+
+## Further Reading
+
+- Redis Ltd., *Redis cluster specification*, Redis documentation, continuously updated.
+- Redis Ltd., *Scale with Redis Cluster*, Redis documentation, continuously updated.
+- Redis Ltd., *Redis replication*, Redis documentation, continuously updated.
+- Redis Ltd., *High availability with Redis Sentinel*, Redis documentation, continuously updated.
+- Kyle Kingsbury, *Jepsen: Redis-Raft 1b3fbf6*, jepsen.io, 2020.
+- OpenAI, *March 20 ChatGPT outage: Here's what happened*, OpenAI blog, 2023.

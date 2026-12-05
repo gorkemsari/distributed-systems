@@ -1,6 +1,332 @@
 ---
 title: "Redis Cluster Mimarisi: Sharding, Replikasyon, Sentinel"
-description: ""
-sidebar:
-  order: 3
+description: Redis Cluster'ın anahtarları 16.384 slot'a bölmesi, epoch ve gossip ile failover, asenkron replikasyonun yazma kaybettiği pencereler ve Sentinel'in yeri.
+lastUpdated: 2026-12-05
 ---
+
+Redis Cluster, bir grup Redis sürecinin anahtar uzayını 16.384 hash slot'a böldüğü, her slot'u tam olarak bir primary'ye verdiği, her primary'yi sıfır ya da daha fazla replikaya asenkron olarak replike ettiği ve çöken bir primary'nin yerine harici bir koordinatör olmadan replikalarından birini geçirdiği yerleşik çalışma modudur. Redis Sentinel ise daha eski ve ayrı bir yüksek erişilebilirlik sistemidir: bir primary'yi ve replikalarını izleyen, çoğunluğu primary'nin gittiğinde hemfikir olduğunda bir replikayı terfi ettiren ve istemcilere primary'nin artık nerede olduğunu söyleyen izleme süreçlerinden oluşan bir gruptur. Sentinel tek bir veri kümesine failover ekler; Cluster hem sharding hem failover ekler, ama bunun bedeli istemcinin bilmesi gerekenlerin ve hâlâ çalışan komutların değişmesidir.
+
+İkisinin de çözdüğü problem, tek bir Redis sunucusunun yapısından gelir. Komutlar tek bir thread üzerinde yürütülür; dolayısıyla bir süreç, komut yürütme açısından tek bir çekirdekle, veri açısından da tek bir makinenin belleğiyle sınırlıdır. Tek bir süreç aynı zamanda tek bir hata alanıdır: süreç ölürse, yeniden başlayıp snapshot'ını ya da append-only dosyasını diskten yükleyene kadar hiçbir anahtar erişilebilir değildir ve onlarca gigabayt için bu dakikalar sürer. Replikalar bu yükleme süresini ancak bir şey onları terfi ettirip istemcileri yönlendirirse çözer; bellek ve çekirdek tavanını ise yalnızca primary'ler arasında partition'lama kaldırır.
+
+Temel denge şudur: Redis mutabakatı veriye değil, yapılandırmaya uygular. Hem Sentinel hem Cluster, kimin primary olduğuna karar vermek için çoğunluk oyları ve monoton artan epoch'lar kullanır; böylece iki failover aynı anda kazanamaz. Ama ikisi de bir yazmayı onaylamadan önce bir replikayı beklemez: replikasyon asenkron bir akıştır, primary önce istemciye cevap verir ve failover, seçilen replikanın o ana kadar aldığı neyse onu terfi ettirir. Sonuç, düşük ve öngörülebilir yazma gecikmesi ile saniyeler içinde tamamlanan bir failover'dır; bedeli ise onaylanmış yazmaların kaybolduğu iki penceredir: bir primary öldüğü andaki replikasyon gecikmesi ve izole kalmış bir primary'nin azınlıkta olduğunu fark edene kadar yazma kabul etmeye devam ettiği süre. Bu yüzden Redis Cluster ne linearizable'dır ne de mutabakat anlamında kalıcıdır. Doğruluk kaynağı başka bir yerde duran bir cache için bu kabul edilebilir, ki [cache stratejileri](/distributed-systems/tr/data-management/distributed-caching/cache-strategies/) de bunu varsayar; yalnızca Redis'te var olan veri için ise tehlikelidir.
+
+```mermaid
+flowchart LR
+    C["Client with cached slot map"] -->|"GET user:42, slot 15880"| P3
+    subgraph S1["Shard 1: slots 0-5460"]
+        P1[("Primary A")] -->|"async stream"| R1[("Replica A1")]
+    end
+    subgraph S2["Shard 2: slots 5461-10922"]
+        P2[("Primary B")] -->|"async stream"| R2[("Replica B1")]
+    end
+    subgraph S3["Shard 3: slots 10923-16383"]
+        P3[("Primary C")] -->|"async stream"| R3[("Replica C1")]
+    end
+    P1 <-.->|"cluster bus, data port + 10000"| P2
+    P2 <-.-> P3
+    P1 <-.-> P3
+```
+*Üç shard'lı en küçük Redis Cluster. Düz oklar veri taşır; noktalı oklar cluster bus'tır, replikalar dahil tüm düğümler arasındaki tam örgü (full mesh) TCP bağlantıları (okunabilirlik için replika bağlantıları çizilmedi).*
+
+Diyagramdaki üç şey mimariyi tanımlar. Bir komutun nereye gideceğine bir proxy değil istemci karar verir; bunu önbelleğe aldığı ve yönlendirme (redirection) geldiğinde düzelttiği bir slot haritasıyla yapar. Her shard kendi asenkron akışı olan bağımsız bir primary-replika çiftidir; shard'lar bir yazma için asla birbiriyle koordine olmaz. Ve tüm düğümler ikinci bir port üzerinden, cluster bus üzerinden, tüm düğümlerle konuşur; bu kanalda heartbeat alışverişi yapar, birbirlerinin sağlığı hakkında gossip yayar ve failover'larda oy kullanırlar. Bu sayfadaki her hata davranışı bu üç olgudan çıkar.
+
+## Shard'lar: Slot Sahipliği, Yönlendirme ve Replikasyon
+
+### Slot'lar, Hash Tag'ler ve İstemcinin Yapması Gerekenler
+
+Bir anahtarın slot'u, CRC16'nın XMODEM varyantıyla `CRC16(key) mod 16384` olarak hesaplanır. Anahtar, ilk `{` ile onu izleyen `}` arasında boş olmayan bir alt dize içeriyorsa yalnızca bu alt dize hash'lenir; böylece `user:{42}:profile` ve `user:{42}:cart` aynı slot'u paylaşır. Bu hash tag, çok anahtarlı komutların, transaction'ların ve Lua script'lerinin çalışmasını sağlamanın tek yoludur: Redis Cluster, birden fazla anahtar adlandıran bir komutu yalnızca anahtarların hepsi aynı slot'a düşüyorsa yürütür, aksi hâlde `CROSSSLOT` ile cevap verir. Düğüm sayısı üzerinden modulo yerine neden sabit slot'ların kullanıldığı ve slot'ların consistent hashing ile karşılaştırması [Hash Partitioning](/distributed-systems/tr/data-management/data-partitioning/hash-partitioning/) sayfasında; anahtarları bilerek bir araya toplamak ise [Colocated Join'ler](/distributed-systems/tr/data-management/data-partitioning/colocated-joins/) sayfasında ele alınır.
+
+Hash tag'ler dengeyi atomiklik karşılığında verir. Aynı tag'i paylaşan tüm anahtarlar tek bir primary'de yaşar; bu yüzden fazla kaba bir seviyede seçilmiş bir tag, örneğin verinin beşte birini tutan bir kiracının kiracı kimliği, slot'ların önlemesi gereken hot partition'ı yeniden yaratır. Cluster'ın bir slot'u bölecek bir mekanizması yoktur; yerleşimin birimi slot'tur, yükün birimi ise uygulamanın içine ne koyduysa odur. Bu tür anahtarların nasıl tespit edileceği ve parçalanacağı [Skew ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasında anlatılır.
+
+Cluster'ı tanıyan (cluster-aware) bir istemci, açılışta slot'tan düğüme haritayı `CLUSTER SHARDS` (Redis 7.0 ve sonrası) ya da daha eski `CLUSTER SLOTS` ile çeker, her anahtarın slot'unu yerelde hesaplar ve komutu doğrudan sahip primary'ye gönderir. Harita bayatsa, komutu alan düğüm slot'u ve doğru adresi içeren bir `MOVED` ile cevap verir ve istemci haritasını günceller. Bir slot taşıması sırasında kaynak düğüm, devretmiş olduğu anahtarlar için `ASK` döner; istemci bunu haritayı güncellemeden yalnızca o tek komut için izler. Yönlendirme protokolü ve klasik anahtar anahtar taşıma, Redis 8.4 ile gelen atomik slot taşımasıyla birlikte [Dinamik Yeniden Dengeleme](/distributed-systems/tr/data-management/data-partitioning/dynamic-rebalancing/) sayfasında anlatılır; Valkey 9.0 da kendi atomik slot taşımasıyla gelir.
+
+Cluster modu, bağımsız (standalone) bir sunucunun bazı özelliklerini kaldırır. Redis Cluster'da yalnızca 0 numaralı veritabanı vardır; Valkey 9.0, cluster modunda birden fazla veritabanını `cluster-databases` ayarıyla geri getirdi. Klasik `PUBLISH`, cluster bus üzerinden her düğüme yayınlanır, dolayısıyla maliyeti cluster boyutuyla büyür; Redis 7.0, kanal adını bir slot'a hash'leyen ve mesajları tek bir shard içinde tutan sharded Pub/Sub'ı (`SSUBSCRIBE`, `SPUBLISH`) ekledi. Anahtar uzayını tarayan komutlar (`KEYS`, `SCAN`, `FLUSHALL`) tek bir düğümde çalışır ve istemci tarafından her primary'ye ayrı ayrı gönderilmelidir.
+
+### Bir Shard İçindeki Replikasyon Akışı
+
+Bir shard içinde primary, yürüttüğü yazma komutlarının akışını her replikaya gönderir; anahtarların süresi dolduğunda ya da tahliye (eviction) edildiklerinde kendi ürettiği silme komutları da buna dahildir. Her primary'nin bir replication ID'si, yani veri kümesinin bir geçmişini adlandıran rastgele bir dizesi, ve o geçmişte üretilen akış baytlarını sayan bir offset'i vardır. (replication ID, offset) çifti tam bir veri kümesi versiyonunu tanımlar: aynı çifte sahip iki düğüm aynı veriyi tutar.
+
+Bir replika bağlandığında, en son işlediği replication ID ve offset ile `PSYNC` gönderir. Primary bu ID'yi hâlâ biliyorsa ve replikasyon backlog'u, yani en son akış baytlarını tutan dairesel tampon, bu offset'i hâlâ kapsıyorsa, primary yalnızca eksik son kısmı gönderir: kısmi yeniden senkronizasyon (partial resynchronization). Aksi hâlde tam yeniden senkronizasyon yapar. Fork eder, child süreç veri kümesini bir RDB snapshot'ı olarak serileştirir, snapshot replikaya aktarılır (Redis 7.0'dan beri varsayılan olan diskless replikasyonda doğrudan soket üzerinden, aksi hâlde diskteki bir dosya üzerinden) ve primary'nin bu sırada yürüttüğü her yazma, snapshot'tan sonra gönderilmek üzere replikanın output buffer'ında biriktirilir. Replika kendi verisini atar, snapshot'ı yükler ve ardından biriken akışı uygular.
+
+Replication ID'ler dikkatle yönetilmeseydi failover her replikayı tam yeniden senkronizasyona zorlardı. Bu yüzden terfi eden bir replika iki ID tutar: yeni bir ana ID üretir, çünkü geçmişi artık eski primary'nin hâlâ yazıyor olabileceği her şeyden ayrışmıştır; eski primary'nin ID'sini de terfi ettiği offset'e kadar geçerli bir ikincil ID olarak saklar. Eski geçmişi o offset'e kadar sürdürmek isteyen kardeş replikalar yeni primary'den kısmi yeniden senkronizasyon alır. Redis 4.0'da PSYNC2 olarak gelen bu mekanizma, sağlıklı bir shard'da failover'ın replika başına veri kümesinin tam bir kopyası yerine birkaç saniyelik ağ trafiğine mal olmasının nedenidir.
+
+İki mekanizma asenkron boşluğu daraltır ama kapatmaz. `WAIT numreplicas timeout`, çağıran istemciyi o sayıda replika önceki yazmalarının hepsini onaylayana kadar bloklar; Redis dokümantasyonu bunun Redis'i strongly consistent yapmadığını açıkça belirtir, çünkü failover yine de hiç onay vermemiş bir replikayı terfi ettirebilir ve zaman aşımına uğrayan bir `WAIT` yazmayı primary'de uygulanmış olarak bırakır. `min-replicas-to-write` ve `min-replicas-max-lag`, verilen saniye içinde onay vermiş replika sayısı belirtilen sayının altına düştüğünde primary'nin yazmaları reddetmesini sağlar; replikalar saniyede bir onay gönderir, bu yüzden bu ayar izole bir primary'nin ne kadar süre yazma kabul edeceğini sınırlar. İkisi de asenkron replikasyonun genel teorisiyle birlikte [Leader Tabanlı Replikasyon](/distributed-systems/tr/data-management/replication/leader-based-replication/) sayfasında tartışılır.
+
+Replikalar anahtarların süresini kendi başlarına doldurmaz. Bir replika primary'nin ürettiği silme komutlarını bekler; bu arada okumaların mantıklı kalması için, mantıksal olarak süresi dolmuş bir anahtarı bellekte tutmaya devam ederken okuma komutlarına yok olarak bildirir. Terfi ettikten sonra anahtarları kendisi expire etmeye başlar. Bir cluster'da replikadan okumak, istemcinin o bağlantıda `READONLY` göndermesini gerektirir; bu olmadan replika her anahtar komutuna kendi primary'sine işaret eden bir `MOVED` ile cevap verir. Replika okumaları replikasyon gecikmesi kadar bayattır ve sonuçları [Replikasyon Gecikmesi Problemleri](/distributed-systems/tr/data-management/replication/replication-lag/) sayfasında anlatılır.
+
+:::danger[Kalıcılığı kapalı bir primary otomatik olarak yeniden başlamamalı]
+Bir primary RDB ve AOF kapalı çalışıyorsa ve bir süpervizör onu bir çökme sonrasında failover tespitinden daha hızlı yeniden başlatırsa, aynı kimlikle boş olarak geri gelir. Replikaları yeniden bağlanır, onun geçmişini sürdüremeyeceklerini görür, boş bir veri kümesinden tam yeniden senkronizasyon yapar ve kendi kopyalarını siler. Redis replikasyon dokümantasyonu tam olarak bu diziyi ve sonucunu anlatır: primary'de kalıcılık olmadan replikasyon kullanılıyorsa, sürecin otomatik yeniden başlatılmasını kapatın. Redis Cluster'da pencere daha dardır, çünkü yeniden başlayan bir primary kendini yazılabilir ilan etmeden önce yaklaşık iki saniye bekler ve replikaları çoktan devralmış olabilir; ama aynı kural geçerlidir.
+:::
+
+## Cluster Bus Üzerinde Hata Tespiti ve Failover
+
+Redis Cluster'ın bir koordinatörü ve bir mutabakat log'u yoktur. Düğümler birbirlerini heartbeat'ler ve gossip yoluyla öğrenir, görüşleri bir araya getirerek hataları tespit eder ve yeni bir primary'yi hayatta kalan primary'ler arasında bir oylamayla seçer. Tasarım [Raft](/distributed-systems/tr/coordination/consensus-algorithms/raft/)'tan daha basittir ve daha az şeye karar verir: hangi yazmaların var olduğu konusunda değil, her slot'un kime ait olduğu konusunda anlaşır.
+
+### Heartbeat'ler, Gossip ve Tam Örgünün Maliyeti
+
+Her düğüm, cluster bus üzerinden diğer her düğüme bir TCP bağlantısı açar; bu port varsayılan olarak veri portu artı 10.000'dir ve `cluster-port` ile ayarlanabilir. Her saniye bir düğüm rastgele seçilmiş birkaç eşine ping atar; ayrıca `cluster-node-timeout` değerinin yarısından uzun süredir pong almadığı her eşe de ping atar. Her ping ve pong sabit bir başlık taşır: göndericinin düğüm kimliği, `currentEpoch` ve `configEpoch` değerleri, rol bayrakları, sunduğu (ya da primary'sinin sunduğu) slot'ların 16.384 bitlik bir bitmap'i, replikaysa primary'sinin kimliği, adresi ve portları ve cluster durumuna dair kendi görüşü. Başlık tek başına yaklaşık 2,2 KB'tır ve bunun 2 KB'ı slot bitmap'idir. Başlıktan sonra diğer düğümleri anlatan bir gossip bölümü gelir: mevcut uygulamada bilinen düğümlerin onda biri, en az üç tane, her giriş yaklaşık 100 bayt, artı göndericinin o anda şüphelendiği her düğüm.
+
+Her heartbeat'teki slot bitmap'i, yönlendirme tablolarını tutarlı tutan mekanizmadır. Başka bir düğümün, mevcut sahibinkinden daha yüksek bir `configEpoch` ile slot sahiplendiğini gösteren bir heartbeat alan düğüm tablosunu günceller. Gönderici, alıcının daha yüksek bir epoch'ta başkasına ait olduğunu bildiği slot'ları sahipleniyorsa, alıcı daha yeni yapılandırmayı taşıyan bir `UPDATE` mesajı geri gönderir. Böylece bayat yapılandırma, merkezi bir depo olmadan, temas anında iyileşir.
+
+Her eşe en az her yarım düğüm zaman aşımında bir ping atılması garantisi, heartbeat trafiğini cluster boyutunun karesiyle orantılı kılar. `N` düğüm ve `T` zaman aşımıyla her düğüm saniyede en az `(N - 1) / (T / 2)` ping gönderir ve aynı sayıda pong ile cevap verir; gossip bölümü büyüdüğü için her mesaj da `N` ile büyür.
+
+```mermaid
+xychart-beta
+    title "Cluster bus bandwidth per node, node timeout 15 s (approximate)"
+    x-axis "Nodes in cluster" [6, 24, 60, 100, 200, 400, 600, 1000]
+    y-axis "KB per second sent per node" 0 --> 3500
+    line [8.6, 20.9, 51.1, 93.6, 238.8, 695.5, 1374.1, 3396.9]
+```
+*Düğüm başına gönderilen ping ve pong'lar, saniyede `2 * ((N - 1) / 7.5 + 1) * (2256 + 104 * max(3, N / 10))` bayt olarak hesaplandı. Başlık uzantıları ve heartbeat dışındaki mesajlar yok sayıldı; gerçek değerler biraz daha yüksektir.*
+
+Eğri, çoğu ekibin çalıştırdığı cluster'lar için düzdür, bir düzine düğüm için saniyede birkaç kilobayt, sonra yukarı kıvrılır: 1.000 düğümde her düğüm saniyede kabaca 3,4 MB heartbeat gönderir ve cluster bütün olarak saniyede yaklaşık 3,4 GB kontrol trafiği taşır; üstelik her düğümün event loop'u, komutları yürüttüğü aynı thread üzerinde saniyede birkaç yüz gelen heartbeat'i ayrıştırmaya zaman harcar. Spesifikasyonun, slot sayısının izin vereceği 16.384 primary'nin çok altında, üst sınır olarak yaklaşık 1.000 düğüm önermesinin pratik nedeni budur. `cluster-node-timeout` değerini iki katına çıkarmak düğüm başına ping oranını yarıya indirir, ama bedeli daha yavaş hata tespitidir; iki hedef zıt yönlere çeker.
+
+### Şüpheden Anlaşmaya: PFAIL ve FAIL
+
+Hata tespitinin iki seviyesi vardır, yerel şüphe ve cluster genelinde anlaşma; böylece ağ bağlantısı bozuk tek bir düğüm bir failover tetikleyemez.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Reachable
+    Reachable --> PFAIL: ping unanswered for node timeout
+    PFAIL --> Reachable: pong received
+    PFAIL --> FAIL: majority of primaries report PFAIL or FAIL within 2x node timeout
+    Reachable --> FAIL: FAIL message received from another node
+    PFAIL --> FAIL: FAIL message received from another node
+    FAIL --> Reachable: reachable again and is a replica or serves no slots
+    FAIL --> Reachable: reachable primary, no replica promoted after 2x node timeout
+    FAIL --> Demoted: replica promoted with higher configEpoch
+    Demoted --> [*]
+```
+*Bir düğümün bir eşe dair görüşünün nasıl değiştiği. PFAIL özel bir görüştür; FAIL ise yayınlandıktan sonra cluster genelinde bir olgudur.*
+
+Bir düğüm, bir eşe attığı ping `cluster-node-timeout` değerinden uzun süredir cevapsız kaldığında o eşi `PFAIL` (olası hata) olarak işaretler. PFAIL yereldir ve zararsızdır: düğümün o eşi kendi heartbeat'lerinin gossip bölümünde anması dışında hiçbir şeyi değiştirmez. Her düğüm bu raporları toplar. Aynı eş hakkında, kendisi dahil primary'lerin çoğunluğundan, hepsi düğüm zaman aşımının iki katı içinde alınmış PFAIL ya da FAIL raporları gören bir primary, eşi `FAIL` olarak işaretler ve erişebildiği her düğümün kendi görüşü ne olursa olsun bayrağı hemen koymasını sağlayan bir FAIL mesajı yayınlar. Bir düğümdeki `Marking node ... as failing (quorum reached)` ve diğerlerindeki `FAIL message received from ...` log satırları bu adımı gösterir.
+
+FAIL neredeyse tek yönlüdür. Çöken düğüm yeniden erişilebilir olduğunda ve bir replikaysa ya da slot'suz bir primary ise temizlenir, çünkü bunlar için failover gerekmez. Slot sunan bir primary için bayrak, yalnızca düğüm yeniden erişilebilir olduğunda ve düğüm zaman aşımının iki katı boyunca hiçbir replika devralmadığında temizlenir: bu kural, kısa süre erişilemeyen ve uygun replikası olmayan bir primary'den cluster'ın toparlanmasını sağlar.
+
+"Primary'lerin çoğunluğu" ifadesindeki çoğunluk, en az bir slot sunan primary'leri sayar. Replikalar oy vermez ve sayılmaz. Bu, hataya dayanıklı bir cluster'ın asgari şeklini belirler: iki primary ile birini kaybetmek ikide bir bırakır, bu çoğunluk değildir ve hiçbir şey failover edilemez. Asgari sayı üç primary'dir ve bunların hata alanlarına dağılımı cluster'ın hangi kesintilerden sağ çıkacağına karar verir; aşağıdaki hesaplı örnek bunu somutlaştırır.
+
+### Replika Seçimi ve Epoch'lar
+
+Primary'si FAIL durumuna geçtiğinde, bir replika primary'si slot sunuyorduysa ve primary ile bağlantısı fazla uzun süre kopuk kalmadıysa seçim başlatabilir. Bayatlık sınırı `cluster-node-timeout * cluster-replica-validity-factor + repl-ping-replica-period` değeridir: 15 s, 10 ve 10 s varsayılanlarıyla, primary'sinden 160 saniyeden uzun süredir haber alamamış bir replika aday olmayı reddeder. Replika ardından 500 ms, artı rastgele 0 ile 500 ms, artı sıralamasının (rank) 1.000 ms katı kadar bekler; burada rank 0, kardeşleri arasında en yüksek replikasyon offset'ine sahip replikadır. Sabit kısım, primary'lerin oy vermesi için FAIL mesajının yayılmasına zaman tanır; rastgele kısım kardeşlerin çakışmasını önler; rank terimi en güncel replikanın ilk sormasını sağlar.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B1 as Replica B1 (rank 0)
+    participant B2 as Replica B2 (rank 1)
+    participant PA as Primary A
+    participant PC as Primary C
+    participant CL as Client
+    Note over PA,PC: Primary B unreachable longer than node timeout
+    PA->>PC: gossip, B is PFAIL
+    PA->>PA: 2 of 3 primaries report B, mark FAIL
+    PA->>B1: FAIL B (broadcast to all)
+    PA->>B2: FAIL B
+    Note over B1: wait 500 + rand(0..500) ms
+    Note over B2: wait 500 + rand(0..500) + 1000 ms
+    B1->>PA: FAILOVER_AUTH_REQUEST, currentEpoch 8
+    B1->>PC: FAILOVER_AUTH_REQUEST, currentEpoch 8
+    PA-->>B1: FAILOVER_AUTH_ACK for epoch 8
+    PC-->>B1: FAILOVER_AUTH_ACK for epoch 8
+    B1->>B1: majority reached, configEpoch = 8, claim slots 5461-10922
+    B1->>B2: PONG with new slots and epoch, B2 replicates B1
+    CL->>PA: GET user:42:profile (slot 9133, stale map)
+    PA-->>CL: MOVED 9133 to B1
+```
+*Üç shard'lı bir cluster'da replika seçimi. Epoch değerleri temsilîdir; mesaj adları cluster bus protokolündekilerdir.*
+
+7. adımda kazanan replika, cluster genelindeki mantıksal saat olan `currentEpoch` değerini artırır ve her primary'den o epoch için oy ister. Bir primary oyu (9. ve 10. adımlar) ancak şu koşulların hepsi sağlanıyorsa verir: replikanın primary'si kendi görüşünde FAIL olarak işaretli, isteğin epoch'u kendi `currentEpoch` değerinden eski değil, o epoch'ta henüz oy vermemiş, aynı çöken primary'nin herhangi bir replikasına düğüm zaman aşımının iki katı içinde oy vermemiş ve replika, oy verenin tablosunda o slot'lar için kayıtlı olandan daha eski bir `configEpoch` ile slot sahiplenmiyor. Reddedilen bir oy, ret cevabı değil sessizliktir. Replika, düğüm zaman aşımının iki katı içinde (en az iki saniye) primary'lerin çoğunluğundan oy alırsa kazanır; alamazsa denemeyi bırakır ve düğüm zaman aşımının dört katı sonra (en az dört saniye) yeniden deneyebilir. Primary'ler en iyi replikayı seçmek için hiçbir çaba göstermez; en çok veriye sahip replikayı kayıran tek mekanizma rank gecikmesidir ve bu bir garanti değil, bir sezgiseldir.
+
+Kazanan, `configEpoch` değerini seçimin epoch'una eşitler, slot'ları sunmaya başlar ve yeni slot bitmap'ini ve epoch'u taşıyan pong'lar yayınlar (11. adım). Bu pong'u alan kardeş replika, kısmi yeniden senkronizasyon için ikincil replication ID'yi kullanarak kendini kazanandan replike olacak şekilde yeniden yapılandırır. Bayat haritası olan istemciler değişikliği, değişikliği bilen bir düğüme gönderdikleri bir sonraki komutta öğrenir (13. ve 14. adımlar). Bir replika üzerinde çalıştırılan manuel `CLUSTER FAILOVER` aynı yolu izler ve buna veri kaybını ortadan kaldıran bir ekleme yapar: primary önce istemcilerini duraklatır, mevcut replikasyon offset'ini gönderir ve replika seçimi ancak akışı o offset'e kadar uyguladıktan sonra başlatır. Bu durumda seçimden önce `Received replication offset for paused master manual failover` log satırı görünür.
+
+### Bir Slot'un Neden İki Seçilmiş Sahibi Olamaz
+
+Doğruluk argümanının üç parçası vardır ve göründüğünden daha dar olduğu için onu kesin biçimde ifade etmek gerekir.
+
+Birincisi, her epoch'ta en fazla bir replika kazanır. Her primary bir epoch'ta en fazla bir kez oy verir, kazanmak slot sunan primary'lerin çoğunluğundan oy gerektirir ve aynı kümenin iki çoğunluğu kesişir. Aynı epoch'ta soran iki replika ikisi birden çoğunluk toplayamaz.
+
+İkincisi, her düğüm kazanan üzerinde yakınsar. Slot sahipliği, zaman damgası sahiplenenin `configEpoch` değeri olan, slot başına bir last-writer-wins register'ı gibi davranır: bir düğüm bir slot'un sahibini yalnızca kesinlikle daha yüksek bir `configEpoch` taşıyan bir sahiplenmeyle değiştirir. Seçilmiş bir replikanın epoch'u oy verenlerin gördüğü her epoch'tan büyük olduğu için, onun sahiplenmesi daha eski her sahiplenmeye baskın gelir ve heartbeat'ler ile `UPDATE` mesajları onu ağın ulaşmasına izin verdiği her düğüme taşır. Spesifikasyondaki "son failover kazanır" (last failover wins) ifadesinin anlamı budur.
+
+Üçüncüsü, ikinci kuralın belirsizlik taşımaması için epoch'ların primary'ler arasında benzersiz olması gerekir. Seçimler atadıkları epoch'lar için benzersizliği garanti eder, ama bazı işlemler `configEpoch` değerini anlaşma olmadan artırır: bir slot taşımasının son adımı ve bir replikayı hiç oylama yapmadan terfi ettiren `CLUSTER FAILOVER TAKEOVER`. İki primary aynı `configEpoch` değerini duyurur hâle gelirse, düğüm kimliği sözlük sırasında daha küçük olan `currentEpoch` değerini artırır ve sonucu yeni `configEpoch` değeri olarak alır. Sonlu sayıda böyle adımdan sonra tüm primary'ler farklı epoch'lar tutar.
+
+Argümanın vermedikleri de aynı kesinliktedir. Yeni primary başladığında eski primary'nin slot'ları sunmayı bıraktığını söylemez; eski primary görevden alındığını ancak cluster'ı yeniden duyabildiğinde öğrenir. Yeni primary'nin onaylanmış her yazmayı tuttuğunu söylemez; oylama, çöken primary'nin durumunu ve sahiplenenin epoch'unu kontrol eder, replikasyon offset'ini değil. Ve okumaları linearizable yapmaz, çünkü bir istemci görevden alındığını henüz bilmeyen bir primary'den okuyabilir. Redis Cluster, epoch başına tek atımlık bir oylamayla yapılandırma üzerinde mutabakat çalıştırır ve veriyi asenkron replikasyona bırakır; bu, Raft ile replike edilen bir deponun yaptığının tam tersidir. Hiçbir sistemin bir partition sırasında hem erişilebilir hem linearizable olamamasının nedeni [CAP teoremi](/distributed-systems/tr/data-management/consistency-models/cap-theorem/) sayfasının konusudur.
+
+### Azınlık Tarafı Kendini Durdurur
+
+Cluster'ın çoğundan izole kalmış bir primary, diğerlerinin mi çöktüğünü yoksa kendisinin mi kesildiğini bilemez ve karar verene kadar yazmaları sunmaya devam eder. Her düğüm sürekli olarak bir cluster durumu yeniden hesaplar. Herhangi bir slot atanmamışsa ya da FAIL durumundaki bir düğüme aitse (varsayılan olan `cluster-require-full-coverage yes` iken) veya slot sunan primary'lerin çoğunluğundan azı erişilebilirse, yani kendi görüşünde PFAIL ya da FAIL olarak işaretli değilse, durumu `fail` yapar. `fail` durumunda düğüm, `cluster-allow-reads-when-down` okumalara izin vermedikçe komutları `CLUSTERDOWN` hatasıyla reddeder.
+
+Azınlık tarafındaki bir primary, erişilemeyen primary'leri düğüm zaman aşımından sonra PFAIL olarak işaretlediği için, çoğunluk tarafı onun yerine birini seçmeye başladığı zamanla kabaca aynı anda yazma kabul etmeyi bırakır. Partition iyileştiğinde, azınlıkta kalmış bir primary, cluster'a ona yerinin doldurulduğunu söyleme fırsatı vermek için `ok` durumuna dönmeden önce bir yeniden katılma gecikmesi bekler; bu gecikme, 0,5 ile 5 saniye arasına sıkıştırılmış düğüm zaman aşımıdır. Yeni başlamış bir primary de aynı nedenle yazılabilir olmadan önce iki saniye bekler.
+
+Replika göçü (replica migration), hatalardan sonra yedekliliği operatör olmadan onarır. Bir primary hiç çalışan replikası olmadan kalırsa, en çok replikaya sahip primary'nin bir replikası öksüz kalan primary'ye geçebilir; yeter ki verici primary en az `cluster-migration-barrier` (varsayılan 1) çalışan replikayla kalsın. Böylece cluster'ın herhangi bir yerinde fazladan bir replika çalıştırmak, herhangi bir shard'daki bir replika hatasını karşılar, çünkü yedek replika ihtiyaç duyulan yere göç eder.
+
+### Hesaplı Örnek: 12 Shard'lı Bir Cluster'da Kayıp Pencereleri ve Toparlanma Süresi
+
+Saniyede 480.000 işlem sunan, bunların 120.000'i yazma olan, 300 GB'lık bir cache varsayalım; `cluster-node-timeout` varsayılan değeri olan 15 saniyededir. Bu örnekteki tüm sayılar temsilîdir.
+
+Operatör, her biri 25 GB olan 12 primary ve primary başına bir replika seçer: üç availability zone'da 24 düğüm, her zone'da dört primary ve dört replika, her replika primary'sinden farklı bir zone'da. Her primary yaklaşık 1.365 slot'a sahiptir ve 10.000'i yazma olmak üzere saniyede 40.000 işlem sunar. Yukarıdaki formüle göre heartbeat trafiği düğüm başına saniyede yaklaşık 21 KB'tır, yani ihmal edilebilir.
+
+**Primary çökmesi.** Primary P5 `t = 0` anında elektriği keser. Eşler ona en az her 7,5 saniyede bir ping atar; dolayısıyla cevapsız kalacak ping çökmeden 0 ile 7,5 saniye sonra gönderilir ve PFAIL 15 saniye sonra, 15 ile 22,5 saniye arasında gelir. Her düğüm saniyede yaklaşık dört heartbeat gönderir ve şüphelenilen düğümler gossip'e her zaman dahil edilir; dolayısıyla 12 primary'nin 7'sinden oluşan bir çoğunluk raporları kabaca bir saniye içinde toplar; FAIL'in yaklaşık 16 ile 23,5 saniye arasında geldiğini varsayalım. Tek replikanın rank'i 0'dır, 0,5 ile 1 saniye bekler, sonra oyları milisaniyeler içinde toplar. Anahtar uzayının on ikide biri olan 1.365 slot, kabaca 17 ile 25 saniye arası yazılamaz; cluster'ın geri kalanı etkilenmez. Çökme anında replika 1 ms geride idiyse, yaklaşık 10 onaylanmış yazma (saniyede 10.000 yazma çarpı 1 ms) kaybolur. Bir cache için bu anahtarlar bir sonraki yazmaya ya da TTL dolumuna kadar bayat değer tutar; [cache invalidation](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasının TTL'i son savunma hattı olarak görmesinin nedeni budur.
+
+**Zone izolasyonu.** Dört primary'yi ve uygulama sunucularının üçte birini barındıran zone A, zone B ve C'den kesilir. B ve C'deki sekiz primary 12'nin çoğunluğudur; bu yüzden A'nın dört primary'sini FAIL olarak işaretler ve hepsi B ya da C'de bulunan replikalarını aynı 17 ile 25 saniyelik sürenin sonunda seçerler. Zone A içinde her primary diğer on bir primary'nin sekizini erişilemez görür; yani on ikiden yalnızca dördünü tutar ve bu sekizi PFAIL olunca, kesintiden 15 ile 22,5 saniye sonra, `fail` durumuna geçer. O ana kadar zone A istemcilerinden yazma kabul eder: saniyedeki 10.000 yazmasının üçte biri, yani saniyede yaklaşık 3.300 yazma, 22,5 saniyeye kadar; primary başına kabaca 75.000, dört primary'de toplam 300.000 yazma. Partition iyileşip dört düğüm yerlerine geçenlerin replikası olarak yeniden katıldığında bunların hepsi atılır. `min-replicas-to-write 1` ve `min-replicas-max-lag 10` ile her izole primary, replikasının son onayı 10 saniyelik olduğunda durur; bu, pencereyi yaklaşık 10 ile 11 saniyeye, kaybı da primary başına yaklaşık 35.000 yazmaya indirir.
+
+**Yerleşim hayatta kalmaya karar verir.** Operatör yedi primary'si bir zone'da, beşi diğerinde olacak şekilde iki zone kullansaydı, yedi primary'li zone'u kaybetmek on ikide beş bırakırdı: çoğunluk yok, hiçbir yerde failover yok. Hayatta kalan beş primary de çoğunluğa ulaşamadıkları için `fail` durumuna geçer ve zone geri gelene kadar tüm cluster kapalı kalırdı. Üç zone ve eşit dağılımla herhangi bir tek zone kesintisi on ikide sekiz bırakır.
+
+**Bir replikanın yeniden inşası.** Çökmeden sonra P5'in yerine, 25 GB'lık tam yeniden senkronizasyon alması gereken yeni bir düğüm gelir. Fork ve serileştirme aşaması ile aktarım ve yüklemenin toplam 150 saniye sürdüğünü varsayalım. Bu sürede yazmalar replikanın output buffer'ında birikir: her biri 200 bayt olan saniyede 10.000 yazmada saniyede yaklaşık 2 MB, 150 saniyede 300 MB. Varsayılan `client-output-buffer-limit replica 256mb 64mb 60`, tamponu 256 MB'ı aştığında ya da 60 saniye boyunca 64 MB'ın üzerinde kaldığında replikanın bağlantısını keser; bu senkronizasyon yaklaşık 32 saniyelik birikimden (saniyede 2 MB ile 64 MB) sonra yumuşak sınıra takılır, 60 saniye daha geçince de öldürülür. Replika yeniden bağlanır, bir tam senkronizasyon daha başlatır ve yine başarısız olur; hata modlarında anlatılan döngü budur. Ya sınırlar tam bir senkronizasyon boyunca biriken yazma hacmini aşmalı, burada en az 512 MB sert sınır ve 300 MB'ın üzerinde bir yumuşak sınır, ya da shard'lar, tampon dolmadan senkronizasyon bitecek kadar küçük olmalıdır.
+
+## Sentinel: Sharding Olmadan Failover
+
+Sentinel klasik bir topolojiyi, veri kümesinin tamamını tutan bir primary ve replikalarını yönetir ve bu topolojide eksik olanları ekler: hata tespiti, terfi ve servis keşfi. Tek bir makineye sığan veri kümelerine ve bir cluster'ın slot'lar arasında yasakladığı, rastgele anahtarlar üzerinde çok anahtarlı işlemlere ihtiyaç duyan iş yüklerine uyar.
+
+```mermaid
+flowchart TD
+    subgraph ZA["Zone A"]
+        M[("Primary")]
+        SA["Sentinel 1"]
+    end
+    subgraph ZB["Zone B"]
+        R1[("Replica 1")]
+        SB["Sentinel 2"]
+    end
+    subgraph ZC["Zone C"]
+        R2[("Replica 2")]
+        SC["Sentinel 3"]
+    end
+    M -->|"async stream"| R1
+    M -->|"async stream"| R2
+    SA & SB & SC -.->|"PING, INFO, publish hello every 2 s"| M
+    APP["Sentinel-aware client"] -->|"get-master-addr-by-name"| SB
+    APP -->|"commands"| M
+```
+*Üç Sentinel'li bir kurulum. Sentinel'ler primary'yi ve replikaları izler ve birbirlerini `__sentinel__:hello` kanalı üzerinden keşfeder; istemciler primary'nin nerede olduğunu bir Sentinel'e sorar.*
+
+Her Sentinel, yapılandırmasında adı geçen primary'yi izler, replikaları primary'nin `INFO` çıktısını sorgulayarak keşfeder ve diğer Sentinel'leri keşfeder, çünkü her Sentinel iki saniyede bir, izlenen her düğümün `__sentinel__:hello` Pub/Sub kanalına adresini ve run ID'sini yayınlar. `down-after-milliseconds` (dağıtımla gelen örnek yapılandırmada 30.000) boyunca primary'den geçerli cevap alamayan bir Sentinel onu öznel olarak düşmüş (SDOWN) sayar. En az `quorum` kadar Sentinel SDOWN bildirdiğinde primary nesnel olarak düşmüş (ODOWN) olur. Quorum yalnızca tespit eder; harekete geçmek için bir Sentinel'in tüm Sentinel'lerin çoğunluğu tarafından failover lideri seçilmesi gerekir ve bu Sentinel başka hiçbir failover'ın yeniden kullanamayacağı bir yapılandırma epoch'u alır. Ardından replikayı `replica-priority`, replikasyon offset'i ve run ID'ye göre seçer, terfi ettirir ve diğerlerini aynı anda en fazla `parallel-syncs` kadar olacak şekilde yeniden yapılandırır. Seçim kuralları, sıralama ve bunların önleyemediği izole primary split-brain'i [Failover ve Leader Seçimi](/distributed-systems/tr/data-management/replication/failover-leader-election/) sayfasında ele alınır ve bu sayfa onları tekrarlamaz.
+
+Tasarımın iki sonucu kurulum açısından önemlidir. Quorum ve çoğunluk farklı sayılardır: beş Sentinel ve quorum 2 ile iki Sentinel ODOWN ilan edebilir, ama herhangi bir şey değişmeden önce üçünün anlaşması gerekir; yani quorum hassasiyeti ayarlar, çoğunluk güvenliği garanti eder. Ve Sentinel'ler bağımsız hata alanlarında durmalıdır, üç ayrı makinede en az üç tane; aksi hâlde bir partition'ın Sentinel çoğunluğunu tutan tarafı, hiç veri tutmayan taraf olabilir. Sentinel dokümantasyonu ayrıca Docker port eşlemesi ve NAT konusunda uyarır; bunlar keşfi bozar, çünkü bir Sentinel diğerlerinin ulaşamayacağı bir adres duyurur. `sentinel announce-ip` ve `announce-port` bu durum için vardır.
+
+İstemciler sabit bir adrese bağlanmaz. Sentinel'i tanıyan bir istemci herhangi bir Sentinel'e `SENTINEL get-master-addr-by-name` sorar, cevaba bağlanır ve düğümün gerçekten primary olduğunu `ROLE` ile doğrular, çünkü diğerlerinden ayrılmış bir Sentinel güncelliğini yitirmiş bir adres döndürebilir. Failover sırasında Sentinel'ler bir `+switch-master` olayı yayınlar, ama istemcilerin eski primary'ye hâlihazırda tuttuğu bağlantılar açık kalır; o düğüm görevden alındığında bu bağlantılar üzerindeki yazmalar `READONLY` hatasıyla başarısız olur ve istemci bu hatayı primary'yi yeniden keşfetme sinyali olarak ele almalıdır. Sentinel ayrıca kendi saatinin ya da sürecinin durduğunu, yani zamanlayıcı tikleri arasında iki saniye ya da daha fazla bir zaman sıçraması olduğunu tespit ettiğinde TILT moduna girer ve 30 saniye boyunca harekete geçmeyi bırakır; bu, kararları bayat zaman damgalarına dayandırmaya karşı bir savunmadır.
+
+## Kurulum Topolojileri ve Önemli Ayarlar
+
+Açık kaynak seçenekler replikalı bağımsız sunucu, Sentinel ve Cluster'dır. Yanlarında, hata semantiğini API uyumluluklarının düşündürdüğünden daha önemli biçimlerde değiştiren proxy tabanlı tasarımlar ve yönetilen servisler durur.
+
+| Topoloji | Sharding | Failover'a kim karar verir | Failover'da onaylanmış yazma kaybı | İstemci gereksinimi | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Replikalı bağımsız primary | Yok | Operatör | Terfi anındaki gecikmeye kadar | Herhangi bir istemci | Geliştirme ya da yeniden başlatmadan sonra ucuza yeniden kurulan veri |
+| Sentinel | Yok | Sentinel'lerin çoğunluğu | Terfi anındaki gecikme artı izole primary penceresi | Sentinel'i tanıyan keşif | Veri kümesi tek makineye sığıyor; rastgele anahtarlar üzerinde çok anahtarlı işlemler |
+| Redis Cluster (OSS, Valkey) | 16.384 slot, istemci yönlendirmeli | Primary'lerin çoğunluğu | Terfi anındaki gecikme artı azınlık tarafında yaklaşık bir düğüm zaman aşımına kadar | Cluster'ı tanıyan istemci, çok anahtar için hash tag | Veri kümesi ya da yazma hızı tek makineyi aşıyor, anahtarlar tag ile gruplanabiliyor |
+| Shard'ların önünde proxy (Envoy, Redis Enterprise) | Proxy yönlendirmeli | Ürüne özgü | Ürün fazlasını eklemedikçe aynı asenkron risk | Herhangi bir istemci, tek uç nokta | Cluster'ı tanıyacak hâle getirilemeyen istemciler; çok sayıda kısa ömürlü bağlantı |
+| Kalıcı log'lu yönetilen servis (Amazon MemoryDB) | Slot'lar | Servis | Yazmalar çok zone'lu bir log commit'inden sonra onaylanır | Cluster'ı tanıyan istemci | Onaylanmış yazma kaybının kabul edilemez olduğu, birincil depo olarak Redis |
+
+Tablonun dördüncü sütunu, ekiplerin en sık yanlış okuduğu sütundur. Her açık kaynak topoloji failover'da onaylanmış yazma kaybeder; farkları pencerenin ne kadar büyük olduğu ve kimin karar verdiğidir. Bunu yalnızca yazmaları onaylamadan önce replike edilen bir log'a commit eden tasarımlar, örneğin MemoryDB'nin çok zone'lu transaction log'u, değiştirir ve bunun bedelini yazma gecikmesiyle öderler. Redis komutlarını Raft üzerinden replike eden deneysel bir modül olan Redis-Raft 2020'de Jepsen tarafından analiz edildi ve deneysel kaldı; ne Redis ne de Valkey sürüm hattı mutabakatla replike edilen yazmaları desteklenen bir mod olarak sunar.
+
+Proje manzarası 2024'te değişti. Redis Ltd., 7.4 sürümüyle Redis'i BSD lisansından uzaklaştırdıktan sonra Linux Foundation, Redis 7.2.4'ü Valkey olarak fork etti; Redis 8 ise daha sonra AGPLv3'ü bir lisans seçeneği olarak ekledi. Burada anlatılan cluster protokolü iki hatta da ortaktır ve istemciler birlikte çalışır, ama özellikler artık ayrışıyor: Redis 8.4 ve Valkey 9.0'ın her birinin kendi atomik slot taşıması var ve Valkey 9.0 cluster modunda birden fazla veritabanı ekledi. Yeni bir özelliğe güvenmeden önce yönetilen bir servisin hangi hattı ve sürümü çalıştırdığını kontrol edin. Proxy tasarımları daha da farklıdır: Redis Enterprise bir proxy arkasında düğüm başına çok sayıda shard çalıştırır ve failover'ı kendi cluster yöneticisiyle yönetir; Envoy'un Redis proxy'si ise bir Redis Cluster'ın topolojisini keşfeder ve bunu yapamayan istemciler adına yönlendirme yapar.
+
+Aşağıdaki ayarlar hata davranışına karar verir. Varsayılanlar, dağıtımla gelen `redis.conf` dosyasındakilerdir.
+
+```text
+# redis.conf, cluster node. Defaults unless marked otherwise.
+cluster-enabled yes
+cluster-node-timeout 15000            # ms; PFAIL threshold and base of every other cluster timer
+cluster-replica-validity-factor 10    # replica too stale to stand after 10 x timeout + ping period; 0 = always stand
+cluster-migration-barrier 1           # donor primary keeps at least 1 replica when a replica migrates
+cluster-require-full-coverage yes     # one uncovered slot puts every node in state fail
+cluster-allow-reads-when-down no      # yes keeps serving reads for owned slots in state fail
+cluster-replica-no-failover no        # yes pins a replica (e.g. a remote zone) to manual failover only
+min-replicas-to-write 1               # NOT default (0): refuse writes with no replica ack in max-lag
+min-replicas-max-lag 10               # seconds
+repl-backlog-size 1mb                 # default is small; size to write rate x longest link blip
+client-output-buffer-limit replica 256mb 64mb 60   # must exceed writes buffered during a full sync
+```
+
+`cluster-node-timeout` ana ayar düğmesidir. Onu 15 saniyeden 5 saniyeye indirmek, hesaplı örnekteki çökme toparlanma penceresini yaklaşık 17-25 saniyeden yaklaşık 6-9 saniyeye düşürür; ama artık 5 saniyeden uzun her duraklama, yavaş bir hipervizörde büyük bir veri kümesinin fork'u, bir `KEYS` çağrısı, çok gigabaytlık bir anahtarın silinmesi ya da bellek swap'i, sağlıklı bir primary'nin failover edilmesi riskini taşır. `cluster-replica-validity-factor` veri yaşını erişilebilirlikle takas eder: yüksek bir değer, bağlantısını dakikalar önce kaybetmiş bir replikanın eski veriyle devralmasına izin verir; yapılandırma dosyasının partition'lar iyileştikten sonra cluster'ın her zaman devam edebilmesini garanti eden tek değer olarak tarif ettiği 0 ise her replikanın aday olmasına izin verir. `cluster-require-full-coverage no` ve `cluster-allow-reads-when-down yes`, ikisi de tutarlılığı cache'lere uyan bir biçimde erişilebilirlikle takas eder: bunlarla bir shard'ın kaybı tüm cluster'a değil, yalnızca o shard'ın slot'larına mal olur. `repl-backlog-size`, tam yeniden senkronizasyon olmadan atlatılması istenen en uzun replikasyon bağlantısı kesintisinin yazma hacmini tutmalıdır: saniyede 2 MB'lık bir akışta varsayılan 1 MB yarım saniyeyi karşılar.
+
+:::note[Cluster bus'ın kendine ait bir kimlik doğrulaması yoktur]
+`requirepass` ve ACL'ler istemci portunu korur, cluster bus'ı değil. Bus portuna ulaşabilen her host `MEET` gönderip cluster'a katılabilir ve bundan sonra gossip'ine güvenilir. Bus portunu ağ politikasıyla yalnızca cluster üyelerine kısıtlayın ya da eşlerin birbirini sertifikalarla doğrulamasını sağlayan `tls-cluster yes` ayarını, cluster'a özel bir sertifika otoritesiyle etkinleştirin.
+:::
+
+## Production'daki Hata Modları
+
+### Bir Partition'ın Azınlık Tarafında Kaybolan Yazmalar
+
+Tetikleyici: bir ağ partition'ı, bir primary'yi istemcilerinin bir kısmıyla birlikte primary'lerin çoğunluğundan ayırır. Belirtiler: partition sırasında azınlık tarafındaki istemciler yaklaşık bir düğüm zaman aşımı boyunca başarılı yazmalar görür, ardından `CLUSTERDOWN` hataları alır; partition iyileştikten sonra yazdıkları değerler yok olmuştur, yerlerinde eski değerler ya da çoğunluk tarafında yapılan yazmalar vardır. Atılan yazmaların hiçbiri tek tek log'lanmaz.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CA as Clients in zone A
+    participant P1 as Primary P1 (zone A)
+    participant MJ as Primaries in zones B, C
+    participant R1 as Replica of P1 (zone B)
+    participant CB as Clients in zone B
+    rect rgb(70, 40, 40)
+    Note over P1,MJ: t = 0, partition isolates zone A
+    CA->>P1: SET cart:42 A
+    P1-->>CA: OK, P1 still in state ok
+    Note over MJ: t = 15 to 23 s, P1 PFAIL then FAIL by majority
+    MJ->>R1: FAIL P1, votes granted for epoch 9
+    R1->>R1: promoted, owns P1 slots at configEpoch 9
+    CB->>R1: SET cart:42 B
+    R1-->>CB: OK
+    Note over P1: t = 15 to 22.5 s, majority unreachable, state fail
+    CA->>P1: SET cart:42 C
+    P1-->>CA: CLUSTERDOWN
+    end
+    Note over P1,MJ: Partition heals
+    MJ->>P1: UPDATE, slots owned at epoch 9 by R1
+    P1->>R1: becomes replica, resynchronizes, value A discarded
+```
+*Varsayılan 15 saniyelik düğüm zaman aşımıyla Redis Cluster'da azınlık tarafında yazma kaybı. Zamanlar ve anahtarlar temsilîdir; dizi spesifikasyonu izler.*
+
+Kayıp 2. adımdır: cluster'ın geri kalanının yerine birini koymak üzere olduğu bir düğümde onaylanmış bir yazma. 8. ve 10. adımlar, iki tarafın her biri kendi zamanlayıcısına göre bağımsız olarak durup başladığını gösterir; dolayısıyla tam olarak bir primary'nin yazılabilir olduğu bir an yoktur, eşiğin etrafındaki birkaç saniye boyunca ya ikisi birden ya da hiçbiri yazma kabul edebilir. 12. adım azınlığın yazmalarını sessizce atar, çünkü eski primary onları içermeyen bir geçmişten yeniden senkronize olur. Tespit: `cluster_current_epoch` sıçrar ve replika log'larında `Failover election won` görünür; primary'den replikaya dönen bir düğüm `Configuration change detected. Reconfiguring myself` log'lar; düğüm başına `role` metrikleri aynı slot'lar için çakışan primary dönemleri gösterir. Önlem: kısa bir `min-replicas-max-lag` ile `min-replicas-to-write 1`, pencereyi düğüm zaman aşımıyla değil gecikme sınırıyla sınırlar; primary'leri üç ya da daha fazla zone'a eşit dağıtmak, herhangi bir tek zone kaybından sonra çoğunluğu korur; bu kaybın kabul edilemez olduğu veri için mutabakat üzerinden commit eden bir depo kullanın. Kurtarma: yeniden senkronizasyondan sonra yoktur. Yazmalar önemliyse, eski primary yeniden katılmadan önce AOF'unu yakalayın; bu da onun otomatik olarak yeniden senkronize olmasını durdurmayı gerektirir.
+
+### Takılan Bir Primary'den Kaynaklanan Yanlış Failover
+
+Tetikleyici: bir primary hayattayken düğüm zaman aşımından uzun süre ping'lere cevap vermeyi bırakır. Yaygın nedenler: sayfa tablolarının kopyalanmasının yavaş olduğu bir host'ta büyük bir veri kümesinin fork'u (`BGSAVE`, AOF rewrite ya da tam senkronizasyon için), uzun süren bir komut (`KEYS`, bir Lua script'i, `UNLINK` yerine `DEL` ile devasa bir koleksiyonun silinmesi), bellek swap'i ya da bir sanal makine duraklaması. Belirtiler: çökme olmadan gerçekleşen bir failover; eski primary geri döner, yerine birinin geçtiğini öğrenir ve bazen başka bir yerde yeni bir fork tetikleyen tam bir yeniden senkronizasyonla replika olarak yeniden katılır. Tespit: `INFO stats` içinde düğüm zaman aşımına yakın bir `latest_fork_usec`, slow log, latency monitor olayları ve snapshot zamanlamaları etrafında kümelenen failover'lar. Önlem: fork'ların kısa kalacağı kadar küçük shard'lar tutun, Redis dokümantasyonunun önerdiği gibi transparent huge pages'i kapatın, bloklayan komutları `SCAN` ve `UNLINK` ile değiştirin ve düğüm zaman aşımını istenen toparlanma süresine göre değil, gözlenen en kötü takılmanın üzerine ayarlayın. Kurtarma: asenkron pencerenin ötesinde veri onarımı gerekmez; topoloji primary'leri belirli zone'larda tutmayı gerektiriyorsa manuel olarak geri failover yapın.
+
+### Tam Yeniden Senkronizasyon Döngüsü
+
+Tetikleyici: bir replikanın primary üzerindeki output buffer'ı, hesaplı örnekteki gibi bir tam senkronizasyon sırasında `client-output-buffer-limit replica` sınırını aşar ya da backlog kısa bir bağlantı kesintisini karşılayamayacak kadar küçüktür, dolayısıyla her kısa kopma bir tam senkronizasyonu zorlar. Belirtiler: hiç `master_link_status:up` durumuna ulaşmayan bir replika, tekrar tekrar fork eden bir primary, primary'de bellek ve ağ doygunluğu ve o shard için yedekliliğin kaybı. Tespit: primary log'unda `Client ... scheduled to be closed ASAP for overcoming of output buffer limits`, `sync_partial_ok` sabit kalırken artan `sync_full` ve kısa kopmalardan sonra büyüyen `sync_partial_err`. Önlem: replika tampon sınırlarını bir tam senkronizasyonun yazma hacmine, `repl-backlog-size` değerini de beklenen en uzun kopmaya göre boyutlandırın; shard'ları küçük tutun; bellek izin veriyorsa replikalarda diskless yüklemeyi etkinleştirin. Kurtarma: sınırları çalışma anında `CONFIG SET` ile yükseltin ve tek bir primary aynı anda birkaç tam senkronizasyona hizmet etmesin diye replika yeniden inşalarını zamana yayın.
+
+### Kapsanmayan Tek Bir Shard Yüzünden Tüm Cluster'ın Kapanması
+
+Tetikleyici: bir primary ve tüm replikaları kaybedilir ya da bir primary, tek replikası aday olamayacak kadar bayatken çöker. Belirtiler: aslında yalnızca bir shard'ın slot'ları eksik olduğu hâlde her düğüm her anahtar için `CLUSTERDOWN` döner. Tespit: her düğümde `CLUSTER INFO` içinde `cluster_slots_fail` sıfırdan büyükken `cluster_state:fail`; `redis-cli --cluster check` kapsanmayan slot'ları listeler. Önlem: başka bir hata alanında primary başına en az bir replika, göç için yedek bir replika ve cache'ler için `cluster-require-full-coverage no`; böylece bir shard'ın kaybı yalnızca onun anahtarlarına mal olur. Kurtarma: shard'ı kalıcılık dosyalarından geri yükleyin ya da slot'ları bir düğüme atayıp cache'in dolmasına izin verin ve bunun arka plandaki depoya getireceği yükü kabul edin; anahtar uzayının on ikide birinin aniden yeniden dolması bir [cache stampede](/distributed-systems/tr/data-management/distributed-caching/cache-stampede/) riskidir.
+
+### İstemci Topolojisi ve Bağlantı Durumu Hataları
+
+Tetikleyici: istemci bayat bir slot haritası tutar, onu fazla agresif yeniler ya da bağlantı durumunu bozar. Bir failover'dan sonra `MOVED` alan her uygulama süreci aynı anda `CLUSTER SHARDS` çağırabilir; böylece binlerce istemci tam topolojiyi aynı birkaç düğümden ister ve kapasitenin en düşük olduğu anda yük ekler. `CLUSTERDOWN` sonrasında backoff olmadan yeniden bağlanan bir istemci, tepki verdiği kesintiyi uzatır; bu [Retry Fırtınaları ve Metastable Hatalar](/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasında anlatılan dinamiktir. İptal edilen istekler boyunca bağlantı havuzlamak yavaşlıktan daha kötü olabilir: OpenAI'ın 20 Mart 2023 ChatGPT olayına dair postmortem'i, bazı kullanıcıların verisinin başka kullanıcılara görünmesini Redis Cluster için asyncio redis-py istemcisindeki bir hataya bağladı; bu hatada, gönderildikten sonra iptal edilen bir istek bağlantısını, o bağlantıdaki bir sonraki isteğin önceki cevabı alacağı bir durumda bırakıyordu. Tespit: istemci başına `MOVED` ve `ASK` oranları, topoloji yenileme sayıları ve durum hataları için bir cevabın anahtarının istenen anahtarla eşleştiğinin örneklemeli doğrulaması. Önlem: topoloji yenilemelerine oran sınırı koyun, yeniden bağlanmalara jitter ekleyin, bakımı süren istemci sürümleri kullanın ve isteği uçuştayken iptal edilen ya da zaman aşımına uğrayan her bağlantıyı havuza geri vermek yerine kapatın.
+
+:::caution[WAIT, Redis'i bir mutabakat deposuna dönüştürmez]
+"Redis failover'da yazma kaybediyor" sorununa yaygın bir çözüm, her yazmadan sonra `WAIT 1 100` çağırmaktır. Tek bir primary çökmesine karşı yardımcı olur, ama `WAIT` başladığında yazma primary'de zaten uygulanmıştır, zaman aşımı onu geri almaz ve seçim onay veren replikayı kayırmaz. Bir partition altında azınlıktaki primary yazmayı yine kabul eder ve `WAIT` yalnızca zaman aşımına uğrar. Onu bir pencereyi daraltmak için kullanın, eklenen gecikme olarak ölçün ve bir gözden geçirene asla kalıcılık olarak sunmayın.
+:::
+
+Yukarıdaki ayarlar birbiriyle etkileşir. Aşağıdaki komutlar, bu bölümdeki her hata modunu teşhis etmek için gereken durumu verir.
+
+```shell
+redis-cli -h 10.0.1.5 -p 6379 CLUSTER INFO       # cluster_state, cluster_slots_pfail/fail, cluster_current_epoch
+redis-cli -h 10.0.1.5 -p 6379 CLUSTER SHARDS     # slot ranges, roles, health and replication offset per node (7.0+)
+redis-cli --cluster check 10.0.1.5:6379          # coverage, open (migrating) slots, replicas per primary
+redis-cli -h 10.0.1.5 -p 6379 INFO replication   # role, master_repl_offset, per-replica offset and lag
+redis-cli -h 10.0.2.7 -p 6379 CLUSTER FAILOVER   # on a replica: planned handover without losing writes
+```
+
+:::tip[Bakımdan önce failover yapın, bakımla değil]
+Bir primary'yi sürüm yükseltmesi ya da kernel yaması için yeniden başlatmak, planlı işi düğüm zaman aşımı kadar kesinti ve gecikme kadar kayıp içeren plansız bir failover'a çevirir. Önce replikasında `CLUSTER FAILOVER` çalıştırmak, slot'ları istemciler yalnızca replika yetişene kadar, beş saniyelik manuel failover zaman aşımıyla sınırlı biçimde duraklatılarak ve hiçbir onaylanmış yazma kaybedilmeden devreder. Sonra görevden alınan düğümü yükseltin ve zone yerleşimi gerektiriyorsa geri failover yapın.
+:::
+
+## Bağımsız Sunucu, Sentinel ve Cluster Arasında Seçim
+
+Veri kümesi ya da yazma hızı tek bir primary'nin sunabileceğini aştığında, birlikte güncellenmesi gereken anahtarlar hot slot yaratmadan bir hash tag paylaşabildiğinde ve uygulama failover'da sınırlı bir onaylanmış yazma penceresinin kaybını tolere edebildiğinde Redis Cluster kullanın. Bir veritabanının önündeki cache, rate-limit sayaçları, kaybı kullanıcıların oturumunu kapatmaktan ibaret olan session depoları ve bir doğruluk kaynağından yeniden kurulan liderlik tabloları bu tanıma uyar. En az üç hata alanına eşit dağılmış en az üç primary, başka bir alanda primary başına bir replika ve topoloji yönetimi failover altında test edilmiş, cluster'ı tanıyan bir istemci kullanın.
+
+Veri tek bir makineye pay bırakarak sığıyorsa ve iş yükü transaction'lara, Lua script'lerine ya da tek bir tag altında gruplanamayan anahtarlar üzerinde çok anahtarlı komutlara ihtiyaç duyuyorsa Sentinel kullanın. Sentinel tam komut setini ve en basit istemci modelini korur, bedeli tek bir yazma tavanıdır. Bağımsız host'larda üç ya da beş Sentinel çalıştırın ve keşiften sonra `ROLE` ile yeniden kontrol eden bir istemci kullanın.
+
+Onaylanmış yazmaları bir failover'dan sağ çıkması gereken verinin tek kopyası için ikisini de kullanmayın: hesap bakiyeleri, envanter rezervasyonları, ödemeler için idempotency kayıtları ya da doğruluğun bağlı olduğu kilit durumu. Yukarıda anlatılan asenkron pencereler yapılandırma hatası değil, tasarımın parçasıdır. Özellikle kilitler için, onları Redis üzerine kurma tartışması [Redlock](/distributed-systems/tr/coordination/distributed-locking/redlock/) sayfasında, bir kilidin neden bir fencing token ile eşleştirilmesi gerektiği de [Fencing Token'lar](/distributed-systems/tr/coordination/distributed-locking/fencing-tokens/) sayfasında ele alınır. Yalnızca failover elde etmek için küçük bir veri kümesinde Cluster'a geçmeyin: hash tag disiplini, `CROSSSLOT` kısıtlamaları ve istemci gereksinimleri Sentinel'den daha pahalıdır. Slot sayısı izin veriyor diye tek bir cluster'ı bin düğüme doğru büyütmeyin; heartbeat trafiği ve gossip ayrıştırması komutlarla rekabet etmeye başlamadan çok önce iş yüküne göre bölün. Uzak bir cache'in, süreç içi bir cache'e kıyasla doğru katman olup olmadığı [Dağıtık ve Yerel Cache](/distributed-systems/tr/data-management/distributed-caching/distributed-vs-local/) sayfasında, Redis'in bir motor olarak Memcached ile karşılaştırması da [Memcached ve Redis](/distributed-systems/tr/data-management/distributed-caching/memcached-vs-redis/) sayfasında ele alınır.
+
+## İleri Okuma
+
+- Redis Ltd., *Redis cluster specification*, Redis documentation, continuously updated.
+- Redis Ltd., *Scale with Redis Cluster*, Redis documentation, continuously updated.
+- Redis Ltd., *Redis replication*, Redis documentation, continuously updated.
+- Redis Ltd., *High availability with Redis Sentinel*, Redis documentation, continuously updated.
+- Kyle Kingsbury, *Jepsen: Redis-Raft 1b3fbf6*, jepsen.io, 2020.
+- OpenAI, *March 20 ChatGPT outage: Here's what happened*, OpenAI blog, 2023.
