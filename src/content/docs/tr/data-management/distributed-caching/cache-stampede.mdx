@@ -1,6 +1,335 @@
 ---
 title: "Cache Stampede ve Thundering Herd: Önleme Teknikleri"
-description: ""
-sidebar:
-  order: 4
+description: Sıcak bir anahtarın süre dolumunun yinelenen yeniden hesaplama dalgasına dönüşmesi; coalescing, lease, bayat sunum, XFetch ve TTL jitter ile sınırlanması.
+lastUpdated: 2026-12-06
 ---
+
+Cache stampede, sık okunan bir cache girdisi ortadan kalktığında başlayan özdeş yeniden hesaplama patlamasıdır. Girdinin süresinin dolduğu (ya da silindiği, ya da bulunduğu cache node'unun öldüğü) andan birinin yeni değeri yazdığı ana kadar gelen her istek miss alır; düz bir cache-aside tasarımında bu isteklerin her biri aynı veritabanı sorgusunu ya da aynı pahalı hesaplamayı çalıştırır ve ardından aynı değeri geri yazar. Yinelenen işlerin sayısı, anahtarın okuma hızı ile değeri yeniden oluşturmanın süresinin çarpımıdır; saniyede 50.000 kez okunan ve yeniden oluşturulması 200 milisaniye süren bir anahtar, tek bir mantıksal olay için yaklaşık 10.000 özdeş sorgu üretir. Thundering herd (gürleyen sürü) aynı şeklin daha eski ve daha geniş adıdır: tek bir olayla uyandırılan, yalnızca birinin yararlı biçimde kullanabileceği bir kaynak için yarışan çok sayıda bekleyen.
+
+Savunmalar maliyetleri farklı üç aileye ayrılır. Birincisi yinelemeyi bastırır: anahtar başına yalnızca bir çağıran yeniden hesaplar, diğerleri onun sonucunu bekler. Bu, veriyi cache'in izin verdiği kadar taze tutar; ama bekleyenlerin gecikmesini tek bir yeniden oluşturmaya bağlar ve sahibi takılıp kalabilen bir lock ya da lease getirir. İkincisi sıcak girdinin hiç yok olmamasını sağlar: tek bir arka plan yenilemesi çalışırken eski değer sunulur ya da yenileme süre dolmadan başlar. Bu, beklemeyi tamamen ortadan kaldırır ve bedelini yeniden oluşturma süresi artı yenileme payı ile sınırlı bir bayatlıkla öder. Üçüncüsü olayların senkronunu bozar: TTL'lere (time-to-live, yaşam süresi), retry'lara ve yeniden bağlanmalara eklenen rastgele jitter bir sürüyü zamana yayar; böylece backend bir sıçrama yerine bir hız görür. Asıl denge bu yüzden gecikme, bayatlık ve koordinasyon arasındadır: bir tasarım taze veriyi bekleyebilir, beklemeden bayat veri sunabilir ya da paylaşılan bir lock üzerinden koordine olabilir; her seçim hatayı başka bir bileşene taşır.
+
+Bu sayfa stampede'in mekanizmasını, her savunmanın doğruluğunu, sayısal bir boyutlandırma örneğini, CDN'lerin (content delivery network), reverse proxy'lerin ve cache kütüphanelerinin bunları nasıl uyguladığını ve savunmaların kendilerinin nasıl bozulduğunu ele alır. Yazma yolunun sıralaması ve stale-fill race'i [Önbellek Stratejileri](/distributed-systems/tr/data-management/distributed-caching/cache-strategies/) sayfasına, versiyon korumalı doldurmalar ve TTL semantiği [Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasına, cache'te dururken bile sıcak olan anahtarlar [Çarpıklık ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasına, retry amplifikasyonu ise [Retry Fırtınaları ve Metastabil Hatalar](/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasına aittir.
+
+```mermaid
+flowchart LR
+    subgraph NAIVE["Unprotected cache-aside"]
+        C1["Request 1"] --> M1{"Cache miss"}
+        C2["Request 2"] --> M1
+        C3["Request N"] --> M1
+        M1 -->|"N identical queries"| DB1[("Database")]
+    end
+    subgraph GUARDED["Coalesced fill"]
+        D1["Request 1"] --> M2{"Cache miss"}
+        D2["Request 2"] --> M2
+        D3["Request N"] --> M2
+        M2 -->|"one query"| DB2[("Database")]
+        M2 -.->|"N-1 wait or get stale value"| D2
+    end
+```
+*Aynı miss olayı, yineleme bastırmalı ve bastırmasız. N, anahtarın okuma hızı ile yeniden oluşturma süresinin çarpımıdır.*
+
+Solda N isteği hiçbir şey birbirine bağlamaz: her biri miss'i bağımsız olarak keşfeder ve ona göre davranır. Sağda ise bir şey (süreç başına bir map, cache'te bir lock, bir lease token'ı, bir proxy'nin bekleme listesi) ilk isteğin yeniden oluşturmayı üstlenmesini sağlar; diğerleri ya onun sonucunu bekler ya da önceki değeri alır. Sayfanın geri kalanı bu "bir şey"in nerede yaşadığını, neyi garanti ettiğini ve üstlenen işi hiç bitiremezse ne olduğunu anlatır.
+
+## Bir Stampede'in Anatomisi: Okuma Hızı Çarpı Yeniden Oluşturma Penceresi
+
+Tek bir anahtardaki stampede'in büyüklüğü iki nicelikten çıkar. `r` anahtarın okuma hızı, `delta` da ilk miss'ten taze değerin cache'e girmesine kadar geçen süre olsun: sorgu ya da hesaplama süresi artı cache gidiş-dönüşleri. Bu penceredeki her okuma miss alır; dolayısıyla korumasız bir tasarım yaklaşık `r * delta` yeniden oluşturma yapar. Saniyede 100 kez okunan ve 5 ms'de yeniden oluşturulan bir anahtar ortalama yarım yineleme üretir ve kimse fark etmez. Aynı anahtar saniyede 50.000 kez okunur ve 200 ms süren bir aggregate sorgusuyla oluşturulursa 10.000 yineleme üretir. Stampede, pahalı değerlere sahip sıcak anahtarların bir özelliğidir; soğuk anahtarlar ve ucuz değerler stampede yaşamaz.
+
+Pencereyi dört olay açar. Birincisi tek bir sıcak anahtarın süresinin dolmasıdır; bu, her TTL'de bir kez sonsuza dek tekrarlanır ve çoğu savunmanın hedeflediği durumdur. İkincisi birçok anahtarın senkron biçimde süresinin dolmasıdır: bir ısıtma işi, bir deploy ya da toplu bir import tarafından birlikte yazılan girdiler aynı son tarihi taşır ve bir TTL sonra birlikte miss alır. Üçüncüsü cache'in kendisinin kaybıdır: bir node arızası, bir yeniden başlatma ya da süreç içi cache'lerin filo genelinde boşaltılması, yani her anahtarın aynı anda eksik olması; bunun kapasite hesabı [Önbellek Stratejileri](/distributed-systems/tr/data-management/distributed-caching/cache-strategies/) sayfasındaki miss fırtınası başlığında anlatılır. Dördüncüsü hem okumada hem yazmada sıcak olan bir anahtarın invalidation'ıdır: her yazma girdiyi siler ve pencereyi yeniden açar; saniyede on kez yazılan bir anahtar kalıcı olarak stampede rejimindedir.
+
+### Sürü Kendini Neden Besler
+
+`r * delta` formülü yeniden oluşturma süresini sabit kabul eder. Oysa sabit değildir. Yinelenen sorguların hepsi aynı anda aynı veritabanına gelir, aynı satırlar, buffer'lar ve connection pool slot'ları için yarışır ve her biri tek başına çalışacağından daha uzun sürer. Daha uzun bir yeniden oluşturma pencereyi genişletir, pencereye daha çok okuma düşer ve daha çok yineleme gelir. Veritabanının bir eşzamanlılık sınırı varsa, sınırı aşan sorgular bir kuyrukta bekler; [Kuyruk Teorisi Temelleri](/distributed-systems/tr/resilience/flow-control/queueing-theory-littles-law/) sayfasındaki akıl yürütmeye göre bu kuyruğun gecikmesi, kullanım bire yaklaştıkça sınırsızca büyür. Ardından uygulama tarafındaki timeout'lar tetiklenir, çağıranlar retry yapar ve retry'lar aynı pencereye düşer. Stampede pozitif bir geri besleme döngüsüdür: büyüklüğü yeniden oluşturma süresine, yeniden oluşturma süresi de büyüklüğüne bağlıdır.
+
+Veritabanının kaldırabileceği bir stampede kabaca bir yeniden oluşturma süresinde biter ve her TTL'de bir kez görülen küçük bir gecikme sıçraması olarak kalır. Veritabanını doygunluğun ötesine iten bir stampede ise ilk tetikleyici ortadan kalktıktan sonra da kendini sürdürebilir; çünkü sürüdeki her istek değeri yazılmadan timeout'a uğrar, anahtar hiç dolmaz ve sonraki okuyucu dalgası yine miss alır. Kendini sürdüren bu durum, [Retry Fırtınaları ve Metastabil Hatalar](/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasında incelenen metastabil bir hatadır. İmzası şudur: cache sağlıklı olduğu hâlde sıcak anahtarın hit ratio'su sıfırda kalır; hiçbir istek doldurmayı tamamlayacak kadar yaşamaz.
+
+### Cache Dışındaki Thundering Herd'ler
+
+Terim uygulama cache'lerinden eskidir. Eski Unix çekirdeklerinde, tek bir dinleme soketinde `accept()` içinde bloklanmış birkaç süreç, gelen her bağlantıda hep birlikte uyandırılırdı; biri bağlantıyı kazanır, diğerleri birer context switch harcamış olarak yeniden uykuya dönerdi. Linux `accept()`'in yalnızca tek bir bekleyeni uyandırmasını uzun zaman önce sağladı; ancak sorun, paylaşılan bir epoll kümesinde bekleyen her sürecin uyandırılabildiği `epoll` ile geri döndü. Linux 4.5 yalnızca birini uyandırmak için `EPOLLEXCLUSIVE` bayrağını ekledi; worker'lar arasında accept'leri `accept_mutex` ile sıraya koyan NGINX de `EPOLLEXCLUSIVE` ve `SO_REUSEPORT` bunu gereksiz kıldığı için 1.11.3 sürümünde bu direktifin varsayılanını off yaptı.
+
+Dağıtık sistem düzeyinde aynı şekil, çok sayıda bağımsız istemci aynı sinyale aynı anda tepki verdiğinde ortaya çıkar. Bir sunucunun yeniden başlatılmasıyla bağlantısı kopan istemcilerin hepsi aynı anda yeniden bağlanır ve hepsi durumunu yeniden indirir. Birlikte timeout'a uğrayan istemciler, backoff'larında [Üstel Geri Çekilme ve Jitter ile Yeniden Deneme](/distributed-systems/tr/resilience/protection-patterns/retry-exponential-backoff/) sayfasında anlatılan jitter yoksa birlikte retry yapar. Binlerce host'ta `0 * * * *` ile zamanlanmış işler, paylaşılan servislere her saat başında çarpar. Çare her zaman iki şeyden biridir: ya bir taraf diğerleri adına davranır ya da rastlantısallık tepkileri paylaşılan kaynağın kaldırabileceği bir pencereye yayar.
+
+### Senkron Süre Dolumu ve TTL Jitter
+
+`N` anahtar kısa bir aralıkta aynı `T` TTL'iyle yazılırsa, `T` sonra yine aynı aralıkta süreleri dolar. Backend saniyede `B` yeniden oluşturmayı kaldırabiliyorsa, stampede ancak süre dolumları en az `N / B` saniyeye yayılırsa önlenir. Her TTL'e en fazla `J` saniyelik düzgün dağılımlı rastgele bir jitter eklemek süre dolumlarını `J` boyunca düzgün yayar; koşul `J >= N / B` olur. Örneğin bir batch işiyle ısıtılmış, 10 dakikalık TTL'e sahip 100.000 girdi ve saniyede 2.000 yeniden oluşturmalık bir bütçe için en az 50 saniyelik jitter gerekir; 600 saniyenin "artı eksi %10"u şeklindeki yaygın kural 60 saniye verir, bu da saniyede yaklaşık 1.667 yeniden oluşturma demektir ve sığar. %1'lik bir jitter sığmaz: 6 saniye, 100.000 yeniden oluşturmayı saniyede yaklaşık 16.700'e yayar.
+
+Jitter bir kez değil, her doldurmada uygulanmalıdır. Sıcak bir anahtar, süresi dolduktan milisaniyeler sonra yeniden doldurulur; dolayısıyla bir sonraki son tarihi kendi önceki son tarihi tarafından belirlenir. Her doldurma tam TTL'i kullanırsa, bir kez senkronlanmış anahtarlar sonsuza dek senkron kalır. Jitter'ı her doldurmada yeniden çekmek, son tarihlerin her döngüde birbirinden uzaklaşmasını sağlar. Jitter tek bir sıcak anahtar için hiçbir şey yapmaz, çünkü tek bir anahtarın senkronunu bozacağı bir şey yoktur; o durum için sonraki iki bölümdeki savunmalar gerekir.
+
+## Yinelemeyi Bastırmak: Coalescing, Lock'lar ve Lease'ler
+
+Tüm yineleme bastırma şemaları aynı değişmezi farklı kapsamlarda uygular: belirli bir anahtar için, kapsam içinde aynı anda en fazla bir yeniden oluşturma yürütülür ve kapsamdaki diğer her çağıran ya o yeniden oluşturmanın sonucunu bekler ya da yenisini tetiklemeden ilerler. Kapsamlar tek bir süreç, bütün bir cache cluster'ı ve HTTP trafiği için tek bir proxy ya da CDN node'udur. Daha geniş bir kapsam daha çok yinelemeyi bastırır ve daha çok koordinasyona mal olur.
+
+### Süreç İçi Request Coalescing
+
+Tek bir süreç içinde coalescing (istek birleştirme) için yalnızca anahtardan yürütülmekte olan çağrıya giden ve bir mutex ile korunan bir map yeter. Bir anahtar için ilk çağıran, bir future (promise, channel, condition variable) tutan bir girdi ekler, mutex'i bırakır ve yeniden oluşturmayı çalıştırır. Aynı anahtar için sonraki çağıranlar girdiyi bulur, mutex'i bırakır ve future üzerinde bloklanır. Yeniden oluşturma bitince ilk çağıran future'ı tamamlar, bu da her bekleyeni aynı sonuçla uyandırır; ardından girdiyi kaldırır ki bir sonraki miss yeni bir yeniden oluşturma başlatsın. Doğruluk argümanı mutex'tir: var olan bir girdinin kontrolü ile yeni girdinin eklenmesi atomik olarak gerçekleşir, dolayısıyla iki çağıran birden "yok" görüp ikisi birden yeniden oluşturma başlatamaz.
+
+Go'nun `golang.org/x/sync/singleflight` paketi küçük ve kanonik bir uygulamadır: `Group.Do` fonksiyonu anahtar başına bir kez çalıştırır, yinelenen çağıranlar bekler ve aynı sonuçları alır; `DoChan` bir channel döndürür, böylece çağıran kendi context'i dolduğunda beklemeyi bırakabilir; `Forget` ise anahtarı unutturur, böylece sonraki çağıranlar yavaş bir çağrıya katılmak yerine yeni bir çağrı başlatır. Java'da Caffeine'in `LoadingCache`'i, [Önbellek Stratejileri](/distributed-systems/tr/data-management/distributed-caching/cache-strategies/) sayfasında anlatıldığı gibi, aynı garantiyi read-through'un bir parçası olarak sağlar. Garanti süreç başınadır: `P` süreçten oluşan bir filo, her süre dolumunda hâlâ `P` adede kadar yeniden oluşturma yapar; pencere sırasında okuma alan her süreçten bir tane. Büyük bir filo ve her sürecin okuduğu bir anahtar için `P` birkaç yüz olabilir; bu, 10.000 sorguluk bir stampede'i 200 sorguya indirir ama ortadan kaldırmaz.
+
+Coalescing yalnızca başarıyı değil hatayı da paylaştırır. Tek yeniden oluşturma bir hata döndürürse her bekleyen o hatayı alır; tek bir isteği düşürecek geçici bir veritabanı hatası artık hepsini düşürür. Yeniden oluşturma takılırsa, bekleyenlerin deadline'larından bağımsız olarak, yeniden oluşturmanın kendi timeout'u ne kadar izin veriyorsa her bekleyen o kadar takılır. Birinci sorun genellikle kabul edilebilir, hatta bazen istenir; çünkü başarısız bir sorguyu N kez yeniden denemek durumu kötüleştirir. İkincisi kabul edilemez: bekleyenlerin kendi deadline'ı olmalıdır (çağıranın context'i üzerinde select ile `DoChan` ya da future üzerinde süreli bekleme) ve yeniden oluşturmanın timeout'u çağıranların bütçesinden kısa olmalıdır.
+
+:::danger[Birleştirilmiş sonuçlar paylaşılan nesnelerdir]
+Her bekleyen aynı sonuca bir referans alır. Sonuç değiştirilebilir bir nesneyse (bir liste, bir map, pointer içeren bir struct) ve herhangi bir çağıran onu değiştirirse, örneğin bir listeyi o anki kullanıcı için yerinde filtreler ya da bir alan eklerse, bu değişikliği diğer her çağıran görür; aynı nesne cache'e de yazıldıysa cache de görür. Belirti, bir isteğin verisinin başka bir istekte görünmesidir: aralıklı, yalnızca yük altında, yani coalescing'in çağrıları gerçekten birleştirdiği anlarda. Birleştirilmiş loader'lardan immutable değerler döndürün ya da değiştirmeden önce kopyalayın.
+:::
+
+### Doldurmada Dağıtık Bir Lock
+
+Süreçler arasında yinelemeyi bastırmak için talebin tüm süreçlerin gördüğü bir yerde yaşaması gerekir ve doğal yer cache'in kendisidir. Redis'te miss'in ardından `SET lock:K token NX PX 2000` gelir: komut tam olarak bir çağıran için başarılı olur, çünkü `NX` yazmayı yokluğa koşullar ve Redis komutları shard başına tek thread üzerinde yürütür. Kazanan yeniden oluşturur, değeri yazar ve lock'u siler; kaybedenler üç şeyden birini yapar. Kısa bir uykudan sonra cache'i yeniden okuyup bekleyebilir, hâlâ mevcutsa önceki değeri döndürebilir ya da azaltılmış bir yanıtla hızla başarısız olabilirler. `PX` süresi, şemanın çöken bir kazananı atlatmasını sağlayan şeydir: o olmadan lock'u tutarken ölen bir süreç anahtarı sonsuza dek oluşturulamaz bırakır.
+
+Bu lock'un doğruluk gereksinimleri veriyi koruyan bir lock'unkinden zayıftır ve onu pratik kılan da budur. İki çağıran birden lock'u tuttuğuna inanırsa, ilki lock'un süresini aşacak kadar duraksadığı ya da bir Redis failover'ı lock anahtarını kaybettiği için, bedeli bozulmuş bir durum değil, yinelenmiş bir yeniden oluşturmadır. Bu, [Redlock Algoritması](/distributed-systems/tr/coordination/distributed-locking/redlock/) sayfasında özetlenen tartışmadaki verimlilik lock'u durumudur: tek bir Redis instance'ı yeterlidir ve [Fencing Tokens](/distributed-systems/tr/coordination/distributed-locking/fencing-tokens/) mekanizması lock'un kendisi için gereksizdir. Fencing yalnızca geç kalmış bir yeniden oluşturma daha yeni bir değerin üzerine yazabiliyorsa önemlidir; bu da stale-fill race'idir ve daha iyi bir lock ile değil, versiyon korumalı doldurmalarla çözülür.
+
+Lock'un davranışını iki parametre belirler. Lock TTL'i, medyanı değil, yük altındaki yeniden oluşturma süresinin 99. ya da 99,9. yüzdeliğini aşmalıdır; çünkü yavaş bir yeniden oluşturmadan kısa bir TTL, ikinci bir çağıranı tam da veritabanının en yavaş olduğu anda, yani bir yinelemenin en çok acıttığı anda içeri alır. Bekleyenlerin stratejisi ise yükün nereye gideceğini belirler. Cache'i her 10 ms'de bir yoklayan bekleyenler sürüyü veritabanından anahtarın sahibi olan cache shard'ına taşır; bu sorun hata bölümünde incelenir. Bir bildirim üzerinde bloklanan bekleyenler (anahtar için Redis pub/sub ya da bir keyspace olayı) yoklamadan kaçınır ama bekleyen süreç başına bir abonelik ekler.
+
+:::caution[Lock'u yalnızca hâlâ sahibiyseniz bırakın]
+Lock'unun süresi dolduktan sonra işini bitiren ve ardından `DEL lock:K` çalıştıran bir kazanan, bir sonraki kazananın tuttuğu lock'u siler ve üçüncü bir çağıranı içeri alır; süregelen yavaşlık altında bu her döngüde tekrarlanır. Lock değeri olarak rastgele bir token saklayın ve yalnızca saklanan token eşleşiyorsa silen bir compare-and-delete script'iyle bırakın. Aynı kural, [Kiralama Tabanlı Kilitleme](/distributed-systems/tr/coordination/distributed-locking/lease-based-locking/) sayfasında anlatıldığı gibi her lease tabanlı lock için geçerlidir.
+:::
+
+### Lease'ler: Talebi Cache Verir
+
+Nishtala ve arkadaşlarının NSDI 2013'te anlattığı Facebook memcache tasarımı, talebi cache'in üzerine bir lock katmanı olarak eklemek yerine cache protokolünün içine yerleştirir. Miss alan bir `get`, bir istemciye lease döndürür: anahtara bağlı 64 bitlik bir token. İstemci yeniden oluşturur ve değeri token'ı sunarak set eder. Sunucu belirli bir anahtar için varsayılan olarak en fazla 10 saniyede bir token verir; bu süre içinde miss alan diğer istemciler kısa bir süre bekleyip yeniden denemelerini söyleyen özel bir yanıt alır ve o zamana kadar lease sahibi genellikle anahtarı doldurmuş olur. Anahtarın herhangi bir silinmesiyle geçersiz kılınan aynı token geç kalan doldurmaları da reddeder; bu, lease'in [Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasında anlatılan invalidation'daki rolüdür.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Client A
+    participant B as Client B
+    participant MC as Cache server
+    participant DB as Database
+    A->>MC: get K
+    MC-->>A: miss, lease token 41
+    B->>MC: get K
+    MC-->>B: miss, hot key, wait and retry
+    A->>DB: query K
+    DB-->>A: value v2
+    alt stale value retained after delete
+        B->>MC: get K, accept stale
+        MC-->>B: v1 marked stale
+    else no stale value
+        B->>MC: get K after short sleep
+        MC-->>B: wait and retry
+    end
+    A->>MC: set K v2 with token 41
+    MC-->>A: stored
+    B->>MC: get K
+    MC-->>B: hit v2
+```
+*Lease tabanlı bir doldurma. K'yi yalnızca istemci A set edebilir; istemci B ya bekleyip yeniden dener ya da uygulama kabul ediyorsa silmeden önceki dönemden saklanan değeri okur.*
+
+1. ve 2. adımlar taleptir: kimin yeniden oluşturacağına istemci değil sunucu karar verir; dolayısıyla ayrı bir lock gidiş-dönüşüne gerek kalmaz. 3. ve 4. adımlarda sürü geri çevrilir; sunucu her kaybeden için bir yanıt harcar ama hiçbiri veritabanına ulaşmaz. `alt` bloğu aynı tasarımın ikinci bir inceliğini gösterir: bir anahtar silindiğinde sunucu eski değeri yakın zamanda silinmiş öğeleri tutan bir yapıda kısa bir süre saklar ve uygulaması buna tahammül edebilen bir istemci beklemek yerine bu değeri bayat olarak işaretlenmiş hâlde alabilir. 9. adım yalnızca 2. adımdan beri hiçbir silme olmadığı için başarılı olur; bir silme olsaydı sunucu token'ı reddederdi ve silmeden önceye ait olabilecek istemci değeri saklanmazdı. Makale, lease'lerin thundering herd'e açık bir iş yükünde tepe veritabanı sorgu hızını saniyede 17.000'den 1.300'e düşürdüğünü bildirir.
+
+Lease tasarımı cache'teki bir lock'tan operasyonel açıdan önemli üç yönde ayrılır. Talep ve miss iki değil, tek bir gidiş-dönüştür. Sunucu talepleri anahtar başına zaman içinde sınırlar; dolayısıyla lease'i alıp ölen bir istemci en fazla bir lease periyodu kadar beklemeye mal olur, bir lock TTL'i kadar değil; üstelik periyot her uygulamanın seçtiği bir şey değil, sunucu genelinde bir ayardır. Ve sunucu hangi bekleyenin hangi anahtarı beklediğini bilir; bu da onlara bilinçli olarak bayat bir değer sunabilmenin ön koşuludur. Standart Memcached ve Redis lease uygulamaz; bunu isteyen ekipler token mantığını bir Lua script'inde ya da bir proxy'de uygular.
+
+### Yineleme Bastırmanın Garanti Ettiği ve Etmediği
+
+Kapsamı içinde ve talebin ömrü boyunca, yineleme bastırma anahtar başına aynı anda en fazla bir yeniden oluşturma yürütülmesini garanti eder. Süre dolumu başına tam olarak bir yeniden oluşturmayı garanti etmez: çöken ya da takılan bir talep sahibi, talebin süresi dolunca ikinci birini içeri alır ve iki kapsam (paylaşılan lock'u olmayan iki süreç, iki CDN node'u) bağımsız olarak yeniden oluşturur. Tazeliği garanti etmez: kazananın yazdığı değer, kaynağın yeniden oluşturmanın başındaki hâli kadar tazedir ve yeniden oluşturma sırasında bir yazma commit edilirse cache'teki değer daha varmadan bayattır. Ve bekleyenlerin gecikmesini yeniden oluşturma süresinin altına indirmez: her bekleyen yeniden oluşturmanın tamamını yaşar; 200 ms'lik bir yeniden oluşturma, bu sırada gelen her isteğe 200 ms'ye kadar ekler. Bu beklemeyi ortadan kaldırmak bir sonraki ailenin işidir.
+
+## Sıcak Anahtarları Mevcut Tutmak: Bayat Sunum ve Erken Yenileme
+
+Yineleme bastırmadaki bekleme, yalnızca yeni değer hazır olmadan eski değer atıldığı için vardır. Bir çağıran yeniden oluştururken cache eski değeri sunmaya devam ederse hiçbir istek beklemez ve hiçbir istek miss almaz. Bu, girdi başına bir değil iki son tarih gerektirir; bu da [Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasında anlatılan soft TTL'dir: sonrasında girdinin yenilenmesi gereken yumuşak bir son tarih ve sonrasında sunulmaması gereken katı bir son tarih.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Fresh: fill
+    Fresh --> StaleServable: soft deadline passes
+    StaleServable --> Refreshing: first read claims refresh
+    Refreshing --> Refreshing: other reads served stale value
+    Refreshing --> Fresh: refresh writes new value
+    Refreshing --> StaleServable: refresh fails, claim expires
+    StaleServable --> Expired: hard deadline passes
+    Refreshing --> Expired: hard deadline passes
+    Expired --> Refreshing: next read claims rebuild and others wait
+    Fresh --> [*]: delete or eviction
+```
+*Yumuşak ve katı son tarihi olan bir girdinin yaşam döngüsü. Okuyucuları yalnızca Expired durumu bekletir; Refreshing'deki talep, önceki bölümdeki lock ya da lease'in aynısıdır.*
+
+Bayat sunum yineleme bastırmanın yerini almaz; kaybedenlerin ne yaptığını değiştirir. `Refreshing` durumunda bir okuyucu talebi tutar, diğerleri eski değeri hemen alır. Hata geçişi başarı geçişi kadar önemlidir: başarısız bir yenileme girdiyi `StaleServable` durumuna geri döndürür, sonraki okuyucu yeni bir yenileme talep eder ve eski değer katı son tarihe kadar sunulmaya devam eder. Kısa bir veritabanı kesintisi sırasında amaçlanan davranış budur; ama kalıcı olarak bozuk bir yenilemenin, katı son tarih her şeyi aynı anda düşürene kadar sağlıklı görünen bir hit ratio'nun arkasına saklanabilmesinin mekanizması da budur. Okuyucular yalnızca `Expired` durumundan bekler ve sıcak bir anahtar ile son tarihler arasında makul bir boşluk varsa `Expired`'a ancak yenilemeler bütün boşluk boyunca başarısız olduğunda ulaşılır.
+
+Bayatlık maliyeti kolayca ifade edilir. Yenileme sırasında sunulan bir değer, normal işleyişte en fazla `soft TTL + delta` yaşındadır; yenilemeler başarısız olurken ise en fazla katı TTL kadar. HTTP aynı iki son tarihi yumuşak olan için `Cache-Control: max-age`, aradaki boşluk için `stale-while-revalidate` ile ifade eder; origin başarısız olduğunda eski içeriği sunmak için de `stale-if-error` vardır; bunlar [REST](/distributed-systems/tr/communication/synchronous-protocols/rest/) sayfasında anlatılır. Varnish bu boşluğa grace der, varsayılanı 10 saniyedir ve bayat nesne teslim edilirken fetch'i asenkron çalıştırır.
+
+### Olasılıksal Erken Süre Dolumu
+
+Bayat sunum yine de bir talep, dolayısıyla bir lock, lease ya da proxy düzeyinde bir bekleme listesi gerektirir. Olasılıksal erken süre dolumu, her okuyucunun girdiyi süresi dolmadan yenilemeye, son tarih yaklaştıkça artan bir olasılıkla bağımsız olarak karar vermesini sağlayarak her türlü koordinasyon ihtiyacını ortadan kaldırır. Vattani, Chierichetti ve Lowenstein bu aileyi "Optimal Probabilistic Cache Stampede Prevention" (VLDB 2015) makalesinde analiz etti ve genellikle XFetch diye anılan algoritmayı önerdi. Her girdi, değerin ve süre dolum zamanının yanında onu üreten yeniden oluşturmanın süresi `delta`'yı da saklar. Her okumada okuyucu (0, 1) aralığında düzgün dağılımlı rastgele bir `u` sayısı çeker ve `now - delta * beta * ln(u) >= expiry` ise yeniler; `beta` varsayılanı 1 olan bir ayar sabitidir.
+
+İfadenin okunuşu basittir. `ln(u)` negatif olduğundan `-delta * beta * ln(u)`, ortalaması `beta * delta` olan üstel dağılımlı bir rastgele değişkendir ve okuyucu, bu rastgele ileri bakış süre dolumunun ötesine uzanırsa yeniler. Dolayısıyla kalan süre `t` iken yapılan bir okuma, `exp(-t / (beta * delta))` olasılıkla yenileme tetikler. Süre dolumundan uzakta olasılık ihmal edilebilir düzeydedir; yeniden oluşturma süresinin birkaç katı içinde bire doğru tırmanır. Makale, kendi modeli içinde bu türden üstel bir takvimin, erken yenilemeleri stampede riskine karşı dengelemede optimal olduğunu gösterir. Onu pratik kılan iki özellik vardır. Yenileme ufku girdinin kendi yeniden oluşturma süresi biriminden ölçülür; dolayısıyla yavaş oluşturulan girdiler anahtar başına ayar gerekmeden daha erken yenilenmeye başlar. Ve olasılık okuma başınadır; bu yüzden ilk erken yenilemenin beklenen zamanı okuma hızına bağlıdır: sıcak anahtarlar erken yenilenir, soğuk anahtarların süresi ise çoğunlukla normal biçimde dolar; soğuk anahtarlar stampede yaşamadığı için bu zararsızdır.
+
+```text
+read(K):
+  value, delta, expiry = cache.get(K)            # delta stored with the value
+  if value != nil and now() - delta * BETA * ln(rand()) < expiry:
+      return value                                # common case: no refresh
+  if not cache.set(lock(K), token, NX, PX = LOCK_TTL):
+      return value if value != nil else wait_and_reread(K)   # someone else refreshes
+  start = now()
+  fresh = rebuild(K)
+  delta = now() - start
+  cache.set(K, (fresh, delta, now() + jitter(TTL)), PX = jitter(TTL) + HARD_GRACE)
+  release_if_owner(lock(K), token)                # compare-and-delete
+  return fresh
+```
+*Bir lock ve bayat değer yedeğiyle birleştirilmiş XFetch: olasılıksal test ne zaman yenileneceğine karar verir, lock yenilemeyi tekil kılar, cache'teki katı süre ise mantıksal sürenin ötesinde durur ki eski değer okunabilir kalsın.*
+
+Snippet üç mekanizmayı bilinçli olarak katmanlar. XFetch tek başına yinelemeyi önlemez: yeniden oluşturma sırasında gelen okuyucular hâlâ eski süre dolumunu görür ve onlar da tetikleyebilir. `NX` lock'u eklemek olasılıksal tetiklemeyi tek bir yenilemeye dönüştürür ve eski değer hâlâ mevcut olduğu için kaybedenler beklemek yerine onu döndürür. Cache'teki fiziksel TTL mantıksal süre dolumundan uzundur ki girdi yenilenirken hâlâ okunabilsin. TTL üzerindeki jitter ise XFetch'in ele almadığı çok anahtarlı durumu karşılar.
+
+```mermaid
+xychart-beta
+    title "Chance a refresh has started, by time left before expiry (delta 200 ms, beta 1)"
+    x-axis "Seconds before expiry" ["3", "2.5", "2", "1.5", "1", "0.75", "0.5", "0.25", "0"]
+    y-axis "Refresh started (%)" 0 --> 100
+    line [0.3, 3.7, 36.5, 99.6, 100, 100, 100, 100, 100]
+    line [0, 0, 0.1, 1.1, 12.6, 37.5, 80.6, 99.7, 100]
+    line [0, 0, 0, 0, 0.1, 0.5, 1.6, 5.6, 18.1]
+```
+*Saniyede 50.000 (en soldaki eğri), 100 (ortadaki) ve 1 (en sağdaki) okuma hızları için, XFetch kuralından hesaplanan, en az bir okuyucunun erken yenileme tetiklemiş olma olasılığı. Ölçüm değil, hesaplanmış değerlerdir.*
+
+Tek bir kural bütün anahtar uzayına hizmet eder. Saniyede 50.000 kez okunan anahtar, yenilemesini neredeyse kesin olarak süre dolumundan 1,5 ile 2,5 saniye önce, yani kabaca on yeniden oluşturma süresi erken başlatır; bu, normalden birkaç kat yavaş çalışan bir yeniden oluşturma için bile bolca pay bırakır. Saniyede 100 kez okunan anahtar son saniye içinde başlar. Saniyede bir kez okunan anahtarın süresi ise çoğunlukla basitçe dolar ve bir sonraki okuyucu tarafından yeniden oluşturulur; arkasında sürü olmadığı için hiçbir maliyeti olmayan tek bir miss. Üçünü hiçbir yapılandırma ayırt etmez; bunu okuma hızı yapar.
+
+### Sayısal Örnek: Tek Sıcak Anahtar, Beş Tasarım
+
+200 uygulama sürecinden oluşan bir filo tarafından saniyede 50.000 kez (süreç başına saniyede 250) okunan, 60 saniyelik TTL'e sahip, temsili bir sıcak anahtar varsayalım: bir ana sayfa aggregate'i. Yeniden oluşturması, veritabanı boşken 200 ms süren bir aggregate sorgusudur; veritabanı gecikmesi keskin biçimde artmadan bu türden yaklaşık 50 sorguyu eşzamanlı çalıştırabilir. Tüm sayılar temsilidir.
+
+Koruma olmadan, 200 ms'lik pencere içinde gelen okumalar 50.000 çarpı 0,2, yani 10.000 sorgudur; veritabanının rahat eşzamanlılığının 200 katı. 200 ms varsayımı buna dayanmaz: 10.000 eşzamanlı aggregate ile her biri çok daha uzun sürer, pencere genişler ve yukarıdaki geri besleme döngüsü devreye girer. Tasarım ilk süre dolumunda çöker.
+
+Yalnızca süreç içi coalescing ile her süreç pencerede 250 çarpı 0,2, yani 50 okuma görür ve bunları tek sorguya indirir. Veritabanı her süre dolumunda 200 sorgu alır; bu, rahat eşzamanlılığının dört katıdır ve (throughput sınırlı kuyruklanma varsayımıyla) yeniden oluşturma süresini kabaca dört katına, 800 ms civarına çıkarır; her sürecin penceresi 200 okumaya genişler ama yine tek sorguya iner. Veritabanı dakikada bir gecikme sıçramasıyla ayakta kalır ve sıçrama sırasındaki her istek 800 ms'ye kadar bekler.
+
+Dağıtık bir lock ve yoklayan bekleyenlerle tek bir sorgu çalışır. Penceredeki diğer her istek, 200 ms'lik bir yeniden oluşturma boyunca yaklaşık 10.000 istek, ortalama yaklaşık 100 ms ek gecikmeyle bekler. Her bekleyen cache'i her 20 ms'de bir yoklarsa, 10.000 bekleyen ortalama 5'er ek okuma yapar: 200 ms içinde 50.000 okuma, yani anahtarın sahibi olan tek cache shard'ına saniyede 250.000 işlemlik bir patlama. Bu, tek bir Redis shard'ının tipik olarak sunabildiği düzeyde ya da ötesindedir; yani sürü veritabanından cache'e taşınmıştır. Lock'u süreç içi coalescing ile birleştirmek bunun çoğunu kaldırır: yalnızca 200 süreç yoklar, pencerede yaklaşık 1.000 okuma, saniyede 5.000.
+
+Bayat sunum ve bir lock ile tek sorgu çalışır ve hiçbir istek beklemez. Yeniden oluşturma sırasındaki her okuyucu önceki değeri alır; bu değer, aksi hâlde olacağından en fazla 200 ms daha eskidir. Maliyet, fiziksel TTL'i mantıksal olanın ötesinde tutmanın ek alanı ve başarısız yenilemeleri izleme yükümlülüğüdür.
+
+Snippet'teki gibi XFetch artı lock ile yenileme ortalama olarak süre dolumundan yaklaşık `beta * delta * (ln(r * beta * delta) + 0.58)` önce başlar; burada `0.2 * (ln(10,000) + 0.58)`, yani yaklaşık 2 saniye. Girdi her 60 yerine her 58 saniyede bir yenilenir; yeniden oluşturma hızında %3,4'lük bir artış. Normal koşullarda hiçbir okuyucu miss görmez. Lock olmadan, yalnızca olasılıksal tetikleme `beta = 1` için döngü başına yaklaşık 1,7 ek yeniden oluşturma üretir: ilk tetiklemedeki kümülatif hazard ortalaması 1 olan üstel bir dağılıma sahiptir ve takip eden yeniden oluşturma penceresinde biriken hazard bunun `e - 1` katıdır, okuma hızından bağımsız olarak. 10.000 yerine dakikada yaklaşık 2,7 sorgu, çoğu zaman lock'u tamamen atlamak için yeterince iyidir.
+
+Dakikada bir süre dolumuyla bir gün boyunca, korumasız tasarım bu anahtar için 14,4 milyon yinelenen sorgu dener; yalnızca coalescing yaklaşık 288.000, lock ya da XFetch tasarımları ise 1.440 ile yaklaşık 3.900 arası. Son tasarımları ayıran şey veritabanı yükü değil, yeniden oluşturma gecikmesini kimin ödediğidir: lock tasarımında bekleyenler, bayat sunum ve erken yenileme tasarımlarında hiç kimse.
+
+## Production Uygulamaları ve Katmanlı Savunma
+
+Teknikler birleşebilir ve production sistemleri genellikle birkaçını farklı katmanlarda uygular. Her katman bir sonrakine ulaşan sürüyü sınırlar: bir CDN istekleri edge node'u başına, bir reverse proxy instance başına, uygulama süreç başına, cache cluster'ı ise küresel olarak anahtar başına birleştirir; veritabanındaki bir eşzamanlılık sınırı da içeri sızan her şeye tavan koyar.
+
+```mermaid
+flowchart TD
+    U["Clients"] --> CDN["CDN edge: request collapsing, stale-while-revalidate"]
+    CDN --> RP["Reverse proxy: cache lock, use stale while updating"]
+    RP --> APP["App process: singleflight per key"]
+    APP --> CL["Shared cache: NX lock or lease per key"]
+    CL --> LIM["DB access: concurrency limit and load shedding"]
+    LIM --> DB[("Database")]
+    APP -.->|"early refresh, XFetch"| CL
+```
+*Bir sürünün birleştirilebileceği katmanlar. Her katman bir sonrakinin gördüğü fan-in'i azaltır; en alttaki sınırlayıcı, yukarıdaki her katman atlatıldığında devreye giren son güvencedir.*
+
+Boyutlandırma için aşağıdan yukarı okunur: veritabanı bilinen sayıda eşzamanlı yeniden oluşturmayı kaldırır ve yukarıdaki katmanlar en kötü durumdaki sürüyü bu sayıya indirmelidir. Bir olay sırasında yukarıdan aşağı okunur: veritabanına ulaşan bir sürü yukarıdaki her katmanı geçmiştir ve soru, hangi katmanın atlatıldığıdır; örneğin cache'lenemeyen bir yanıt, her sürecin bağımsız olarak miss almasına yol açan bir anahtar formatı değişikliği ya da TTL'i yeniden oluşturmadan kısa bir lock. Sınırlayıcı isteğe bağlı değildir: yukarıdaki katmanlar başarısız olduğunda aşırı yükü kuyruklanma yerine hızlı reddetmelere dönüştürür; bu [Yük Atma](/distributed-systems/tr/resilience/flow-control/load-shedding/) sayfasında anlatılır.
+
+### HTTP Cache'leri: Varnish, Fastly ve NGINX
+
+Varnish aynı nesne için eşzamanlı backend isteklerini varsayılan olarak birleştirir: ilk miss fetch yapar, aynı nesne için sonraki istekler fetch tamamlanana kadar bir bekleme listesine katılır; bunun açık amacı, cache'teki bir yanıtın süresi dolduğunda backend'i bir thundering herd'den korumaktır. Bu korumanın geçerli olup olmayacağını iki istisna belirler. Pass edilen istekler asla birleştirilmez. Ve backend Varnish'in cache'leyemeyeceği bir yanıt döndürdüğünde bekleyen istekler onu paylaşamaz; Varnish bu durumda bir hit-for-miss işareti saklar (yerleşik VCL, yani Varnish Configuration Language, bunun TTL'ini iki dakikaya ayarlar), böylece o nesne için sonraki istekler birbirinin arkasında sıraya girmek yerine bekleme listesini atlayıp eşzamanlı fetch yapar. Bayat sunum yarısını, 10 saniyelik varsayılanıyla grace modu sağlar.
+
+Edge'i Varnish'ten türeyen Fastly, cache miss'lerini varsayılan olarak birleştirir ve sıralanma tehlikesini doğrudan belgeler: origin'in yanıtı cache'lenemezse yalnızca fetch'i tetikleyen isteğe sunulur ve kuyruktaki istekler origin'e birbiri ardına gönderilir; bu, birkaç dakikalık yanıt sürelerine yol açabilir. VCL cache'lenebilir bir yanıtı pass ettiğinde yerleştirilen bir hit-for-pass işareti o nesne için birleştirmeyi durdurur; TTL'i en az 2 dakika, en fazla 1 saattir. Her birleştirme katmanı için ders şudur: katman yanıtın paylaşılabilir olacağını varsayar; bazen `Cache-Control: private` ya da bir `Set-Cookie` başlığı döndüren bir endpoint, birleştiren bir proxy'yi sıraya sokan bir proxy'ye dönüştürür.
+
+NGINX birleştirmeyi varsayılan olarak kapalı tutar. `proxy_cache_lock on`, yeni bir cache öğesini aynı anda yalnızca bir isteğin doldurmasına izin verir; diğerleri varsayılanı 5 saniye olan `proxy_cache_lock_timeout` kadar bekler, sonrasında (1.7.8'den beri) istek upstream'e gider ve yanıtı cache'lenmez. `proxy_cache_lock_age`, dolduran istek kendi süresi içinde bitmemişse bir isteğin daha geçmesine izin verir. Lock tek başına, var olan bir öğenin her yenilenmesinde de bekleyenleri bekletir; bu yüzden normalde bayat sunumla eşleştirilir.
+
+```text
+proxy_cache_lock on;                      # one request populates a new element
+proxy_cache_lock_timeout 2s;              # waiters then go upstream, uncached
+proxy_cache_use_stale updating error timeout http_500 http_503;
+proxy_cache_background_update on;         # refresh expired element in a subrequest
+proxy_cache_valid 200 60s;
+```
+*Bir istek öğeyi yenilerken bayat öğeyi sunan ve upstream hatalarında bayat sunan bir NGINX yapılandırması (metin olarak gösterilmiştir).*
+
+`proxy_cache_use_stale` direktifinin `updating` parametresi bayat sunum yarısıdır: bir istek süresi dolmuş bir öğeyi güncellerken diğerleri eskisini alır. `proxy_cache_background_update`, güncelleyen isteğin bile bayat öğeyle hemen dönmesini, yenilemenin ise bir arka plan subrequest'iyle yapılmasını sağlar. Lock timeout'u varsayılanından kısaltılmıştır; çünkü timeout'a uğrayan bir bekleyen upstream'e cache'lenmeyen bir istek üretir, bu da stampede'in ta kendisidir ve bunu bağlantıları 5 saniye tutmak yerine 2 saniye içinde fark etmek daha iyidir.
+
+### Uygulama Kütüphaneleri ve Cache'ler
+
+Uygulama kodunda seçim genellikle anahtar başına zaten birleştirme yapan bir loading cache ile bunu yapmayan, elle kurulmuş bir cache-aside yolu arasındadır. Caffeine ve Guava loading cache'leri eksik bir değeri anahtar başına bir kez hesaplar; Caffeine'in `refreshAfterWrite`'ı eski değeri döndürür ve asenkron olarak yeniden yükler; bu, süreç içi bir cache için stale-while-revalidate'tir. Go'nun `singleflight`'ı herhangi bir fonksiyon çağrısına birleştirme ekler. Ne Redis ne de Memcached yerleşik doldurma koordinasyonu sunar; lock, lease emülasyonu ve XFetch'in tamamı istemci kodunda ya da sunucu tarafı script'lerde yaşar; [Redis Cluster Mimarisi](/distributed-systems/tr/data-management/distributed-caching/redis-cluster/) topolojisinin, lock anahtarının hangi shard'a ait olduğunu belirlemenin ötesinde stampede davranışını tek başına değiştirmemesinin nedeni budur.
+
+Facebook'un memcache tasarımı, lease'lerin ötesinde cache kaybı tetikleyicisini hedefleyen iki mekanizma daha ekler. Bir cluster'daki memcached sunucularının yaklaşık %1'ini oluşturan bir gutter havuzu, arızalanan bir sunucunun anahtarlarını kısa ömürlü girdilerle devralır; böylece tek bir cache sunucusunun arızası bir veritabanı sorgusu patlaması yerine bir gutter miss patlamasına dönüşür. Soğuk bir cluster, istemcilerinin miss'leri veritabanı yerine sıcak bir cluster'dan doldurmasına izin verilerek ısıtılır; soğuk cluster'a giden silmeler, o süre boyunca doldurmaları reddeden iki saniyelik bir bekletmeyle gönderilir; böylece bir güncellemeden önce sıcak cluster'dan alınmış bir değer sonradan yeniden cache'lenemez.
+
+### Savunmaların Karşılaştırılması
+
+| Savunma | Süre dolumu başına yineleme | Bekleyen gecikmesi | Ek bayatlık | Koordinasyon maliyeti | Ne zaman tercih edilir |
+|---|---|---|---|---|---|
+| Yok | `r * delta`, yükle büyür | Yeniden oluşturma süresi, aşırı yükte sınırsız | Yok | Yok | Soğuk anahtarlar, ucuz yeniden oluşturmalar, `r * delta` 1'in çok altında |
+| Süreç içi coalescing | Süreç sayısına kadar | Tam yeniden oluşturma | Yok | Süreç başına bir map | Her zaman, en ucuz ilk katman olarak; küçük filolar için yeterli |
+| Paylaşılan cache'te lock ya da lease | Talep ömrü başına yaklaşık 1 | Tam yeniden oluşturma artı yoklama aralığı | Yok | Ek bir gidiş-dönüş; yoklama ya da bildirim | Bayat sunulmaması gereken veri; pahalı yeniden oluşturmalar |
+| Talep ile bayat sunum | 1 | Eski değer varken yok | `delta`'ya kadar, hatada katı TTL'e kadar | Lock gibi, artı daha uzun fiziksel TTL | Saniyelerce bayatlığa tahammül eden sıcak anahtarlar; okuma ağırlıklı API'ler için varsayılan |
+| XFetch erken yenileme | Lock'suz `beta = 1` ile yaklaşık 2,7, lock'la 1 | Normal işleyişte yok | Birkaç `delta`'lık yenileme payı | Girdi başına saklanan `delta` | Maliyeti değişen çok sayıda sıcak anahtar; lock istenmediğinde |
+| TTL jitter | Çok anahtarı yayar; tek anahtara etkisiz | Yok | TTL'in jitter oranına kadar | Yok | Toplu doldurulan anahtar kümeleri, ısıtmalar, deploy'lar |
+| Proxy ya da CDN birleştirme | Edge node'u ya da proxy instance'ı başına 1 | Bayatla eşleşmezse tam yeniden oluşturma | Bayat ayarı kadar | Proxy yapılandırması | Paylaşılabilir yanıtlı HTTP endpoint'leri |
+
+Çoğu tasarımda karar, bekleyen gecikmesi ve bayatlık sütunlarındadır: saniyenin bir kesri kadar ek bayatlığa tahammül eden sıcak bir anahtar, okuyucularını yeniden oluşturmasını beklemeye zorlamamalıdır; tahammül etmeyen bir anahtar ise beklemeyi kabul etmeli ve lock'u buna göre boyutlandırmalıdır.
+
+:::tip[Yeniden oluşturma süresini değerle birlikte saklayın]
+XFetch'in gerektirdiği gibi her yeniden oluşturmanın ne kadar sürdüğünü kaydetmek, XFetch kullanılmasa bile değerlidir. Anahtar öneki başına bir `delta` histogramı, hangi anahtarların stampede yaşayabileceğini (yüksek okuma hızı ve yüksek `delta`) gösterir, lock TTL seçimini gerçek yüzdeliklerle besler ve yavaşlayan bir veritabanının ilk sinyalini verir: yeniden oluşturma süreleri, hit ratio'lar düşmeden önce yükselir.
+:::
+
+## Hata Modları ve Operasyon
+
+Savunmaların her biri bozulabilen bir bileşen getirir: hiç bırakılmayan bir talep, hiç vazgeçmeyen bir bekleyen, hiç değiştirilmeyen bayat bir değer. Olgun sistemlerdeki stampede olaylarının çoğu, savunmanın yokluğundan değil bozulmasından kaynaklanır.
+
+### Kendini Sürdüren Stampede
+
+Tetikleyici: yeniden oluşturması her zamankinden yavaşken ya da veritabanı zaten doygunluğa yakınken sıcak bir anahtarın süresi dolar ya da anahtar silinir. Belirtiler: veritabanı eşzamanlılığında ve gecikmesinde sıçrama; uygulama timeout'ları; cache cluster'ı sağlıklıyken tek bir anahtar ya da önek için hit ratio'nun sıfırda kalması; ilk tetikleyici ortadan kalktıktan sonra da durumun sürmesi. Tespit: önek başına miss hızı ile birlikte veritabanındaki aktif sorgular, yeniden oluşturma süresi yüzdelikleri ve tamamlanan doldurmaların hızı (hiç doldurma tamamlamayan bir stampede kendini sürdürüyordur). Hafifletme: veritabanı yükünü bir eşzamanlılık sınırlayıcısında atın, bayat sunum varsa katı TTL'i uzatın ya da son iyi değeri sabitleyin ve retry'ları durdurun. Kurtarma: tek bir yeniden oluşturma tamamlanıp yazıldığında anahtarın hit ratio'su hemen geri döner; yük altında hiçbir yeniden oluşturma tamamlanamıyorsa, biri tamamlanabilene kadar yeniden oluşturma yoluna giden trafiği engelleyin.
+
+```mermaid
+timeline
+    title Illustrative self-sustaining stampede on one hot key
+    T+0 s : Hot key expires, 50,000 reads/s begin missing
+          : No coalescing, each miss runs a 200 ms aggregate
+    T+1 s : Database at its concurrency limit, query latency 4 s
+          : Application timeout of 2 s expires, callers retry
+    T+5 s : No query finishes within the timeout
+          : No fill reaches the cache, hit ratio stays at zero
+    T+60 s : Database CPU saturated, other endpoints time out
+    T+4 min : Operators shed traffic at the database limiter
+            : One rebuild completes and is written
+    T+4 min 1 s : Hit ratio for the key returns to 100%
+```
+*Aşırı yüklenmiş yeniden oluşturmadan kısa timeout'ların hiçbir doldurmanın tamamlanmasına nasıl izin vermediğini gösteren varsayımsal bir zaman çizelgesi; gerçek bir olay değildir.*
+
+Belirleyici an T+5 s'dir: sorgu gecikmesi uygulama timeout'unu aştığı anda her yeniden oluşturma yarıda bırakılır, hiçbir değer yazılmaz ve sürü sonraki her okumayla yeniden üretilir. Tek bir yeniden oluşturma tamamlandığı anda kurtarma anlıktır; yük atmanın, sezgiye aykırı biçimde, okuma yoluna eklenen her türlü kapasiteden daha hızlı hizmeti geri getirmesinin nedeni budur. Bu şeklin kamuya açık bir örneği, Robert Johnson'ın anlattığı Facebook'un 23 Eylül 2010 kesintisidir: cache'teki geçersiz yapılandırma değerlerini veritabanındaki değerlerle değiştiren otomatik bir sistem, yeni geçersiz hâle gelmiş kalıcı bir değeri bir cache sorunu olarak yorumladı; her istemci bunu düzeltmek için veritabanı cluster'ını sorguladı, cluster saniyede yüz binlerce sorguyla boğuldu ve veritabanı hatası alan istemciler bunları geçersiz değer olarak yorumlayıp cache anahtarını sildi, döngüyü besledi. Veritabanlarının toparlanabilmesi için trafiği durdurmak amacıyla site yaklaşık iki buçuk saat boyunca kapatıldı.
+
+### Lock Sahibinin Takılması ve Kısa Lock TTL'leri
+
+Tetikleyici: bir doldurma lock'unu tutan süreç lock TTL'inin ötesinde duraksar (garbage collection, yavaş bir sorgu, bir ağ bölünmesi) ya da lock TTL'i medyan yeniden oluşturma süresine göre ayarlanmıştır. Belirtiler: aynı anahtar için periyodik olarak iki ya da üç kat yeniden oluşturma; yoklayan bekleyenlerle, bir sahip çöktüğünde lock TTL'ine eşit gecikme sıçramaları; körlemesine `DEL` ile bırakmada, lock'ların öncülleri tarafından tekrar tekrar silinmesi. Tespit: süre dolumu döngüsü başına anahtar başına yeniden oluşturmaları sayın (1 olmalı); lock edinimlerini token ve süreyle loglayın ve lock TTL'inden uzun yeniden oluşturmalarda alarm verin. Hafifletme: lock TTL'ini yük altındaki yeniden oluşturma süresinin yüksek yüzdeliğinin üzerinde ayarlayın, compare-and-delete ile bırakın ve bekleyenlere, çökmüş bir sahibi beklemek yerine sonrasında bayat sunacakları ya da hızla başarısız olacakları bir deadline verin. Kurtarma lock'un süresi dolunca otomatiktir; operasyonel düzeltme TTL'dir.
+
+### Cache Shard'ında Bekleyen Yoklama Fırtınaları
+
+Tetikleyici: kaybedenleri cache'i sıkı bir döngüde yoklayan bir lock tasarımı, okuma hızı yüksek bir anahtarda. Belirtiler: her yeniden oluşturma sırasında anahtarın sahibi olan tek cache shard'ında CPU ve ağ sıçraması; o shard'daki diğer anahtarlarda gecikme; veritabanı sakin. Tespit: shard başına saniyedeki işlemler ile anahtar başına okuma hızının karşılaştırılması; sıcak anahtarın her TTL'inde bir atan bir saniye başına komut grafiği. Hafifletme: önce süreç içinde birleştirin ki süreç başına yalnızca bir bekleyen yoklasın, yoklama aralığına backoff uygulayın, beklemek yerine bayat sunun ya da yoklamak yerine bekleyenleri bilgilendirin. Bu hata, bir katman yukarı taşınmış stampede'dir; aynı zamanda sıcak anahtarların, [Çarpıklık ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasında tartışıldığı gibi kısa TTL'li yerel bir kopyadan fayda görmesinin de nedenidir.
+
+### Cache'lenemeyen Yanıtlarda Sıraya Giren Bekleme Listeleri
+
+Tetikleyici: birleştiren bir proxy ya da CDN arkasındaki sıcak bir URL, yukarıda Fastly için anlatılan durumdaki gibi cache'lenemeyen bir yanıt döndürür. Belirtiler: o URL'in yanıt süreleri saniyelere ya da dakikalara çıkar, origin yükü ise düşük kalır ve aynı anda tek bir backend isteği vardır. Tespit: edge'deki URL başına time-to-first-byte ile origin eşzamanlılığının karşılaştırılması; proxy'nin bekleme listesi ya da meşgul nesne sayaçları. Hafifletme: yanıtı cache'lenebilir yapın ya da URL'i pass olarak işaretleyin ki istekler eşzamanlı gitsin ve sıcak URL'ler için hata yanıtlarının kısa bir süre cache'lenebilir olmasını sağlayın.
+
+### Bozuk Bir Yenilemeyi Gizleyen Bayat Değerler
+
+Tetikleyici: yenilemeler sürekli başarısız olur (bir şema değişikliği loader'ı bozmuştur, bir kimlik bilgisinin süresi dolmuştur, bir bağımlılık kaldırılmıştır) ve bayat sunum eski değeri döndürmeye devam eder. Belirtiler: katı TTL geçene kadar kullanıcıya görünür hiçbir şey yoktur; sonra etkilenen tüm anahtarlar için aynı anda ani bir miss dalgası gelir, hepsi başarısız olur ve cache boşaltılmış gibi davranır. Tespit: yalnızca hit ratio değil, yenileme hata oranı ve sunulan değerlerin yaşı (değerin oluşturulmasından beri geçen süre); önek başına en yüksek sunulan yaş üzerine kurulan bir alarm bunu katı son tarihten saatler önce yakalar. Hafifletme: doğrudan yenileme hatalarına alarm kurun, katı TTL'i loader'ı onarmaya yetecek kadar uzun ama bayatlığı sınırlayacak kadar kısa tutun ve yenilemesi başarısız olan bir anahtarın katı süresi dolduğunda, verinin semantiği izin veriyorsa senkron yeniden oluşturma yerine bayat değeri uzatmayı tercih edin.
+
+:::note[Stampede, penetration ve sıcak anahtarlar üç farklı problemdir]
+Stampede, kaynakta var olan tek bir anahtarın çok sayıda yinelenen yeniden oluşturmasıdır. Cache penetration, var olmayan anahtarların okunmasıdır; bunlar her zaman miss alır ve [Önbellek Stratejileri](/distributed-systems/tr/data-management/distributed-caching/cache-strategies/) sayfasında anlatıldığı gibi negatif önbellekleme ve Bloom filtreleriyle çözülür. Sıcak anahtar ise her okuma isabet etse bile okuma hızı cache shard'ının sunabileceğini aşan anahtardır. Tek bir anahtar üçünü birden yaşayabilir ve her birinin kendi çaresi vardır.
+:::
+
+### Bir Bakışta Hata İmzaları
+
+| Hata | Tetikleyici | Belirti | Tespit | Hafifletme |
+|---|---|---|---|---|
+| Kendini sürdüren stampede | Veritabanı doygunluğa yakınken sıcak anahtarın süre dolumu ya da silinmesi | Sağlıklı cache'te sıfır hit ratio, veritabanı doygun | Önek başına miss hızı, tamamlanan doldurmalar, yeniden oluşturma süresi | Sınırlayıcı ve yük atma, bayat sunum, retry'ları durdurma |
+| Lock sahibinin takılması | Lock TTL'ini aşan duraksama; medyandan seçilmiş TTL | Yinelenen yeniden oluşturmalar; bir lock TTL'i boyunca gecikme sıçramaları | Döngü başına anahtar başına yeniden oluşturma, lock süresi logları | Yüksek yüzdelikli TTL, compare-and-delete, bekleyen deadline'ları |
+| Yoklama fırtınası | Sıcak anahtarı yoklayan lock kaybedenleri | Her yeniden oluşturmada tek cache shard'ında atış | Shard başına işlem ile anahtar başına okuma | Süreç içi coalescing, backoff, bayat sunum |
+| Sıraya giren bekleme listesi | Birleştiren proxy arkasında cache'lenemeyen yanıt | Saniyeler-dakikalar gecikme, düşük origin yükü | Edge'de time-to-first-byte ile origin eşzamanlılığı | URL'i pass etme ya da yanıtları cache'lenebilir yapma |
+| Gizlenen yenileme hatası | Bozuk loader, bayat sunum gizler | Katı son tarihte toplu miss | Yenileme hata oranı, en yüksek sunulan yaş | Yenileme hatalarına ve yaşa alarm |
+| Senkron süre dolumu | Eşit TTL'li toplu doldurma | Isıtma ya da deploy'dan bir TTL sonra miss dalgası | TTL ile eşleşen miss hızı periyodikliği | En az `N / B` saniyelik doldurma başına jitter |
+
+## Bir Savunma Seçmek
+
+Pahalı bir kaynağın önünde cache bulunan her yerde süreç içi coalescing ve doldurma başına TTL jitter uygulayın. İkisi de yereldir, neredeyse hiçbir maliyeti yoktur ve farklı tetikleyicileri ele alır: coalescing sürüyü süreç sayısıyla sınırlar, jitter ise birlikte doldurulan anahtarların birlikte süresinin dolmasını engeller. Birleştirilmiş loader'lar immutable değerler döndürdüğü ve bekleyenler kendi deadline'larını koruduğu sürece, ikisinin de çözdüğü problemden daha kötü bir hata modu yoktur.
+
+Bir anahtarın `r * delta` değeri birkaçı aştığında ve veri yeniden oluşturma süresi kadar eski olmaya tahammül ettiğinde, tek bir yenileyiciyle bayat sunum ekleyin; bu, okuma ağırlıklı API yanıtlarının, katalog sayfalarının, yapılandırmanın ve aggregate'lerin çoğunu kapsar. Bunu sunulan yaş üzerine bir alarmla eşleştirin. Yeniden oluşturma maliyetleri farklı çok sayıda sıcak anahtar varsa ve yenileme ufkunun her anahtarın maliyetine ve popülerliğine yapılandırma gerektirmeden uyum sağlamasını istiyorsanız, lock yerine ya da ona ek olarak XFetch kullanın; her değerle birlikte `delta`'yı saklayın.
+
+Okuyucuları bekleten bir lock ya da lease'i yalnızca bayat veri sunmak kabul edilemezse ve yeniden oluşturma pahalıysa kullanın: bakiyeler, bir yetki iptalinden sonraki izinler, taahhüt doğuran stok bilgisi. Lock TTL'ini yük altındaki yeniden oluşturma süresi yüzdeliklerine göre boyutlandırın, compare-and-delete ile bırakın ve süreç içinde birleştirin ki süreç başına yalnızca bir bekleyen yoklasın. Doldurma lock'unu bir doğruluk mekanizması olarak kullanmayın: iki yeniden oluşturucuyu içeri alabilir ve geç kalmış bir yeniden oluşturmanın daha yeni bir değerin üzerine yazmaması gerekiyorsa bunun için versiyon korumalı doldurmalar gerekir.
+
+Okuma hızı çarpı yeniden oluşturma süresi birin çok altında olan anahtarlara bunların hiçbirini eklemeyin; bir lock'un ek gidiş-dönüşü, önlediği yinelemelerden daha pahalıdır. Cache'lenemez olabilen yanıtlar için proxy ya da CDN birleştirmesine güvenmeyin, çünkü sıraya sokmaya dönüşür. Stampede'leri seyrekleştirmek için TTL'leri uzatmayı ana savunma olarak kullanmayın: daha uzun bir TTL sürünün ne sıklıkla oluştuğunu azaltır ama ne kadar büyük olduğunu azaltmaz ve her yerde bayatlığı uzatır. Ve yalnızca kararlı durumdaki hit ratio'ya göre boyutlandırılmış bir veritabanı için cache katmanını koruma saymayın; hangi savunma bileşimi seçilirse seçilsin, veritabanının önündeki bir eşzamanlılık sınırı, atlatılan bir savunmanın kesintiye dönüşmesini engelleyen katmandır; bu [Hata Yayılımı](/distributed-systems/tr/foundations/system-models/cascading-failure/) sayfasında analiz edilir.
+
+## İleri Okuma
+
+- Andrea Vattani, Flavio Chierichetti, Keegan Lowenstein, *Optimal Probabilistic Cache Stampede Prevention*, Proceedings of the VLDB Endowment 8(8), 2015.
+- Rajesh Nishtala et al., *Scaling Memcache at Facebook*, USENIX NSDI, 2013.
+- Robert Johnson, *More Details on Today's Outage*, Facebook Engineering, 2010.
+- Varnish Cache project, *Achieving a High Hitrate* (Users Guide: request coalescing, hit-for-miss, hit-for-pass, grace).
+- Fastly, *Request Collapsing*, Fastly Documentation.
+- NGINX, *Module ngx_http_proxy_module* (`proxy_cache_lock`, `proxy_cache_use_stale`, `proxy_cache_background_update`).

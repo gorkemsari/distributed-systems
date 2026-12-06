@@ -1,5 +1,335 @@
 ---
 title: "Cache Stampede and Thundering Herd: Prevention Techniques"
-sidebar:
-  order: 4
+description: How hot-key expiry turns into a burst of duplicate recomputations, and how coalescing, leases, stale serving, XFetch, and TTL jitter bound it.
+lastUpdated: 2026-12-06
 ---
+
+A cache stampede is a burst of identical recomputations that starts when a frequently read cache entry disappears. Every request that arrives between the moment the entry expires (or is deleted, or its cache node dies) and the moment someone writes a new value finds a miss, and in a plain cache-aside design every one of those requests runs the same database query or the same expensive computation and then writes the same value back. The number of duplicates is the read rate of the key multiplied by the time it takes to rebuild the value, so a key read 50,000 times per second whose rebuild takes 200 milliseconds produces about 10,000 identical queries for one logical event. Thundering herd is the older and broader name for the same shape: many waiters woken by one event, all competing for a resource that only one of them can usefully use.
+
+The defenses fall into three families with different costs. The first suppresses duplicates: only one caller per key recomputes, and the others wait for its result. That keeps the data as fresh as the cache allows but makes the waiters' latency depend on the one rebuild, and it introduces a lock or lease whose holder can stall. The second keeps the hot entry from ever being absent: an old value is served while one background refresh runs, or the refresh starts before expiry. That removes waiting entirely and pays in staleness bounded by the rebuild time plus the refresh margin. The third desynchronizes events: random jitter on time-to-live (TTL) deadlines, retries, and reconnects spreads a herd over time so that the backend sees a rate instead of a spike. The core trade-off is therefore latency against staleness against coordination: a design can wait for fresh data, serve stale data without waiting, or coordinate through a shared lock, and each choice moves the failure to a different component.
+
+This page covers the mechanism of the stampede, the correctness of each defense, a worked sizing example, how content delivery networks (CDNs), reverse proxies, and caching libraries implement them, and how the defenses themselves fail. Write-path ordering and the stale-fill race belong to [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/), version-guarded fills and TTL semantics to [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/), keys that are hot even when cached to [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/), and retry amplification to [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/).
+
+```mermaid
+flowchart LR
+    subgraph NAIVE["Unprotected cache-aside"]
+        C1["Request 1"] --> M1{"Cache miss"}
+        C2["Request 2"] --> M1
+        C3["Request N"] --> M1
+        M1 -->|"N identical queries"| DB1[("Database")]
+    end
+    subgraph GUARDED["Coalesced fill"]
+        D1["Request 1"] --> M2{"Cache miss"}
+        D2["Request 2"] --> M2
+        D3["Request N"] --> M2
+        M2 -->|"one query"| DB2[("Database")]
+        M2 -.->|"N-1 wait or get stale value"| D2
+    end
+```
+*The same miss event with and without duplicate suppression. N is the read rate of the key multiplied by the rebuild time.*
+
+On the left, nothing connects the N requests: each discovers the miss independently and acts on it. On the right, something (a per-process map, a lock in the cache, a lease token, a proxy's waiting list) lets the first request claim the rebuild, and the others either wait for its result or receive the previous value. The rest of the page is about where that "something" lives, what it guarantees, and what happens when the claimant never finishes.
+
+## Anatomy of a Stampede: Read Rate Times Rebuild Window
+
+The size of a stampede on one key follows from two quantities. Let `r` be the key's read rate and `delta` the time from the first miss until a fresh value is in the cache: the query or computation time plus the cache round trips. Every read in that window misses, so an unprotected design issues about `r * delta` rebuilds. A key read 100 times per second with a 5 ms rebuild produces half a duplicate on average and nobody notices. The same key read 50,000 times per second with a 200 ms aggregate query produces 10,000. The stampede is a property of hot keys with expensive values; cold keys and cheap values do not stampede.
+
+Four events open the window. The first is expiry of a single hot key, which recurs once per TTL forever and is the case most defenses target. The second is synchronized expiry of many keys: entries written together, by a warm-up job, a deploy, or a bulk import, carry the same deadline and miss together one TTL later. The third is loss of the cache itself, a node failure, a restart, or a fleet-wide flush of in-process caches, where every key is missing at once; its capacity arithmetic is covered under the miss storm in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). The fourth is invalidation of a key that is hot on both reads and writes: each write deletes the entry and reopens the window, so a key written ten times per second is in the stampede regime permanently.
+
+### Why the Herd Feeds Itself
+
+The formula `r * delta` treats the rebuild time as fixed. It is not. The duplicate queries all arrive at the same database at once, compete for the same rows, buffers, and connection-pool slots, and each one takes longer than it would alone. A longer rebuild widens the window, more reads fall into it, and more duplicates arrive. When the database has a concurrency limit, queries beyond it wait in a queue whose delay, by the reasoning in [Queueing Theory Foundations](/distributed-systems/en/resilience/flow-control/queueing-theory-littles-law/), grows without bound as utilization approaches one. Application-side timeouts then fire, callers retry, and the retries land in the same window. The stampede is a positive feedback loop: its size depends on the rebuild time, and the rebuild time depends on its size.
+
+A stampede that the database can absorb finishes in roughly one rebuild time and shows up only as a latency blip once per TTL. A stampede that pushes the database past saturation can sustain itself after the original trigger is gone, because every request in the herd times out before its value is written, the key never refills, and the next wave of readers misses again. That self-sustaining state is a metastable failure, analyzed in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). Its signature is that the cache hit ratio for the hot key stays at zero even though the cache is healthy: no request lives long enough to complete the fill.
+
+### Thundering Herds Outside the Cache
+
+The term predates application caches. In early Unix kernels, several processes blocked in `accept()` on one listening socket were all woken by each incoming connection; one won the connection and the rest went back to sleep, having burned a context switch each. Linux made `accept()` wake a single waiter long ago, but the problem reappeared with `epoll`, where every process waiting on a shared epoll set could be woken. Linux 4.5 added the `EPOLLEXCLUSIVE` flag to wake only one, and NGINX, which had serialized accepts across workers with `accept_mutex`, changed that directive's default to off in 1.11.3 because `EPOLLEXCLUSIVE` and `SO_REUSEPORT` made it unnecessary.
+
+At the distributed-system level the same shape appears whenever many independent clients react to the same signal at the same moment. Clients disconnected by a server restart all reconnect at once and all re-download their state. Clients that time out together retry together, unless their backoff includes jitter, as covered in [Retry with Exponential Backoff and Jitter](/distributed-systems/en/resilience/protection-patterns/retry-exponential-backoff/). Jobs scheduled at `0 * * * *` on thousands of hosts hit shared services at the top of each hour. The cure is always one of two: one party acts on behalf of the rest, or randomness spreads the reactions over a window the shared resource can absorb.
+
+### Synchronized Expiry and TTL Jitter
+
+When `N` keys are written within a short interval with the same TTL `T`, they expire within the same interval `T` later. If the backend can absorb `B` rebuilds per second, the stampede is avoided only if the expiries are spread over at least `N / B` seconds. Adding a uniform random jitter of up to `J` seconds to each TTL spreads the expiries uniformly over `J`, so the condition becomes `J >= N / B`. For example, 100,000 entries warmed by a batch job with a 10-minute TTL against a budget of 2,000 rebuilds per second need at least 50 seconds of jitter; the common rule of "plus or minus 10%" of 600 seconds gives 60 seconds, about 1,667 rebuilds per second, which fits. A 1% jitter would not: 6 seconds spreads 100,000 rebuilds at about 16,700 per second.
+
+Jitter has to be applied on every fill, not once. A hot key is refilled within milliseconds of expiring, so its next deadline is set by its own previous one; if every fill uses the exact TTL, keys that were synchronized once remain synchronized forever. Re-drawing the jitter on each fill causes the deadlines to drift apart with each cycle. Jitter does nothing for a single hot key, because a single key has nothing to desynchronize from; for that case the defenses in the next two sections are required.
+
+## Suppressing Duplicates: Coalescing, Locks, and Leases
+
+All duplicate-suppression schemes implement the same invariant at different scopes: for a given key, at most one rebuild is in flight within the scope at any time, and every other caller in the scope either waits for that rebuild's result or proceeds without triggering one. The scopes are a single process, a whole cache cluster, and, for HTTP traffic, a single proxy or CDN node. A larger scope suppresses more duplicates and costs more coordination.
+
+### In-Process Request Coalescing
+
+Within one process, coalescing needs only a map from key to in-flight call, guarded by a mutex. The first caller for a key inserts an entry holding a future (a promise, a channel, a condition variable), releases the mutex, and runs the rebuild. Later callers for the same key find the entry, release the mutex, and block on the future. When the rebuild finishes, the first caller completes the future, which wakes every waiter with the same result, and removes the entry so that the next miss starts a new rebuild. The correctness argument is the mutex: the check for an existing entry and the insertion of a new one happen atomically, so two callers cannot both see "absent" and both start a rebuild.
+
+Go's `golang.org/x/sync/singleflight` package is the canonical small implementation: `Group.Do` runs the function once per key while duplicates wait and receive the same results, `DoChan` returns a channel so a caller can abandon the wait when its own context expires, and `Forget` removes the key so that later callers start a fresh call instead of joining a slow one. Caffeine's `LoadingCache` in Java provides the same guarantee as part of read-through, as described in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). The guarantee is per process: a fleet of `P` processes still issues up to `P` rebuilds per expiry, one from each process that receives a read during the window. For a large fleet and a key that every process reads, `P` can be several hundred, which reduces a 10,000-query stampede to a 200-query one but does not eliminate it.
+
+Coalescing shares failure as well as success. If the single rebuild returns an error, every waiter receives that error; a transient database error that would have failed one request now fails all of them. If the rebuild hangs, every waiter hangs with it, for as long as the rebuild's own timeout allows, regardless of the waiters' deadlines. The first problem is usually acceptable and sometimes desirable, since retrying a failing query N times would make things worse. The second is not: waiters must have their own deadline (`DoChan` with a select on the caller's context, or a timed wait on the future), and the rebuild must have a timeout shorter than the callers' budget.
+
+:::danger[Coalesced results are shared objects]
+Every waiter receives a reference to the same result. If the result is a mutable object (a list, a map, a struct with pointers) and any caller modifies it, for example by filtering a list in place for the current user or appending a field, every other caller sees the modification and so does the cache if the same object was stored there. The symptom is data from one request appearing in another, intermittently, only under load, which is when coalescing actually merges calls. Return immutable values from coalesced loaders, or copy before mutating.
+:::
+
+### A Distributed Lock on the Fill
+
+To suppress duplicates across processes, the claim must live somewhere all processes see, and the cache itself is the natural place. In Redis, a miss is followed by `SET lock:K token NX PX 2000`: the command succeeds for exactly one caller because `NX` makes the set conditional on absence and Redis executes commands on one thread per shard. The winner rebuilds, writes the value, and deletes the lock; losers do one of three things. They can wait and re-read the cache after a short sleep, they can return the previous value if one is still available, or they can fail fast with a degraded response. The `PX` expiry is what makes the scheme survive a crashed winner: without it, a process that dies while holding the lock leaves the key unbuildable forever.
+
+The lock's correctness requirements are weaker than those of a lock protecting data, and that is what makes it practical. If two callers both believe they hold it, because the first one paused past the lock's expiry or because a Redis failover lost the lock key, the cost is one duplicate rebuild, not corrupted state. This is the efficiency-lock case in the debate summarized in [Redlock](/distributed-systems/en/coordination/distributed-locking/redlock/): a single Redis instance is adequate, and the machinery of [Fencing Tokens](/distributed-systems/en/coordination/distributed-locking/fencing-tokens/) is unnecessary for the lock itself. Fencing matters only if a late rebuild can overwrite a newer value, which is the stale-fill race and is solved by version-guarded fills, not by a better lock.
+
+Two parameters decide the lock's behavior. The lock TTL must exceed the 99th or 99.9th percentile of rebuild time under load, not the median, because a TTL shorter than a slow rebuild lets a second caller in exactly when the database is slowest, which is when a duplicate hurts most. The waiters' strategy decides where the load goes. Waiters that poll the cache every 10 ms move the herd from the database to the cache shard that owns the key, a problem examined in the failure section. Waiters that block on a notification (Redis pub/sub or a keyspace event for the key) avoid polling but add a subscription per waiting process.
+
+:::caution[Release the lock only if you still own it]
+A winner that finishes after its lock expired and then runs `DEL lock:K` deletes the lock held by the next winner, letting a third caller in, and under sustained slowness this repeats on every cycle. Store a random token as the lock value and release with a compare-and-delete script that deletes only if the stored token matches. The same rule applies to any lease-based lock, as covered in [Lease-Based Locking](/distributed-systems/en/coordination/distributed-locking/lease-based-locking/).
+:::
+
+### Leases: The Cache Issues the Claim
+
+Facebook's memcache design, described by Nishtala et al. at NSDI 2013, builds the claim into the cache protocol instead of layering a lock on top. A `get` that misses returns a lease, a 64-bit token bound to the key, to one client, which then rebuilds and sets the value presenting the token. The server hands out a token for a given key at most once every 10 seconds by default; other clients that miss within that period receive a special response telling them to wait briefly and retry, by which time the lease holder has usually filled the key. The same token, invalidated by any delete of the key, rejects late fills, which is the lease's role in invalidation described in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Client A
+    participant B as Client B
+    participant MC as Cache server
+    participant DB as Database
+    A->>MC: get K
+    MC-->>A: miss, lease token 41
+    B->>MC: get K
+    MC-->>B: miss, hot key, wait and retry
+    A->>DB: query K
+    DB-->>A: value v2
+    alt stale value retained after delete
+        B->>MC: get K, accept stale
+        MC-->>B: v1 marked stale
+    else no stale value
+        B->>MC: get K after short sleep
+        MC-->>B: wait and retry
+    end
+    A->>MC: set K v2 with token 41
+    MC-->>A: stored
+    B->>MC: get K
+    MC-->>B: hit v2
+```
+*A lease-based fill. Only client A may set K; client B either waits and retries or, if the application accepts it, reads the value retained from before the delete.*
+
+Steps 1 and 2 are the claim: the server, not the client, decides who rebuilds, so no separate lock round trip is needed. Steps 3 and 4 are the herd being turned away; the server spends one response per loser, but none of them reach the database. The `alt` block shows a second refinement from the same design: when a key is deleted, the server keeps the old value briefly in a structure of recently deleted items, and a client whose application can tolerate it may receive that value marked as stale instead of waiting. Step 9 succeeds only because no delete occurred since step 2; had one occurred, the server would reject the token and the client's value, which might predate the delete, would not be stored. The paper reports that leases reduced the peak database query rate for a workload susceptible to thundering herds from 17,000 to 1,300 queries per second.
+
+The lease design differs from a lock in the cache in three operationally important ways. The claim and the miss are one round trip instead of two. The server rate-limits claims per key in time, so a client that takes the lease and dies costs at most one lease period of waiting rather than one lock TTL, and the period is a server-wide setting rather than something each application chooses. And the server knows which waiters are waiting for which key, which is the prerequisite for serving them a stale value deliberately. Stock Memcached and Redis do not implement leases; teams that want them implement the token logic in a Lua script or a proxy.
+
+### What Duplicate Suppression Does and Does Not Guarantee
+
+Within its scope and within the lifetime of the claim, duplicate suppression guarantees at most one rebuild in flight per key. It does not guarantee exactly one rebuild per expiry: a crashed or stalled claimant lets a second one through after the claim expires, and two scopes (two processes without a shared lock, two CDN nodes) rebuild independently. It does not guarantee freshness: the value written by the winner is as fresh as the source was at the start of the rebuild, and if a write commits during the rebuild the cached value is already stale on arrival. And it does not bound waiter latency below the rebuild time: every waiter experiences the full rebuild, so a 200 ms rebuild adds up to 200 ms to every request that arrives during it. Removing that waiting is what the next family does.
+
+## Keeping Hot Keys Present: Stale Serving and Early Refresh
+
+The waiting in duplicate suppression exists only because the old value was discarded before the new one was ready. If the cache keeps serving the old value while one caller rebuilds, no request waits and no request misses. This requires two deadlines per entry instead of one, which is the soft TTL described in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/): a soft deadline after which the entry should be refreshed, and a hard deadline after which it must not be served.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Fresh: fill
+    Fresh --> StaleServable: soft deadline passes
+    StaleServable --> Refreshing: first read claims refresh
+    Refreshing --> Refreshing: other reads served stale value
+    Refreshing --> Fresh: refresh writes new value
+    Refreshing --> StaleServable: refresh fails, claim expires
+    StaleServable --> Expired: hard deadline passes
+    Refreshing --> Expired: hard deadline passes
+    Expired --> Refreshing: next read claims rebuild and others wait
+    Fresh --> [*]: delete or eviction
+```
+*Lifecycle of an entry with a soft and a hard deadline. Only the Expired state makes readers wait; the claim in Refreshing is the same lock or lease as in the previous section.*
+
+Stale serving does not replace duplicate suppression; it changes what the losers do. In `Refreshing`, one reader holds the claim and the rest receive the old value immediately. The failure transition matters as much as the success one: a refresh that fails returns the entry to `StaleServable`, the next reader claims a new refresh, and the old value keeps being served until the hard deadline. That is the intended behavior during a brief database outage, and also the mechanism by which a permanently broken refresh can hide behind a healthy hit ratio until the hard deadline expires everything at once. Only from `Expired` do readers wait, and with a hot key and a reasonable gap between the deadlines, `Expired` is reached only when refreshes have been failing for the whole gap.
+
+The staleness cost is easy to state. A value served during refresh is at most `soft TTL + delta` old in normal operation, and at most the hard TTL old when refreshes are failing. HTTP expresses the same two deadlines with `Cache-Control: max-age` for the soft one and `stale-while-revalidate` for the gap, plus `stale-if-error` for serving old content when the origin fails, as covered in [REST](/distributed-systems/en/communication/synchronous-protocols/rest/). Varnish calls the gap grace, with a default of 10 seconds, and runs the fetch asynchronously while the stale object is delivered.
+
+### Probabilistic Early Expiration
+
+Stale serving still needs a claim, and therefore a lock, lease, or proxy-level waiting list. Probabilistic early expiration removes the need for any coordination by making each reader decide independently, with a probability that rises as the deadline approaches, to refresh the entry before it expires. Vattani, Chierichetti, and Lowenstein analyzed this family in "Optimal Probabilistic Cache Stampede Prevention" (VLDB 2015) and proposed the algorithm usually called XFetch. Each entry stores, besides the value and its expiry time, the duration `delta` of the rebuild that produced it. On each read, the reader draws a uniform random number `u` in (0, 1) and refreshes if `now - delta * beta * ln(u) >= expiry`, where `beta` is a tuning constant whose default is 1.
+
+The expression has a simple reading. Because `ln(u)` is negative, `-delta * beta * ln(u)` is an exponentially distributed random variable with mean `beta * delta`, and the reader refreshes if that random look-ahead reaches past the expiry. A read at remaining time `t` therefore triggers a refresh with probability `exp(-t / (beta * delta))`. Far from expiry the probability is negligible; within a few multiples of the rebuild time it climbs toward one. The paper shows that, within its model, an exponential schedule of this kind is optimal for trading early refreshes against stampede risk. Two properties make it practical. The refresh horizon is measured in units of the entry's own rebuild time, so slow-to-build entries start refreshing earlier without per-key tuning. And the probability is per read, so the expected time of the first early refresh depends on the read rate: hot keys refresh early, while cold keys mostly expire normally, which is harmless because cold keys do not stampede.
+
+```text
+read(K):
+  value, delta, expiry = cache.get(K)            # delta stored with the value
+  if value != nil and now() - delta * BETA * ln(rand()) < expiry:
+      return value                                # common case: no refresh
+  if not cache.set(lock(K), token, NX, PX = LOCK_TTL):
+      return value if value != nil else wait_and_reread(K)   # someone else refreshes
+  start = now()
+  fresh = rebuild(K)
+  delta = now() - start
+  cache.set(K, (fresh, delta, now() + jitter(TTL)), PX = jitter(TTL) + HARD_GRACE)
+  release_if_owner(lock(K), token)                # compare-and-delete
+  return fresh
+```
+*XFetch combined with a lock and stale fallback: the probabilistic test decides when to refresh, the lock makes the refresh single, and the hard expiry in the cache sits beyond the logical expiry so the old value stays readable.*
+
+The snippet layers the three mechanisms deliberately. XFetch alone does not prevent duplicates: the readers that arrive during the rebuild still see the old expiry and may also trigger. Adding the `NX` lock converts the probabilistic trigger into a single refresh, and because the old value is still present, losers return it instead of waiting. The physical TTL in the cache is longer than the logical expiry so that the entry is still readable while it is being refreshed. The jitter on the TTL handles the multi-key case that XFetch does not address.
+
+```mermaid
+xychart-beta
+    title "Chance a refresh has started, by time left before expiry (delta 200 ms, beta 1)"
+    x-axis "Seconds before expiry" ["3", "2.5", "2", "1.5", "1", "0.75", "0.5", "0.25", "0"]
+    y-axis "Refresh started (%)" 0 --> 100
+    line [0.3, 3.7, 36.5, 99.6, 100, 100, 100, 100, 100]
+    line [0, 0, 0.1, 1.1, 12.6, 37.5, 80.6, 99.7, 100]
+    line [0, 0, 0, 0, 0.1, 0.5, 1.6, 5.6, 18.1]
+```
+*Probability that at least one reader has triggered an early refresh, computed from the XFetch rule for read rates of 50,000/s (leftmost curve), 100/s (middle), and 1/s (rightmost). Computed values, not measurements.*
+
+One rule serves the whole key space. The key read 50,000 times per second almost certainly starts its refresh between 1.5 and 2.5 seconds before expiry, roughly ten rebuild times early, which leaves ample room for a rebuild that runs several times slower than usual. The key read 100 times per second starts within the last second. The key read once per second usually just expires and is rebuilt by the next reader, a single miss that costs nothing because there is no herd behind it. No configuration distinguishes the three; the read rate does it.
+
+### Worked Example: One Hot Key, Five Designs
+
+Assume an illustrative hot key, a homepage aggregate read 50,000 times per second by a fleet of 200 application processes (250 reads per second each), with a 60-second TTL. Its rebuild is a database aggregate that takes 200 ms when the database is idle; the database can run about 50 such queries concurrently before their latency rises sharply. All numbers are illustrative.
+
+Without protection, the reads arriving during the 200 ms window number 50,000 times 0.2, or 10,000 queries, 200 times the database's comfortable concurrency. The 200 ms assumption does not survive this: with 10,000 concurrent aggregates, each takes far longer, the window widens, and the feedback loop above takes over. The design fails on the first expiry.
+
+With in-process coalescing only, each process sees 250 reads per second times 0.2 seconds, or 50 reads in the window, and collapses them into one query. The database receives 200 queries per expiry, four times its comfortable concurrency, which roughly quadruples rebuild time to around 800 ms (assuming throughput-bound queuing) and widens each process's window to 200 reads, still collapsed to one. The database survives with a latency spike once per minute, and every request during the spike waits up to 800 ms.
+
+With a distributed lock and polling waiters, one query runs. Every other request in the window waits, about 10,000 requests during a 200 ms rebuild, with an average added latency of about 100 ms. If each waiter polls the cache every 20 ms, the 10,000 waiters issue an average of about 5 extra reads each, 50,000 reads in 200 ms, a burst of 250,000 operations per second against the single cache shard that owns the key. That is at or beyond what a single Redis shard typically serves, so the herd has moved from the database to the cache. Combining the lock with in-process coalescing removes most of it: only the 200 processes poll, about 1,000 reads in the window, 5,000 per second.
+
+With stale serving and a lock, one query runs and no request waits. Every reader during the rebuild receives the previous value, at most 200 ms older than it would otherwise be. The cost is the extra space of keeping the physical TTL beyond the logical one and the operational duty of watching for failed refreshes.
+
+With XFetch plus a lock, as in the snippet, the refresh starts on average about `beta * delta * (ln(r * beta * delta) + 0.58)` before expiry, here `0.2 * (ln(10,000) + 0.58)`, about 2 seconds. The entry is refreshed every 58 seconds instead of every 60, a 3.4% increase in rebuild rate, and no reader ever sees a miss under normal conditions. Without the lock, the probabilistic trigger alone yields about 1.7 additional rebuilds per cycle at `beta = 1`: the cumulative hazard at the first trigger is exponentially distributed with mean 1, and the hazard accumulated over the following rebuild window is `e - 1` times that, independent of the read rate. About 2.7 queries per minute instead of 10,000 is often good enough to skip the lock entirely.
+
+Across a day at one expiry per minute, the unprotected design attempts 14.4 million duplicate queries for this key, coalescing alone about 288,000, and the lock or XFetch designs between 1,440 and about 3,900. What separates the last designs is not database load but who pays the rebuild latency: waiters in the lock design, nobody in the stale and early-refresh designs.
+
+## Production Implementations and Layered Defense
+
+The techniques compose, and production systems usually apply several at different layers. Each layer bounds the herd that reaches the next: a CDN collapses requests per edge node, a reverse proxy per instance, the application per process, the cache cluster per key globally, and a concurrency limit at the database caps whatever gets through.
+
+```mermaid
+flowchart TD
+    U["Clients"] --> CDN["CDN edge: request collapsing, stale-while-revalidate"]
+    CDN --> RP["Reverse proxy: cache lock, use stale while updating"]
+    RP --> APP["App process: singleflight per key"]
+    APP --> CL["Shared cache: NX lock or lease per key"]
+    CL --> LIM["DB access: concurrency limit and load shedding"]
+    LIM --> DB[("Database")]
+    APP -.->|"early refresh, XFetch"| CL
+```
+*Layers at which a herd can be collapsed. Each layer reduces the fan-in seen by the next; the limiter at the bottom is the backstop when every layer above is bypassed.*
+
+Read bottom up for sizing: the database tolerates a known number of concurrent rebuilds, and the layers above must reduce the worst-case herd to that number. Read top down during an incident: a herd that reaches the database has passed every layer above, and the question is which layer was bypassed, for example by an uncacheable response, a key-format change that made every process miss independently, or a lock whose TTL was shorter than the rebuild. The limiter is not optional: when the layers above fail, it turns overload into fast rejections instead of queueing, as covered in [Load Shedding](/distributed-systems/en/resilience/flow-control/load-shedding/).
+
+### HTTP Caches: Varnish, Fastly, and NGINX
+
+Varnish coalesces concurrent backend requests for the same object by default: the first miss fetches, and later requests for the same object join a waiting list until the fetch completes, explicitly to protect the backend from a thundering herd when a cached response expires. Two exceptions decide whether that protection holds. Passed requests are never coalesced. And when the backend returns a response that Varnish cannot cache, waiting requests cannot share it; Varnish then stores a hit-for-miss marker (the built-in VCL, Varnish Configuration Language, sets its TTL to two minutes) so that later requests for that object skip the waiting list and fetch concurrently instead of being serialized behind each other. Grace mode supplies the stale-serving half, with a 10-second default.
+
+Fastly, whose edge descends from Varnish, collapses cache misses by default and documents the serialization hazard directly: if the origin's response is uncacheable, it serves only the request that triggered the fetch, and the queued requests are sent to origin one after another, which can produce response times of several minutes. A hit-for-pass marker placed when VCL passes a cacheable response stops collapsing for that object, with a TTL of at least 2 minutes and at most 1 hour. The lesson for any collapsing layer is that it assumes the response will be shareable; an endpoint that sometimes returns `Cache-Control: private` or a `Set-Cookie` header turns a collapsing proxy into a serializing one.
+
+NGINX leaves collapsing off by default. `proxy_cache_lock on` lets only one request at a time populate a new cache element; others wait up to `proxy_cache_lock_timeout`, 5 seconds by default, after which (since 1.7.8) the request goes to the upstream and its response is not cached. `proxy_cache_lock_age` lets one more request through if the populating request has not finished within its period. Lock alone makes waiters wait on every refresh of an existing element as well, so it is normally paired with stale serving.
+
+```text
+proxy_cache_lock on;                      # one request populates a new element
+proxy_cache_lock_timeout 2s;              # waiters then go upstream, uncached
+proxy_cache_use_stale updating error timeout http_500 http_503;
+proxy_cache_background_update on;         # refresh expired element in a subrequest
+proxy_cache_valid 200 60s;
+```
+*An NGINX configuration (shown as text) that serves the stale element while one request refreshes it, and serves stale on upstream errors.*
+
+The `updating` parameter of `proxy_cache_use_stale` is the stale-serving half: while one request updates an expired element, others receive the old one. `proxy_cache_background_update` makes even the updating request return immediately with the stale element while a background subrequest refreshes it. The lock timeout is shortened from its default because a waiter that times out produces an uncached request to the upstream, which is the stampede itself, and it is better to discover that within 2 seconds than to hold connections for 5.
+
+### Application Libraries and Caches
+
+In application code, the choice is usually between a loading cache that already coalesces per key and a hand-built cache-aside path that does not. Caffeine and Guava loading caches compute a missing value once per key; Caffeine's `refreshAfterWrite` returns the old value and reloads asynchronously, which is stale-while-revalidate for an in-process cache. Go's `singleflight` adds coalescing to any function call. Neither Redis nor Memcached offers built-in fill coordination; the lock, the lease emulation, and XFetch all live in client code or server-side scripts, which is why the [Redis Cluster](/distributed-systems/en/data-management/distributed-caching/redis-cluster/) topology does not by itself change stampede behavior beyond deciding which shard owns the lock key.
+
+Facebook's memcache design adds two mechanisms beyond leases that target the cache-loss trigger. A gutter pool, about 1% of the memcached servers in a cluster, takes over the keys of a failed server with short-lived entries, so the failure of one cache server becomes a burst of gutter misses instead of a burst of database queries. A cold cluster is warmed by letting its clients fill misses from a warm cluster instead of the database; deletes to the cold cluster are issued with a two-second hold-off that rejects fills for that period, so a value fetched from the warm cluster before an update cannot be re-cached afterwards.
+
+### Comparing the Defenses
+
+| Defense | Duplicates per expiry | Waiter latency | Extra staleness | Coordination cost | When to prefer |
+|---|---|---|---|---|---|
+| None | `r * delta`, growing with load | Rebuild time, unbounded under overload | None | None | Cold keys, cheap rebuilds, `r * delta` well below 1 |
+| In-process coalescing | Up to number of processes | Full rebuild | None | A map per process | Always, as the cheapest first layer; enough for small fleets |
+| Lock or lease in shared cache | About 1 per claim lifetime | Full rebuild plus polling interval | None | One extra round trip; polling or notification | Data that must not be served stale; expensive rebuilds |
+| Stale serving with a claim | 1 | None while old value exists | Up to `delta`, up to hard TTL on failure | As lock, plus longer physical TTL | Hot keys that tolerate seconds of staleness; default for read-heavy APIs |
+| XFetch early refresh | About 2.7 at `beta = 1` without lock, 1 with | None in normal operation | Refresh margin of a few `delta` | `delta` stored per entry | Many hot keys of varying cost; when locks are unwanted |
+| TTL jitter | Spreads many keys; no effect on one key | None | Up to the jitter fraction of TTL | None | Bulk-filled key sets, warm-ups, deploys |
+| Proxy or CDN collapsing | 1 per edge node or proxy instance | Full rebuild unless paired with stale | As stale setting | Proxy configuration | HTTP endpoints with shareable responses |
+
+The waiter-latency and staleness columns are the decision in most designs: a hot key that tolerates a fraction of a second of extra staleness should not make readers wait for its rebuild, and one that cannot must accept the waiting and size the lock for it.
+
+:::tip[Store the rebuild time with the value]
+Recording how long each rebuild took, as XFetch requires, is worth doing even without XFetch. A histogram of `delta` per key prefix shows which keys can stampede (high read rate and high `delta`), feeds the lock TTL choice with real percentiles, and gives the first signal of a slowing database: rebuild times rise before hit ratios fall.
+:::
+
+## Failure Modes and Operations
+
+The defenses each introduce a component that can fail: a claim that is never released, a waiter that never gives up, a stale value that is never replaced. Most stampede incidents in mature systems are failures of a defense rather than its absence.
+
+### The Self-Sustaining Stampede
+
+Trigger: a hot key expires or is deleted while its rebuild is slower than usual, or the database is already near saturation. Symptoms: database concurrency and latency spike; application timeouts; the hit ratio for one key or prefix stays at zero while the cache cluster is healthy; the condition persists after the original trigger is gone. Detection: per-prefix miss rate alongside database active queries, rebuild-duration percentiles, and the rate of fills that complete (a stampede that never completes fills is self-sustaining). Mitigation: shed database load at a concurrency limiter, extend the hard TTL or pin the last good value if stale serving is available, and stop retries. Recovery: once one rebuild completes and is written, the key's hit ratio returns immediately; if no rebuild can complete under load, block traffic to the rebuild path until one can.
+
+```mermaid
+timeline
+    title Illustrative self-sustaining stampede on one hot key
+    T+0 s : Hot key expires, 50,000 reads/s begin missing
+          : No coalescing, each miss runs a 200 ms aggregate
+    T+1 s : Database at its concurrency limit, query latency 4 s
+          : Application timeout of 2 s expires, callers retry
+    T+5 s : No query finishes within the timeout
+          : No fill reaches the cache, hit ratio stays at zero
+    T+60 s : Database CPU saturated, other endpoints time out
+    T+4 min : Operators shed traffic at the database limiter
+            : One rebuild completes and is written
+    T+4 min 1 s : Hit ratio for the key returns to 100%
+```
+*A hypothetical timeline showing how timeouts shorter than the overloaded rebuild prevent any fill from completing; not a real incident.*
+
+The decisive moment is T+5 s: once query latency exceeds the application timeout, every rebuild is abandoned, no value is ever written, and the herd is regenerated by every subsequent read. Recovery is instantaneous once a single rebuild completes, which is why shedding load, counter-intuitively, restores service faster than any amount of added capacity on the read path. A public example of this shape is Facebook's outage of September 23, 2010, described by Robert Johnson: an automated system that replaced invalid configuration values in the cache with values from the database treated a newly invalid persistent value as a cache problem, every client queried the database cluster to fix it, the cluster was overwhelmed with hundreds of thousands of queries per second, and clients that received database errors interpreted them as invalid values and deleted the cache key, feeding the loop. The site was taken offline for about two and a half hours to stop the traffic so that the databases could recover.
+
+### Lock Holder Stalls and Short Lock TTLs
+
+Trigger: the process holding a fill lock pauses (garbage collection, a slow query, a network partition) beyond the lock TTL, or the lock TTL is set from median rebuild time. Symptoms: periodic doubled or tripled rebuilds for the same key; with polling waiters, latency spikes equal to the lock TTL when a holder crashes; with blind `DEL` release, locks repeatedly deleted by their predecessors. Detection: count rebuilds per key per expiry cycle (should be 1); log lock acquisitions with token and duration and alert on rebuilds longer than the lock TTL. Mitigation: set the lock TTL above the high percentile of rebuild time under load, release with compare-and-delete, and give waiters a deadline after which they serve stale or fail fast rather than waiting for a crashed holder. Recovery is automatic at lock expiry; the operational fix is the TTL.
+
+### Waiter Polling Storms on the Cache Shard
+
+Trigger: a lock design whose losers poll the cache in a tight loop, on a key whose read rate is high. Symptoms: CPU and network on the single cache shard that owns the key spike during each rebuild; other keys on that shard see latency; the database is calm. Detection: per-shard operations per second against per-key read rate; a commands-per-second graph that pulses once per TTL of the hot key. Mitigation: coalesce in process first so that only one waiter per process polls, back off the polling interval, serve stale instead of waiting, or notify waiters instead of polling. This failure is the stampede moved one layer up, and it is also the reason hot keys benefit from a short-TTL local copy, as discussed in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/).
+
+### Serialized Waiting Lists on Uncacheable Responses
+
+Trigger: a hot URL behind a collapsing proxy or CDN returns an uncacheable response, the case described for Fastly above. Symptoms: response times for that URL rise to seconds or minutes while origin load stays low, with one backend request at a time. Detection: per-URL time-to-first-byte at the edge against origin concurrency; the proxy's waiting-list or busy-object counters. Mitigation: make the response cacheable or mark the URL pass so requests go concurrently, and make sure error responses for hot URLs are cacheable for a short period.
+
+### Stale Values Masking a Broken Refresh
+
+Trigger: refreshes fail continuously (a schema change broke the loader, a credential expired, a dependency was removed), and stale serving keeps returning the old value. Symptoms: none visible to users until the hard TTL passes, then a sudden wave of misses for every affected key at once, all failing, with the cache behaving as if it had been flushed. Detection: refresh error rate and the age of served values (time since the value was built), not only hit ratio; an alert on the maximum served age per prefix catches this hours before the hard deadline. Mitigation: alert on refresh failures directly, keep the hard TTL long enough to repair the loader but short enough to bound staleness, and on hard expiry of a key whose refresh is failing, prefer extending the stale value over rebuilding synchronously if the data's semantics allow it.
+
+:::note[Stampede, penetration, and hot keys are three different problems]
+A stampede is many duplicate rebuilds of one key that exists in the source. Cache penetration is reads of keys that do not exist, which always miss and are solved by negative caching and Bloom filters, as covered in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). A hot key is one whose read rate exceeds what its cache shard can serve even when every read hits. A single key can suffer all three, and each needs its own remedy.
+:::
+
+### Failure Signatures at a Glance
+
+| Failure | Trigger | Symptom | Detection | Mitigation |
+|---|---|---|---|---|
+| Self-sustaining stampede | Expiry or delete of a hot key near DB saturation | Zero hit ratio on a healthy cache, DB saturated | Per-prefix miss rate, completed fills, rebuild time | Limiter and shedding, stale serving, stop retries |
+| Lock holder stall | Pause beyond lock TTL; TTL from median | Duplicate rebuilds; latency spikes of one lock TTL | Rebuilds per key per cycle, lock duration logs | High-percentile TTL, compare-and-delete, waiter deadlines |
+| Polling storm | Lock losers polling a hot key | One cache shard pulses each rebuild | Per-shard ops vs. per-key reads | In-process coalescing, backoff, serve stale |
+| Serialized waiting list | Uncacheable response behind collapsing proxy | Seconds-to-minutes latency, low origin load | Edge time to first byte vs. origin concurrency | Pass the URL or make responses cacheable |
+| Masked refresh failure | Loader broken, stale serving hides it | Mass miss at hard deadline | Refresh error rate, max served age | Alert on refresh errors and age |
+| Synchronized expiry | Bulk fill with equal TTL | Miss wave one TTL after warm-up or deploy | Miss rate periodicity matching TTL | Per-fill jitter of at least `N / B` seconds |
+
+## Choosing a Defense
+
+Apply in-process coalescing and per-fill TTL jitter everywhere a cache sits in front of an expensive source. Both are local, cost almost nothing, and address different triggers: coalescing bounds a herd to the number of processes, and jitter keeps keys filled together from expiring together. Neither has a failure mode worse than the problem it solves, as long as coalesced loaders return immutable values and waiters keep their own deadlines.
+
+Add stale serving with a single refresher when a key's `r * delta` exceeds a handful and the data tolerates being as old as the rebuild time, which covers most read-heavy API responses, catalog pages, configuration, and aggregates. Pair it with an alert on served age. Use XFetch instead of, or in addition to, a lock when there are many hot keys with different rebuild costs and you want the refresh horizon to adapt to each key's cost and popularity without configuration; store `delta` with every value.
+
+Use a lock or lease that makes readers wait only when serving stale data is not acceptable and the rebuild is expensive: balances, permissions after a revocation, inventory that drives commitments. Size the lock TTL from rebuild-time percentiles under load, release with compare-and-delete, and coalesce in process so that only one waiter per process polls. Do not use a fill lock as a correctness mechanism: it may admit two rebuilders, and if a late rebuild must not overwrite a newer value, that needs version-guarded fills.
+
+Do not add any of this to keys whose read rate times rebuild time is far below one; the extra round trip of a lock costs more than the duplicates it prevents. Do not rely on proxy or CDN collapsing for responses that can be uncacheable, since it turns into serialization. Do not raise TTLs to make stampedes rarer as the main defense: a longer TTL reduces how often the herd forms but not how large it is, and it lengthens staleness everywhere. And do not treat a cache layer as protection for a database sized only for the hit-ratio steady state; whatever combination of defenses is chosen, a concurrency limit in front of the database is the layer that keeps a bypassed defense from becoming an outage, as analyzed in [Cascading Failures](/distributed-systems/en/foundations/system-models/cascading-failure/).
+
+## Further Reading
+
+- Andrea Vattani, Flavio Chierichetti, Keegan Lowenstein, *Optimal Probabilistic Cache Stampede Prevention*, Proceedings of the VLDB Endowment 8(8), 2015.
+- Rajesh Nishtala et al., *Scaling Memcache at Facebook*, USENIX NSDI, 2013.
+- Robert Johnson, *More Details on Today's Outage*, Facebook Engineering, 2010.
+- Varnish Cache project, *Achieving a High Hitrate* (Users Guide: request coalescing, hit-for-miss, hit-for-pass, grace).
+- Fastly, *Request Collapsing*, Fastly Documentation.
+- NGINX, *Module ngx_http_proxy_module* (`proxy_cache_lock`, `proxy_cache_use_stale`, `proxy_cache_background_update`).

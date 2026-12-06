@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 88 / 346 done.
+Progress: 89 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -98,7 +98,7 @@ Progress: 88 / 346 done.
 | 086 | done | topic | deep | `data-management/distributed-caching/cache-strategies` | Cache Strategies: Cache-Aside, Read-Through, Write-Through, Write-Behind | 2026-12-03, 6241 words |
 | 087 | done | topic | deep | `data-management/distributed-caching/cache-invalidation` | Cache Invalidation: TTL, Event-Based, and Versioned Keys | 2026-12-04, 6936 words |
 | 088 | done | topic | deep | `data-management/distributed-caching/redis-cluster` | Redis Cluster Architecture: Sharding, Replication, Sentinel | 2026-12-05, 6645 words |
-| 089 | todo | topic | - | `data-management/distributed-caching/cache-stampede` | Cache Stampede and Thundering Herd: Prevention Techniques |  |
+| 089 | done | topic | deep | `data-management/distributed-caching/cache-stampede` | Cache Stampede and Thundering Herd: Prevention Techniques | 2026-12-06, 6805 words |
 | 090 | todo | topic | - | `data-management/distributed-caching/distributed-vs-local` | Distributed vs. Local Cache: Consistency Trade-offs |  |
 | 091 | todo | topic | - | `data-management/distributed-caching/memcached-vs-redis` | Memcached vs. Redis: Architectural Comparison |  |
 | 092 | todo | chapter-overview | - | `data-management/distributed-caching` | Distributed Caching |  |
