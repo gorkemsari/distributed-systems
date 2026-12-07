@@ -1,5 +1,328 @@
 ---
 title: "Distributed vs. Local Cache: Consistency Trade-offs"
-sidebar:
-  order: 5
+description: How copy count and placement set staleness, hit ratio, memory, and remote load for in-process, shared remote, two-tier, and peer-sharded caches.
+lastUpdated: 2026-12-07
 ---
+
+A local cache lives inside the application process: a hash table in the same address space as the code that reads it, private to one instance. A distributed cache is a separate tier reached over the network, such as a Redis or Memcached cluster, shared by every instance of every service that connects to it. A two-tier design puts a small local cache (L1) in front of a shared one (L2). The variable that separates them is not speed but the number of independent cached copies of each key. A shared cache holds one authoritative cached copy per key, plus that copy's replicas. A fleet of 40 instances with local caches holds up to 40 copies of a key, each filled at a different moment, each expiring on its own clock, and each needing its own invalidation.
+
+The core trade-off follows from that count. A local lookup is a hash probe measured in nanoseconds, with no network round trip, no serialization, and no dependency on another tier being up; it also removes a hot key's load from the shared tier entirely. The price is consistency and efficiency: the copies can disagree with the source and with one another, so two requests from the same user routed to different instances can observe a value go backward; every write must reach every copy or be bounded by a TTL (time to live); each instance sees only its share of the traffic, so its hit ratio falls as the fleet grows; the working set is stored once per process; and every restart begins empty. A shared cache inverts each of these: one copy to invalidate and one hit ratio for the whole fleet, paid for with a network hop on every read and a tier whose failure every instance shares.
+
+This page covers how the placements differ in mechanism, which consistency properties each keeps and loses, how to size a local tier quantitatively, how real systems draw the line, and how local copies fail. Which copy is written first on an update is covered in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). The invalidation protocols themselves, including Redis server-assisted client-side caching and Hazelcast near-cache reconciliation, belong to [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/), and the herd that follows a cold start belongs to [Cache Stampede and Thundering Herd](/distributed-systems/en/data-management/distributed-caching/cache-stampede/).
+
+## Where the Copies Live: Four Placements and Their Read Paths
+
+The placements differ in where a read stops, what the read costs, and how many copies of one key can exist at once.
+
+```mermaid
+flowchart LR
+    subgraph LOC["Local only"]
+        A1["Instance 1 + L1"] --> DB1[("Database")]
+        A2["Instance N + L1"] --> DB1
+    end
+    subgraph SH["Shared remote"]
+        B1["Instance 1"] --> R[("Cache cluster")]
+        B2["Instance N"] --> R
+        R --> DB2[("Database")]
+    end
+    subgraph TT["Two-tier"]
+        C1["Instance 1 + small L1"] --> R2[("Cache cluster L2")]
+        C2["Instance N + small L1"] --> R2
+        R2 --> DB3[("Database")]
+    end
+    subgraph PS["Peer-sharded"]
+        D1["Instance 1 owns keys A-M"] <--> D2["Instance N owns keys N-Z"]
+        D1 & D2 --> DB4[("Database")]
+    end
+```
+*Four placements. Copies per key: up to N for local only, one for shared remote, up to N plus one for two-tier, one (plus mirrored hot keys) for peer-sharded.*
+
+In the local-only placement each instance fills its own cache from the source, so the source sees misses from every instance separately. In the shared placement the cache cluster absorbs all instances' misses into one copy per key, and the source sees one fill per key per expiry. The two-tier placement keeps both: L1 misses go to L2, and only L2 misses reach the source, so the number of copies is high but the source load stays that of a shared cache. The peer-sharded placement, used by groupcache and by Infinispan's distributed mode, has no separate cache tier: the application processes themselves form the cache, each owning a slice of the keyspace by consistent hashing, so a key has one home and a read for a key owned elsewhere is a network call to a peer. It combines a shared cache's single copy with a local cache's deployment model, and inherits the membership and rebalancing problems of any partitioned store, covered in [Consistent Hashing](/distributed-systems/en/data-management/data-partitioning/consistent-hashing/).
+
+### What a Lookup Costs in Each Placement
+
+A local hit on an on-heap cache returns a reference to an object already in the process's memory. Nothing is copied or decoded, which is why it is fast, and also why a caller that mutates the returned object mutates the cached copy, a failure covered below. Ehcache states the distinction directly: its on-heap tier stores mappings by reference by default, and every other tier (off-heap, disk, clustered) stores a byte representation that must be serialized on put and deserialized on get.
+
+A remote hit costs a network round trip, request and response serialization, a connection from a pool, and the cache server's own queueing. Inside one availability zone this is typically a few hundred microseconds when nothing is congested (an order of magnitude, not a benchmark), and it is paid per lookup. A request that renders a page from 30 cached fragments with sequential lookups pays 30 round trips unless the client pipelines or batches them; with local hits the same page pays essentially nothing for those lookups. Remote latency also has a tail: a cache shard that pauses or a connection pool that saturates turns into p99 latency for every instance at once, whereas local caches fail independently.
+
+Local caching moves cost into the heap. A large on-heap cache is a large population of long-lived objects that a tracing garbage collector must account for, and churn in that population (entries evicted and replaced) produces exactly the old-generation garbage that makes collections expensive. Off-heap stores (Ehcache's off-heap tier, or Hazelcast's `NATIVE` format in its Enterprise edition) take the bytes out of the collector's view and reintroduce serialization on every access. A local cache must therefore be sized in bytes against the process's memory limit, not in entries.
+
+The memory cost multiplies by the instance count. A 2 GB hot set cached locally in 40 instances consumes 80 GB of application memory; held in a shared cluster with one replica per shard, it consumes 4 GB.
+
+:::note[One idea, many names]
+Near cache (Hazelcast, Apache Ignite), L1 cache (Infinispan, and the generic L1/L2 terminology), client-side caching (Redis), and in-process or local cache all name the same placement: a copy held inside the process that reads it. What distinguishes products is not the name but how the copy is filled, how it learns of writes, and what bound applies when it does not.
+:::
+
+## The Consistency Model of N Independent Copies
+
+The consistency difference between the placements is the difference between one replicated copy and N unsynchronized ones.
+
+### What a Shared Cache Keeps and a Local Cache Loses
+
+With a shared cache, all instances read the same copy of a key at a given moment, assuming reads go to the shard's primary rather than a lagging replica. A delete is one operation on one copy, and once it completes no instance can read the old value from the cache. If the cache's fills are guarded against the stale-fill race (see [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/)), a user who reads version 8 through instance A and then reads through instance B cannot get version 7 from the cache. The shared cache is not linearizable with the database, but it is a single point of agreement among the readers.
+
+With local caches, each copy has its own history. Instance `i` filled key K at time `t_i` with version `v_i`, and holds it until its local TTL expires, its eviction policy removes it, or an invalidation arrives. Three properties survive this. Convergence holds if every copy has a TTL: when writes stop, every copy eventually expires and refills with the current version. Bounded staleness holds per copy, with the bound equal to the local TTL plus whatever age the value already had when it was filled. Per-instance monotonicity holds if fills are guarded within the instance. Nothing else is guaranteed: not agreement between instances, not monotonic reads across requests that land on different instances, and not read-your-writes for a user whose write was handled by a different instance from their next read. These are session guarantees in the sense of [Causal Consistency and Session Guarantees](/distributed-systems/en/data-management/consistency-models/causal-consistency-session-guarantees/), and local caches break them for the same structural reason replicas do: a client's requests visit copies that have seen different prefixes of the write history.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant A as Instance A with L1
+    participant B as Instance B with L1
+    participant S as Shared tier and DB
+    Note over B: B cached price v1 at t=0, local TTL 30 s
+    U->>A: update price to v2
+    A->>S: commit v2, delete shared copy
+    A->>A: drop own L1 entry
+    A-->>U: ok
+    U->>B: read price
+    B-->>U: v1 from L1, write not seen
+    U->>A: read price
+    A->>S: L1 miss, fetch v2
+    A-->>U: v2
+    U->>B: read price again
+    B-->>U: v1 again until t=30 s
+```
+*A write through instance A, followed by reads spread across A and B by a round-robin load balancer. Nothing is lost; the copies simply disagree.*
+
+Steps 2 to 5 are a correct write: the database commits, the shared copy is deleted, and instance A even removes its own local copy, so A gives its writer read-your-writes. Step 7 is where the local placement shows: B never heard about the write and serves v1. Steps 8 to 11 make it worse than plain staleness. The user sees v2, then v1 again, so the value moves backward in time. To a user this is not "slightly stale data" but a bug: a price that changes back, a setting that reverts, an item that reappears in a cart. Every component is behaving as configured, and no log line records anything unusual. The only thing that ends the disagreement in this diagram is B's TTL.
+
+### Staleness Compounds Across Tiers
+
+In a two-tier design, L1 fills from L2, and L2's copy may itself be stale. If L2's copy of a key can lag the source by up to `D2` (its invalidation delay, or its TTL when an invalidation is lost), and L1 holds a copy for up to `T1`, then an L1 copy can lag the source by up to `T1 + D2`. The bounds add, because an L1 fill can happen at the last instant before L2 is corrected and then live for its full TTL. For example, with L2 normally invalidated within 2 seconds by an event pipeline but holding a 10-minute TTL as its backstop, and L1 holding a 30-second TTL with no invalidation of its own, the usual staleness of an L1 read is at most 32 seconds, and after a lost L2 invalidation it is up to 630 seconds. The L1 TTL is not the staleness bound of the system; it is the increment L1 adds to the bound beneath it.
+
+The order of invalidation across tiers matters for the same reason. If a write broadcasts "drop K" to the L1s before it deletes K from L2, any instance that reads K in between misses L1, finds the old value still in L2, and refills L1 with it. The broadcast has been consumed and will not come again, so that L1 copy lives for its full TTL. Invalidation has to proceed from the tier closest to the source outward: commit in the database, then delete in L2, then broadcast to L1s.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Writer
+    participant L as Instance L1
+    participant R as Reader on same instance
+    participant C as Shared L2
+    participant D as Database
+    W->>D: commit v2
+    W->>L: broadcast drop K
+    L->>L: K removed
+    R->>L: read K, miss
+    L->>C: get K
+    C-->>L: v1, L2 not yet deleted
+    L->>L: install v1 with full L1 TTL
+    W->>C: delete K
+    Note over L,C: L2 is now correct, L1 holds v1 with no invalidation pending
+```
+*Invalidating the outer tier before the inner one lets an L1 refill from a still-stale L2 and outlive the invalidation that was meant to remove it.*
+
+The window between steps 2 and 8 is short, often a millisecond, but on a hot key read thousands of times per second across the fleet some instance will almost always read inside it. Even with the correct order, an L1 fill that read L2 before the delete and installs after the broadcast reproduces the stale-fill race one tier up. The guards that close it (a fill marker removed by the invalidation, or a version comparison on install) are the same ones described for Redis client-side caching on the [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) page, applied at the L1/L2 boundary.
+
+### Restoring Session Guarantees Without Shared State
+
+When local copies are kept for latency but users must not see values go backward, four techniques recover some of the lost guarantees, each with a specific reach.
+
+Affinity routing sends all requests for a key, or all requests of a session, to the same instance, typically by consistent hashing at the load balancer (see [Load Balancing Algorithms](/distributed-systems/en/communication/load-balancing/algorithms/)). Within a session, reads then visit one copy and the flip-flop disappears, provided the writing request also landed on that instance. Affinity breaks whenever the instance set changes, during deploys, autoscaling, and failures, so it reduces anomalies rather than excluding them.
+
+A writer-local update keeps read-your-writes on the instance that handled the write: the instance drops or replaces its own L1 entry as part of the write, which is what Hazelcast's near-cache `local-update-policy` does (`INVALIDATE` by default, or `CACHE_ON_UPDATE`); Hazelcast documents both as giving read-your-writes for local changes. It does nothing for other instances.
+
+A version token carried by the client (in a cookie or response header) records the newest version the client has seen for a key or for its session. An instance whose L1 copy is older than the token bypasses L1 and reads L2 or the source. This turns the session guarantee into a comparison and works across any instance, at the cost of plumbing versions through the API.
+
+A bypass window skips L1 for data the user wrote within the last `T1` seconds, a cruder form of the token that needs only a timestamp.
+
+None of these makes two different users agree with each other; that requires either one copy or invalidation that reaches every copy before the write is acknowledged, which no production local cache attempts.
+
+## Sizing a Local Tier: Dilution, Memory, and Write Amplification
+
+Whether a key belongs in a local cache is a quantitative question, and three effects that do not exist in a shared cache dominate the answer.
+
+### Each Instance Sees One N-th of the Traffic
+
+Consider one key read at rate `lambda` across the fleet, cached with TTL `T` and no invalidation, and use the renewal model from [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/): after each fill, the copy serves hits for `T` seconds, then the next read misses. A single cache seeing all reads has a hit ratio of `lambda * T / (1 + lambda * T)`. Behind a load balancer that spreads requests evenly over `N` instances, each local cache sees `lambda / N`, so its hit ratio is `lambda * T / (N + lambda * T)`, and the lower tier receives `N * lambda / (N + lambda * T)` fills per second for that key instead of `lambda / (1 + lambda * T)`.
+
+Two regimes follow. For a hot key, `lambda * T` is much larger than `N`, the hit ratio stays near one, and the miss rate approaches `N / T`: each instance refills once per TTL, so local caching multiplies the hot key's load on the lower tier by roughly `N` compared with one shared copy, but that load is tiny either way. For a cold key, `lambda * T` is much smaller than `N`, the hit ratio collapses to about `lambda * T / N`, and the local cache is memory spent on entries that expire before any second read arrives.
+
+```mermaid
+xychart-beta
+    title "Local hit ratio vs. instance count, T = 10 s (computed)"
+    x-axis "Instances N" [1, 2, 5, 10, 20, 50, 100, 200]
+    y-axis "Hit ratio, percent" 0 --> 100
+    line [99.95, 99.9, 99.75, 99.5, 99.0, 97.56, 95.24, 90.91]
+    line [95.24, 90.91, 80.0, 66.67, 50.0, 28.57, 16.67, 9.09]
+    line [66.67, 50.0, 28.57, 16.67, 9.09, 3.85, 1.96, 0.99]
+```
+*Hit ratio of a per-instance cache for three keys read fleet-wide at 200 (top), 2 (middle), and 0.2 (bottom) reads per second, computed from the renewal model with uniform load balancing and no invalidation.*
+
+The middle curve is where intuition fails. A key read twice per second is "warm" by any normal standard, and a shared cache with a 10-second TTL serves 95% of its reads. Spread over 20 instances it drops to 50%, and at 100 instances to 17%. Scaling the fleet out, which is supposed to add capacity, silently converts warm keys from hits into misses, raising load on the shared tier or database exactly when traffic is growing. Only keys whose per-instance read count within one TTL, `lambda * T / N`, stays well above one benefit from a local copy. That is the formal content of the common advice that local caches suit a small, hot set.
+
+### Worked Example: A Catalog Service on 40 Instances
+
+Assume a catalog service on 40 instances serving 60,000 product reads per second, values averaging 2 KB, and a shared Redis tier with a 10-minute TTL that is also invalidated on writes. Assume the traffic splits into three classes: 1,000 hot products carry 50% of reads (30 reads per second each), 100,000 warm products carry 40% (0.24 per second each), and a tail of 10 million products carries 10% (0.0006 per second each). Assume a local TTL of 30 seconds, no local invalidation, and a remote lookup of about 0.3 ms. All numbers are illustrative.
+
+With local caches and no shared tier, each instance sees 1/40 of each key's traffic. Hot keys have `lambda * T = 900` against `N = 40`, a 95.7% hit ratio, and about 1.28 misses per second per key, 1,277 per second for the class. Warm keys have `lambda * T = 7.2`, a 15.3% hit ratio, and 20,300 misses per second. Tail keys almost never hit and send all 6,000 reads per second through. The database receives about 27,600 reads per second, 46% of all traffic, while 40 caches each hold whatever they managed to keep.
+
+With only the shared tier, the same model with `N = 1` and `T = 600` gives 1.7 misses per second for the hot class, 166 for the warm class, and 4,410 for the tail, about 4,580 per second or 7.6% of traffic. The database load is six times lower than with local caches alone, because one copy per key collects every instance's reads into a single hit ratio. In exchange, all 60,000 reads per second cross the network to Redis.
+
+With two tiers and L1 enabled only for the hot class, L1 serves about 28,700 reads per second locally and sends 1,277 per second to L2; the warm and tail classes go straight to L2. Redis receives about 31,300 reads per second instead of 60,000, 48% of reads skip the 0.3 ms round trip, and the database still sees about 4,580 per second because L2 absorbs the L1 misses. The L1 costs 1,000 times 2 KB, about 2 MB per instance and 80 MB across the fleet. Enabling L1 for the warm class as well would add about 200 MB per instance, 8 GB across the fleet, to serve 15% of the warm class's reads locally, about 6% of total traffic: the dilution curve made concrete.
+
+The staleness bound for hot products in the two-tier design is the L1 TTL plus the L2 bound: 30 seconds plus the invalidation delay normally, and 30 seconds plus 10 minutes after a lost L2 invalidation. If the product team requires that price changes be visible everywhere within 5 seconds, the 30-second L1 TTL is not acceptable as the only mechanism, and L1 needs either a push invalidation path or a much shorter TTL. With a 5-second TTL, the hot-class hit ratio is `150 / 190`, about 79%, and L1 still removes about 40% of Redis traffic.
+
+Fleet growth erodes the result. At 200 instances with the 30-second TTL, the hot-class hit ratio is `900 / 1,100`, about 82%, and L1 misses to Redis rise from 1,277 to about 5,450 per second. The local tier's value is a function of fleet size, and capacity planning that assumes a fixed L1 hit ratio will be wrong after the next scale-out.
+
+### Writes Multiply by the Number of Copies
+
+Every write to a locally cached key has to reach up to `N` copies, by message or by expiry. With push invalidation, a key written at rate `w` and cached in `N` instances generates `w * N` invalidation messages per second, and each invalidation is followed by one refill miss per instance that reads the key again. The local copy pays for itself only if each instance reads the key several times between writes, that is, if `lambda / (N * w)` is well above one. In the example above, a hot product read 30 times per second fleet-wide but repriced once per second gives each of the 40 instances 0.75 reads per write: local caching that key costs 40 messages and up to 40 refills per second to save fewer than 30 remote reads. Write-heavy keys belong in the shared tier only. The overload that results from ignoring this, invalidation fan-out from write-hot keys, is analyzed on the [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) page; the sizing rule here decides which keys are exposed to it in the first place.
+
+:::tip[Track hit ratio per instance and per key class]
+A fleet-wide L1 hit ratio averages hot keys at 99% with warm keys at 20% and hides the trend as the fleet grows. Export L1 hits and misses per instance and per key prefix, plot them against instance count, and alert when a prefix's L1 hit ratio falls below the level that justifies its memory. The dilution effect shows up there weeks before it shows up as load on the shared tier.
+:::
+
+## How Real Systems Draw the Line
+
+Production caches differ less in data structures than in where they put the copies and how much consistency they promise for them.
+
+| Placement | Copies per key | Read cost | Cross-instance consistency | Memory | Behavior when the shared tier fails | When to prefer |
+|---|---|---|---|---|---|---|
+| Local only, TTL | Up to N | Nanoseconds, by reference | None; bounded by local TTL | Hot set times N | Unaffected; no shared tier | Immutable or slowly changing reference data, small hot set, small fleet |
+| Shared remote | One plus replicas | Network round trip plus serialization | Single copy; monotonic across instances with guarded fills | Working set times replication factor | All instances miss at once | Large keyspace, large fleet, user-visible consistency across requests |
+| Two-tier, L1 by TTL only | Up to N plus one | L1 hit local, miss remote | Bounded by `T1 + D2` | Small L1 times N plus shared tier | L1 masks the outage for up to `T1` | Hot keys that overload a shard, latency-critical reads tolerating seconds of staleness |
+| Two-tier, L1 with push invalidation | Up to N plus one | As above | Milliseconds typically, `T1 + D2` on lost messages | As above plus tracking state | As above; invalidation channel loss forces L1 flush | Hot, rarely written keys needing tighter freshness |
+| Peer-sharded in-process | One plus mirrored hot keys | Local if owned, peer call otherwise | Single owner per key; mirrors behave like L1 | Working set spread across instances | No separate tier; instance loss moves keys | Immutable data, no cache cluster to operate, stable membership |
+| Replicated in-process | N, kept in sync by the cluster | Local | Replication-protocol dependent | Full set times N | Not applicable | Small, read-mostly data needed on every instance |
+
+### In-Process Libraries: Caffeine, Guava, Ehcache
+
+Caffeine, the standard on-heap cache for the JVM, is local only. It stores object references in a concurrent hash table, bounds size by entry count or by a caller-supplied weight, and chooses victims with W-TinyLFU, an admission policy that keeps a compact frequency sketch so that a burst of one-time keys cannot flush entries with long-term popularity. That matters specifically for local caches: their small capacity makes scan resistance worth more than in a large shared tier. Expiry is per entry (`expireAfterWrite`, `expireAfterAccess`), and `refreshAfterWrite` reloads an entry asynchronously on access after a delay while still serving the old value. Caffeine has no notion of other instances; any cross-instance invalidation is application code.
+
+```java
+LoadingCache<String, Product> l1 = Caffeine.newBuilder()
+    .maximumWeight(64L * 1024 * 1024)              // bound in bytes, not entries
+    .weigher((String k, Product p) -> p.approxBytes())
+    .expireAfterWrite(Duration.ofSeconds(5))        // hard per-copy staleness bound
+    .refreshAfterWrite(Duration.ofSeconds(3))       // reload on access, serve old value meanwhile
+    .recordStats()                                  // export hit/miss per cache, per instance
+    .build(key -> l2.get(key));                     // fills come from the shared tier, not the DB
+```
+
+The snippet encodes the decisions of this page in five lines: a byte bound sized against the heap, a hard TTL that is the L1 term of the staleness sum, an asynchronous refresh so hot keys never expire under load, statistics for the per-instance hit-ratio tracking described above, and a loader that reads L2 rather than the database so that the source sees shared-tier miss rates instead of N-fold local ones.
+
+Ehcache 3 organizes a single cache as tiers inside and outside the process: heap, off-heap, disk, and a clustered tier backed by a Terracotta server. The heap tier is mandatory in multi-tier configurations, the tiers are sized as a pyramid (heap smaller than off-heap, off-heap smaller than disk), and the lowest tier is authoritative: a put goes there and invalidates the higher tiers, and a get promotes a value upward. The clustered tier makes Ehcache a two-tier cache in this page's sense, and the heap tier above it is an L1 whose copies are per process.
+
+### Near Caches and L1s in Data Grids
+
+Hazelcast's near cache is an L1 attached to a cluster data structure, on clients or on members. Its documentation is explicit that a near cache "breaks the strong consistency guarantees; you might be reading stale data." It defaults to `invalidate-on-change: true`, so cluster members push invalidations to near caches holding a changed key, and backs that up with the reconciliation of lost invalidations described in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/). Its default `in-memory-format` is `BINARY`, so each local hit deserializes unless `OBJECT` is chosen. Its default `time-to-live-seconds` is 0, meaning entries never expire by age.
+
+```yaml
+hazelcast-client:
+  near-cache:
+    product-prices:
+      invalidate-on-change: true   # default; pushes invalidations from members
+      time-to-live-seconds: 30     # default 0 = no expiry; set a backstop explicitly
+      in-memory-format: BINARY     # default; OBJECT skips deserialization per hit
+      eviction:
+        eviction-policy: LFU
+        max-size-policy: ENTRY_COUNT
+        size: 50000
+```
+
+:::caution[A near cache without a TTL relies entirely on invalidation delivery]
+With `time-to-live-seconds` left at its default of 0, a near-cache entry that misses its invalidation stays stale until reconciliation detects the loss or eviction happens to remove it. Microsoft's HybridCache for .NET shows the opposite gap: its documentation states that removing an entry by key or tag affects the current server and the secondary store, but "the in-memory cache in other servers isn't affected," so each server's local copy is bounded only by its local expiration. In both designs, the local TTL you set explicitly is the only unconditional staleness bound.
+:::
+
+Infinispan exposes the placements as cache modes. Local mode never replicates. Replicated mode stores every entry on every node and reads locally. Distributed mode assigns each entry to a fixed set of owners, and optionally keeps an L1: a node that fetches an entry from its owner stores a local copy, and the primary owner broadcasts invalidations when the entry changes. Invalidation mode stores entries only locally and, on a write, evicts the copies on other nodes; Infinispan's documentation restricts it to deployments where all nodes share the same backing store and warns never to combine it with a local, non-shared store, because then an invalidated node has nowhere correct to refill from.
+
+### Peer-Sharded Caches: groupcache
+
+Go's groupcache, written for dl.google.com, is the clearest example of the peer-sharded placement and of the constraint that makes it simple. It runs as a library inside the application processes, with no separate servers. Each key is owned by one peer, and the owner coordinates fills so that only one process loads a missing key. It mirrors "super-hot" items to multiple processes so that a hot key does not overload its owner, which reintroduces local copies for exactly the keys where dilution does not hurt. And it does not support versioned values, expiration times, or explicit eviction calls, so there is also no compare-and-set or increment. Values are immutable once loaded, so the mirrored copies can never disagree. groupcache sidesteps the consistency problem of local copies by forbidding updates; systems that do allow updates must add back invalidation and TTLs.
+
+Redis server-assisted client-side caching, added in Redis 6 and covered in depth on the [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) page, is the two-tier design with the shared tier doing the bookkeeping: the server tracks which clients hold which keys and pushes invalidations to them.
+
+## Failure Modes of Local Copies
+
+Local copies fail differently from shared caches: their failures are per instance, often silent, and frequently look like application bugs rather than cache problems.
+
+### Cross-Instance Divergence
+
+Trigger: a write whose invalidation reaches some instances late or not at all, or a design with TTL-only L1 and random load balancing. Symptoms: users report values that revert after refresh, support reproduces the problem only intermittently, and tests on a single instance never show it. Detection: sample a small fraction of L1 hits and compare the local version with L2's version for the same key, exporting the mismatch rate per instance and per prefix; also track L1 entry age at read time. Mitigation: shorten the L1 TTL for user-visible mutable data, add affinity routing or a version token for session guarantees, or remove the class from L1. Recovery: flush the affected prefix on all instances, which every local cache should support through an administrative endpoint or broadcast.
+
+### Missed Invalidations During a Subscription Gap
+
+Trigger: an instance's invalidation channel disconnects (a Redis pub/sub connection reset, a broker failover, a long garbage-collection pause that times out the session) and messages published during the gap are gone, since plain pub/sub delivery is at most once. Symptoms: one instance serves stale data while others are correct, and the error persists until the entry's TTL, indefinitely if there is none. Detection: reconnect counts on the invalidation channel, gaps in per-source sequence numbers when invalidations carry them, and per-instance divergence from the sampler above. Mitigation: flush the whole L1 on every reconnect, as the Redis documentation requires for client-side caching, and never run an L1 without a TTL. Recovery is the flush itself; the cost is a burst of L2 reads from that instance.
+
+### Mutation Through Shared References
+
+Trigger: code receives an object from an on-heap cache that stores references, such as Caffeine, Guava, or Ehcache's heap tier by default, and modifies it: applies a discount to a price for one request, sorts a cached list in place, adds a field for one response. Symptoms: subsequent requests on the same instance see the modification, other instances do not, the value never matches the database, and no write or invalidation is involved, so every consistency mechanism reports health.
+
+:::danger[A by-reference local cache is shared mutable state]
+Every caller in the process receives the same object. A single in-place modification silently corrupts the cached value for every later request on that instance until the entry is evicted, and no invalidation will ever correct it because the cache never saw a write. Cache only immutable values (immutable classes, unmodifiable collections, records with no mutable fields), or configure a copier or a serialized tier so that each read gets its own copy. Shared remote caches cannot have this defect, because every read deserializes a fresh object.
+:::
+
+Detection is difficult in production; a test that hashes cached values on insert and compares the hash on read, enabled in staging or on a sampled fraction of reads, catches it. Recovery is a fleet-wide L1 flush after the offending code is fixed.
+
+### Cold Fleet After a Deploy or Scale-Out
+
+Trigger: every new process starts with an empty L1. A rolling update restarts instances one at a time, each adding its full miss rate to the lower tier while it warms; a blue-green switch or a mass restart empties every L1 at once. With an L2 beneath, the burst lands on L2, which is sized for it in steady state anyway. With local-only caching, the burst lands on the database.
+
+```mermaid
+timeline
+    title Hypothetical cutover of a local-only cached service to a new fleet
+    T minus 10 min : Green fleet of 40 instances passes readiness checks
+                   : Every L1 is empty, health checks do not read product data
+    T zero : Load balancer switches all traffic from blue to green
+           : Database reads jump from steady 4 percent of traffic to nearly 100 percent
+    T plus 1 min : Database connection pool exhausted, p99 latency over timeouts
+                 : Client retries add load, L1 fills fail so caches stay cold
+    T plus 4 min : Traffic switched back to blue, whose caches are still warm
+                 : Database recovers within a minute
+    Next day : Green fleet warmed with recorded hot keys before cutover
+             : Cutover in 10 percent steps over 30 minutes
+```
+*A hypothetical timeline illustrating the shape of a cold-fleet incident; not a real event.*
+
+The trap is that readiness checks verify that the process can serve, not that it can serve at the warm hit ratio the database was sized for. The failure becomes self-sustaining once fills time out, because a cache that cannot fill never warms, the pattern analyzed in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). Rolling back works only because the old fleet's caches are still warm, which is a property of [blue-green deployment](/distributed-systems/en/deployment/deployment-patterns/blue-green-deployment/) that a [rolling update](/distributed-systems/en/deployment/deployment-patterns/rolling-update/) does not have. Mitigations are to put an L2 under any local cache whose miss load the database cannot absorb, to shift traffic gradually, to pre-warm the hot set from a recorded key list, and to apply the per-key coalescing and jitter from the [Cache Stampede](/distributed-systems/en/data-management/distributed-caching/cache-stampede/) page so that a cold fleet sends at most one fill per key per instance.
+
+### Heap Pressure, Pauses, and Out-of-Memory Kills
+
+Trigger: an L1 bounded by entry count whose values grow (a product gains variants, a cached list doubles), or an L1 sized without accounting for the container's memory limit. Symptoms: rising garbage-collection pause times and p99 latency on every request handled by the instance, not only cached ones; eventually the container is killed for exceeding its limit, and its replacement starts cold. Detection: old-generation occupancy and pause time after each collection, the cache's weighted size, the container's working-set memory against its limit, and restart counts with an out-of-memory reason. Mitigation: bound L1 by weight in bytes, keep it a small fraction of the heap, move large values off-heap or to L2, and treat L1 size as part of the instance's memory budget. Recovery: reduce the bound; restarts will otherwise repeat on the same schedule.
+
+### Failure Signatures at a Glance
+
+| Failure | Trigger | What it looks like | Detection | Mitigation |
+|---|---|---|---|---|
+| Divergence | Late or missing L1 invalidation, TTL-only L1 | Values revert between requests | Sampled L1 vs L2 version mismatch per instance | Shorter `T1`, affinity, version tokens |
+| Subscription gap | Invalidation channel reconnect | One instance stale, others correct | Reconnect count, sequence gaps | Flush L1 on reconnect, mandatory TTL |
+| Reference mutation | In-place change to a cached object | Per-instance wrong values, no writes involved | Hash-on-insert checks in sampled reads | Immutable values or copy-on-read |
+| Cold fleet | Deploy, cutover, scale-out | Lower-tier load spike at cutover | Lower-tier reads per second vs L1 hit ratio | L2 beneath L1, gradual shift, pre-warm |
+| Heap pressure | Entry-count bound, growing values | GC pauses, OOM kills, cold restarts | Weighted size, pause time, OOM restarts | Byte-weighted bound, off-heap, smaller L1 |
+| Dilution | Fleet growth | L1 hit ratio falls, L2 load rises | Per-instance hit ratio vs instance count | Restrict L1 to hot keys, affinity |
+
+## Choosing a Placement
+
+The decision is made per key class, not per service. Most production systems end with the same structure: a shared tier for nearly everything, an L1 for a small hot set, and a local-only cache for immutable or configuration data.
+
+```mermaid
+flowchart TD
+    Q1{"Value immutable or keyed by version?"} -->|yes| LOCAL["Local cache, long TTL, no invalidation needed"]
+    Q1 -->|no| Q2{"Must users never see a value go backward across requests?"}
+    Q2 -->|yes| Q3{"Affinity routing or version tokens available?"}
+    Q3 -->|no| SHARED["Shared cache only"]
+    Q3 -->|yes| Q4
+    Q2 -->|no| Q4{"Reads per instance per TTL well above 1?"}
+    Q4 -->|no| SHARED
+    Q4 -->|yes| Q5{"Reads per instance per write well above 1?"}
+    Q5 -->|no| SHARED
+    Q5 -->|yes| TWO["Two-tier: small L1 with explicit TTL over shared L2"]
+```
+*Per-key-class decision for cache placement. The two numeric tests are the dilution and write-amplification conditions from the sizing section.*
+
+The first question removes the consistency problem entirely when it can be answered yes: content-addressed blobs, versioned configuration snapshots, compiled templates, and data keyed by an immutable identifier can be cached locally with no invalidation, which is groupcache's design point. The second question asks whether the product can tolerate the anomaly in the earlier sequence diagram; if not, a local copy is acceptable only with a mechanism that restores session guarantees. The last two questions are the numeric conditions `lambda * T / N` and `lambda / (N * w)`; failing either means a local copy costs more than it saves.
+
+Use a local-only cache for immutable or slowly changing reference data (currency lists, feature-flag snapshots, authorization policies with a short TTL, compiled schemas) when the full set fits comfortably in each instance and the fleet's combined miss rate is something the source can absorb after a full restart. Use a two-tier design when a small set of keys carries a large share of reads, when those keys overload a single shard of the shared tier (see [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/)), or when requests perform many cache lookups and the round trips dominate latency. Use the shared tier alone for everything else, and in particular for large keyspaces, high instance counts, and data whose staleness users can observe across requests.
+
+Do not cache locally anything whose correctness other code depends on: balances, inventory counts, rate-limit counters, idempotency records, and lock state each need a single authority, and N copies of them are N opinions. Do not cache per-user data locally behind a load balancer without affinity, because each user's reads spread across instances that each see a tiny fraction of that user's traffic, so the hit ratio is near zero and read-your-writes is broken. Do not add an L1 to fix a shared tier's latency before checking for batched or pipelined lookups, which often remove most of the round trips without creating copies. And do not size an L1 once and forget it: its value depends on instance count, so every significant scale-out should re-check the per-instance hit ratio. How Redis and Memcached differ as the shared tier is covered in [Memcached vs. Redis](/distributed-systems/en/data-management/distributed-caching/memcached-vs-redis/), and the operation of a sharded shared tier in [Redis Cluster Architecture](/distributed-systems/en/data-management/distributed-caching/redis-cluster/).
+
+## Further Reading
+
+- Rajesh Nishtala et al., *Scaling Memcache at Facebook*, USENIX NSDI, 2013.
+- Gil Einziger, Roy Friedman, Ben Manes, *TinyLFU: A Highly Efficient Cache Admission Policy*, ACM Transactions on Storage, 2017.
+- Douglas B. Terry et al., *Session Guarantees for Weakly Consistent Replicated Data*, PDIS, 1994.
+- Redis, *Client-side caching reference*, Redis documentation.
+- Hazelcast, *Near Cache*, Hazelcast Platform documentation.
+- Infinispan, *Configuring Infinispan Caches: Cache modes*, Infinispan documentation.
