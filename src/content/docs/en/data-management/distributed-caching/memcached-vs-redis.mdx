@@ -1,5 +1,254 @@
 ---
 title: "Memcached vs. Redis: Architectural Comparison"
-sidebar:
-  order: 6
+description: How threading, slab versus jemalloc memory, eviction, persistence, and replication make Memcached and Redis fail and scale differently as cache engines.
+lastUpdated: 2026-12-08
 ---
+
+Memcached is a multithreaded, in-memory key-value cache: opaque byte values under string keys, stored in a preallocated slab arena, evicted by a per-size-class LRU, with no persistence, no replication, and no knowledge of other servers. Redis is a single-threaded data-structure server: strings, hashes, lists, sets, sorted sets, streams, and more, each operated on by commands that execute one at a time on one thread, with optional snapshotting and logging to disk, asynchronous replication, and a built-in sharded mode. Valkey, the Linux Foundation fork of Redis 7.2.4, shares Redis's architecture; where the two lines differ, this page says so.
+
+Both are called caches and both answer `GET` in well under a millisecond, so teams often choose between them on API familiarity. The choice is architectural. Memcached does less work per key and owns less state: no background fork, no replication stream, no cross-key atomicity, and every core of the machine serves requests. Redis does more per key and owns more: atomic multi-step operations on rich structures, data that can survive a restart, replicas that can take over, at the price of one core bounding each shard's command execution and a set of background mechanisms (fork, rewrite, replication buffers) that each have their own failure modes.
+
+The core trade-off is semantics against operational surface. Redis lets the cache hold logic that would otherwise need a database round trip or a lock: counters, rate-limit windows, leaderboards, deduplication sets. Memcached forces that logic back into the application and in exchange behaves like a pure, stateless memory tier whose failures are almost always "a server is gone and its keys miss". Which cache strategy sits in front of either engine is covered in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/); how Redis shards and fails over is covered in [Redis Cluster Architecture](/distributed-systems/en/data-management/distributed-caching/redis-cluster/). This page covers the engines themselves.
+
+## Execution Model: Worker Threads Versus One Command Thread
+
+The first difference is how a request becomes CPU work, and it decides how each engine scales on one machine, what atomicity it can offer, and how one slow request affects the others.
+
+```mermaid
+flowchart LR
+    subgraph MC["Memcached process"]
+        L["Listener thread"] --> W1["Worker 1: epoll loop"]
+        L --> W2["Worker 2: epoll loop"]
+        L --> W3["Worker N: epoll loop"]
+        W1 & W2 & W3 --> HT[("Hash table with striped item locks")]
+        BG1["LRU maintainer, crawler, slab mover"] --> HT
+    end
+    subgraph RD["Redis process"]
+        IO["I/O threads: read, parse, write"] --> MT["Main thread: executes every command"]
+        MT --> DS[("Keyspace dict and data structures")]
+        MT -.->|"fork"| CH["Child: RDB or AOF rewrite"]
+        MT -.-> LZ["Lazyfree thread: frees large values"]
+    end
+```
+*Thread layout of each engine. In Memcached, workers touch the shared table directly under fine-grained locks; in Redis, only the main thread touches data, and every other thread handles bytes or memory around it.*
+
+In Memcached, a listener thread accepts connections and assigns each one to one of N worker threads (default 4, set with `-t`). Each worker runs its own event loop, parses the protocol, and performs lookups and stores directly against a single shared hash table. Concurrency inside that table is managed with a secondary table of item locks indexed by the key's hash, so two workers contend only when they touch keys in the same lock stripe; each LRU list has its own lock; slab allocation takes a short global lock; and items carry atomic reference counts so that an item being sent to one client cannot be freed under it by another. Background threads maintain the LRU, crawl for expired items, move memory between slab classes, and grow the hash table. Throughput therefore scales with cores, up to the point where lock stripes, the slab lock, or the network interface become the shared resource.
+
+The guarantee this buys is narrow and precise: every operation on a single key is atomic. `incr`, `cas` (compare-and-swap on a 64-bit version token), `add`, and `append` are linearizable per key on one server. Nothing spans two keys. There is no transaction, no script, and no way to read two keys at one consistent instant; a multi-key `get` is a batch of independent lookups.
+
+In Redis, one main thread executes every command to completion before the next one starts. This is why every Redis command is atomic, why `MULTI`/`EXEC` transactions and Lua scripts run without interleaving, and why a sorted-set update, a list push with trim, or a hash increment never needs a lock: there is no concurrent mutator to race with. The cost is that one shard's command throughput is bounded by one core, and that any command that runs long, a `KEYS` over millions of keys, a `DEL` of a hash with ten million fields, a Lua script with a loop, stalls every other client of that shard for its whole duration. Redis's single-threaded design is examined from the hardware side in [The Scaling Dilemma](/distributed-systems/en/foundations/monoliths-to-distributed/scaling-dilemma/): it removes cache-coherence traffic on data entirely by never sharing it between cores.
+
+Redis 6 added I/O threads (`io-threads`, disabled by default) that read sockets, parse requests, and write replies in parallel while the main thread still executes commands serially. The shipped configuration recommends enabling them only on machines with at least four cores and only when Redis is actually CPU-bound. Valkey 8.0 redesigned this path so that the main thread hands reading, parsing, writing, polling, and memory deallocation to I/O threads as jobs and prefetches the keys of a batch of commands before executing them; the Valkey project reported about 1.19 million `SET` requests per second against 360,000 for Valkey 7.2, with 8 I/O threads, 512-byte values, and 650 clients on an AWS c7g.16xlarge. That is a vendor benchmark on one workload, but the mechanism is general: once parsing and syscalls leave the main thread, the remaining serial work is the command itself, which for a `GET` is a hash lookup and a copy.
+
+The two models are not "multithreaded is faster". A Memcached worker still serializes all requests on its connections, and Redis can be scaled across cores by running several shards on one host. The real difference is the unit of serialization: Memcached serializes per connection and per key, Redis per shard. A design that needs cross-key atomicity gets it for free from Redis and cannot get it at all from Memcached; a design that needs one very hot key served at the full capacity of a large machine gets it from Memcached and gets one core's worth from Redis.
+
+## Memory: Slab Classes Versus a General-Purpose Allocator
+
+The second difference is how each engine turns a byte budget into stored items, and it decides memory efficiency, what eviction means, and how the engine reacts when value sizes change.
+
+### Memcached's Slab Allocator and Segmented LRU
+
+Memcached never calls `malloc` per item. Memory is divided into 1 MB pages, and each page is assigned to one slab class and cut into equal chunks of that class's size. Class sizes grow geometrically: with the defaults (a 48-byte item header on 64-bit builds, `-n 48` minimum key-plus-value space, and growth factor `-f 1.25`), the classes are 96, 120, 152, 192, 240, 304, 384, 480, 600, 752, 944, 1,184 bytes, and so on, up to half a page. An item is stored in the smallest chunk that holds its header, its optional 8-byte CAS value, its key, its flags, and its value; items larger than 512 KB are chained across several chunks, and the default maximum item size is 1 MB (`-I` raises it, up to 1 GB).
+
+```mermaid
+block-beta
+    columns 4
+    A["Class 5: 240 B chunks"]:1 P1["Page: 4369 chunks"]:1 P2["Page: 4369 chunks"]:1 P3["Page: 4369 chunks"]:1
+    B["Class 6: 304 B chunks"]:1 P4["Page: 3449 chunks"]:1 P5["Page: 3449 chunks"]:1 E1["free page pool"]:1
+    C["Class 9: 600 B chunks"]:1 P6["Page: 1747 chunks"]:1 E2["evicting at its LRU tail"]:2
+```
+*Slab layout: 1 MB pages assigned to size classes, each cut into equal chunks. Eviction happens inside a class, so class 9 can evict while other classes hold memory they no longer need.*
+
+The consequence of this layout is that every eviction decision is local to a slab class. When class 9 needs a chunk and no free page remains, Memcached evicts from the tail of class 9's LRU, even if class 5 holds pages full of items nobody has read for days. This is slab calcification: memory assigned to classes under one value-size distribution stays there when the distribution changes. The slab rebalancer (`slab_reassign`) and its automover (`slab_automove`), both on by default since 1.5.0, move whole pages between classes by evicting or relocating their contents, which limits but does not eliminate the effect; moves happen a page at a time and react to eviction pressure, so a sudden shift still causes a period of evictions in the growing class.
+
+Inside each class, Memcached's default LRU is segmented into HOT, WARM, and COLD lists (with an optional TEMP list for short-TTL items). New items enter HOT; an item read at least twice before reaching the bottom of HOT or COLD moves to WARM; HOT and WARM are capped (by default at 20% and 40% of the class's memory) and drain into COLD; eviction takes from the tail of COLD. A one-time scan of many keys flows through HOT into COLD and out without displacing the active set in WARM. A background maintainer thread does the shuffling, so most reads do not take an LRU lock at all, and a crawler thread reclaims expired items before they reach the tail.
+
+The memory model has no allocator fragmentation, because chunks are fixed size and pages are reassigned whole. The waste is internal instead, the gap between an item's size and its chunk size, bounded by the growth factor at about 20% in the worst case and typically half that.
+
+### Redis on jemalloc: Per-Key Objects and Sampled Eviction
+
+Redis allocates every key, value, and hash-table entry through jemalloc. In the Redis 7.x layout, a string key costs a hash-table entry, a key string with a small header, and an object header that points to the value, each rounded up to jemalloc's size classes; a key with a TTL adds an entry in a second table that maps keys to expiry times. Small aggregates are stored in compact encodings: a hash, set, or sorted set below configurable size thresholds is a single contiguous listpack or intset rather than a table of separately allocated entries, which is why storing an object's fields as a small hash is often more memory-efficient than one key per field. Valkey 8.1 replaced the chained dictionary with a cache-line-bucketed hash table that embeds the key in the object, which the Valkey project reports saves roughly 20 bytes per key, and roughly 30 bytes per key with an expiry. Per-key overhead is therefore version-dependent, and the only reliable number is a measurement with `MEMORY USAGE` on representative keys.
+
+Because allocations are variable-sized and long-lived, Redis memory fragments: freeing many small values leaves holes in jemalloc's pages that are not returned to the operating system. `INFO memory` reports `mem_fragmentation_ratio` (resident memory over logical memory); active defragmentation (`activedefrag`, off by default, jemalloc builds only) moves live allocations to compact pages, at a CPU cost on the main thread.
+
+Eviction is global rather than per class, and approximated. When `used_memory` exceeds `maxmemory`, Redis samples `maxmemory-samples` keys (default 5) from the keyspace or from the keys with a TTL, depending on the policy, and evicts the best candidate from a small pool, repeating until under the limit. The LRU policies use a 24-bit access clock per object; the LFU policies reuse the same bits as a logarithmic access counter (`lfu-log-factor` 10) that decays over time (`lfu-decay-time` 1 minute). The policy that matters most is the default: `maxmemory-policy noeviction`, which on reaching the limit rejects writes that need memory with an `OOM` error and evicts nothing. A Redis instance deployed as a cache with the default policy is not a cache; it is a store that fails writes when full.
+
+:::caution[Redis ships configured as a database, not a cache]
+Out of the box, Redis has no memory limit on 64-bit builds, evicts nothing (`noeviction`), and takes RDB snapshots on a schedule with `stop-writes-on-bgsave-error yes`. As a cache it needs `maxmemory` set below the host's memory minus fork and buffer headroom, an `allkeys-lru` or `allkeys-lfu` policy, and snapshots either disabled (`save ""`) or deliberately sized. Managed services change some of these defaults; read the effective configuration with `CONFIG GET` rather than assuming either the open-source or the vendor default.
+:::
+
+### Worked Example: Memory, Fan-Out, and Cores for One Cache Tier
+
+Assume a session-and-profile cache holding 200 million items, each with a 30-byte key and a 200-byte serialized value, all with TTLs, serving 800,000 reads per second at peak. All overhead figures below are approximations for illustration; measure the real ones before buying hardware.
+
+In Memcached, an item is roughly 48 bytes of header, 8 bytes of CAS, 31 bytes of key, a few bytes of flags and terminators, and the 200-byte value, about 290 bytes, which lands in the 304-byte class: about 5% internal waste. 200 million items need about 61 GB of chunks plus the hash table (8 bytes per bucket, sized as a power of two, about 2 GB at this count), so a 64 GB memory limit per server across a fleet works out to two servers' worth of data before replication or headroom.
+
+In Redis 7.x, assume about 90 bytes of per-key overhead including the expiry-table entry, plus the value's own allocation, which for a 200-byte value with its string header rounds to a 224-byte jemalloc class: about 345 bytes per item, or 69 GB, before fragmentation. With a fragmentation ratio of 1.2 the resident set is about 83 GB. Valkey 8.1's reported saving of about 30 bytes per key with TTL brings the logical figure to roughly 63 GB. For small values, per-key overhead, not the engine's headline efficiency, dominates the memory bill, and moving many small keys into one hash per user can matter more than the choice of engine.
+
+Fan-out changes the CPU picture. Suppose each page view issues one multi-key read of 100 keys, spread over `N` servers by a hash of the key. The expected number of servers touched is `N * (1 - (1 - 1/N)^100)`.
+
+```mermaid
+xychart-beta
+    title "Servers touched by one 100-key multiget (expected)"
+    x-axis "Servers in pool N" [5, 10, 20, 40, 80, 160]
+    y-axis "Distinct servers contacted" 0 --> 170
+    line [5, 10, 19.9, 36.8, 57.3, 74.5]
+    line [5, 10, 20, 40, 80, 160]
+```
+*Lower line: expected distinct servers contacted per 100-key request. Upper line: pool size. Computed from the uniform-hash formula above.*
+
+Up to about 20 servers, every page view contacts every server. At 40 servers each server still receives a request from 92% of page views, so doubling the pool from 20 to 40 halves the bytes per server but barely reduces the request rate per server; only past 80 servers does the per-server request rate fall meaningfully. Per-request work, the system calls, the packet, the parsing, dominates for small values, so adding servers to a multiget-heavy pool buys memory, not request capacity. If the 800,000 key reads per second arrive as 8,000 page views of 100 keys each, a 40-server pool sees about 7,400 requests per second per server, trivial for either engine. The arithmetic matters when keys per request grow into the thousands or the pool into the hundreds, and the fix is placement rather than engine choice: replicate small, hot key families onto every server of a smaller pool, as Facebook's memcache paper describes, or group a page's keys under one hash tag in Redis Cluster so that one request touches one shard. Hot-key replication is covered in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/).
+
+The core count follows from the serialization unit. A Memcached server with 8 workers can spend all of a large machine's cores on one pool's requests. A Redis shard's command execution is one core; if one shard is measured (on the actual instance type, with pipelining and I/O threads configured as in production) at, say, 150,000 single-key `GET`s per second at the latency target, an 800,000-read peak needs at least six shards' worth of main threads, and every hot key is capped at what its one shard can serve. The same peak against Memcached needs as many servers as memory dictates, and the hottest key is capped by one machine rather than one core.
+
+## What the Engine Owns: Persistence, Replication, and Distribution
+
+The third difference is what the server takes responsibility for beyond answering commands. Memcached takes responsibility for nothing beyond its own memory, and pushes distribution and redundancy to clients or proxies. Redis takes responsibility for durability, replication, and, in cluster mode, partitioning and failover.
+
+### Memcached: Distribution and Redundancy Live Outside the Server
+
+A Memcached server knows nothing about other servers. Clients map keys to servers, almost always with consistent hashing such as the ketama scheme described in [Consistent Hashing](/distributed-systems/en/data-management/data-partitioning/consistent-hashing/), so that adding or removing a server remaps only its share of keys. Redundancy, when wanted, is built in a routing layer: Facebook's mcrouter, or Memcached's own built-in proxy (documented as available from 1.6.23), routes requests to pools, can write to several pools, and can fail reads over between zones. Netflix's EVCache follows the same model with client libraries that write to a copy of the cache in each availability zone. None of these is replication in the database sense: there is no log, no ordering between copies, and no catch-up after a copy misses a write, so copies diverge until TTLs or deletes bring them back.
+
+On restart, a Memcached server is empty. Since 1.5.18 the restartable cache option (`-e` with a memory file on tmpfs) lets a gracefully stopped process reattach to its memory, which helps planned upgrades but not crashes or host replacement. External storage (extstore, introduced experimentally in 1.5.4) moves values of at least 512 bytes by default to flash while keeping keys and item headers in RAM, extending capacity by an order of magnitude for workloads with large values; it does not survive a restart either.
+
+### Redis: Durability, Replication, and the Fork
+
+Redis can persist in two ways. An RDB snapshot is taken by forking the process: the child writes the dataset to a file while the parent keeps serving, relying on the operating system's copy-on-write so that only pages the parent modifies during the snapshot are duplicated. The append-only file (AOF) logs every write command and is fsynced according to `appendfsync` (default `everysec`, so up to about one second of acknowledged writes can be lost on a crash), with periodic rewrites that also fork; the general mechanics of a write-ahead log are covered in [Write-Ahead Log](/distributed-systems/en/data-management/storage-engines/write-ahead-log/). Replication streams write commands asynchronously to replicas, and a full resynchronization of a replica also forks for a snapshot. All three paths share one mechanism, and that mechanism is the source of Redis's characteristic operational risks: the fork itself pauses the main thread while page tables are copied, longer for larger datasets and much longer with transparent huge pages enabled, and copy-on-write can, under a write-heavy load, double the resident memory of the instance for the duration of the snapshot.
+
+Replication, failover, and their loss windows are covered in [Redis Cluster Architecture](/distributed-systems/en/data-management/distributed-caching/redis-cluster/) and the underlying theory in [Leader-Based Replication](/distributed-systems/en/data-management/replication/leader-based-replication/); the point here is the contrast. A Redis replica holds a copy that can serve reads and take over in seconds with warm data, which turns the loss of a cache node from a miss storm into a failover. A Memcached pool loses that node's keys and refills them from the database, the scenario quantified in [Cache Strategies](/distributed-systems/en/data-management/distributed-caching/cache-strategies/). Whether the replica is worth its memory depends on whether the database behind the cache can absorb one node's worth of misses.
+
+:::tip[Persistence on a cache is a choice about warm restarts, not about safety]
+If the source of truth is a database, an RDB snapshot on a Redis cache buys only a warm cache after a restart, and costs a fork on a schedule. That is worth it when a cold restart would overload the database for minutes; it is pure risk when replicas already provide warm failover. Decide it explicitly, and if snapshots stay on, give the host enough memory for copy-on-write under peak write load.
+:::
+
+### Protocol and Feature Surface
+
+Memcached speaks a text protocol and the newer meta protocol (`mg`, `ms`, `md`, `ma`, `mn`), whose single-letter flags cover what used to need separate commands and the now-deprecated binary protocol: returning CAS, TTL, and last-access time with a value; refreshing a TTL on read; marking an item stale on delete instead of removing it (`md` with `I`); and handing exactly one client a "win" flag to recache a stale or soon-to-expire item while others receive the old value. These are the stale-while-revalidate and single-recache mechanisms described in [Cache Stampede and Thundering Herd](/distributed-systems/en/data-management/distributed-caching/cache-stampede/), implemented in the server. Redis speaks RESP and offers the full data-structure command set, server-side Lua and functions, publish/subscribe, streams, keyspace notifications, and server-assisted client-side caching (covered in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/)). Both support TLS; Memcached authenticates with SASL or a simple auth file, Redis with passwords and per-user access control lists.
+
+## Comparing the Engines in Production
+
+| Dimension | Memcached | Redis / Valkey | When to prefer |
+|---|---|---|---|
+| Command execution | Multithreaded, per-key locks | One main thread per shard; I/O threads optional | Memcached for one large pool on big machines; Redis when atomic multi-step operations matter |
+| Atomicity | Single key (`cas`, `incr`, `add`) | Any command, `MULTI`/`EXEC`, Lua across keys of one shard | Redis for counters with logic, rate limits, dedup sets |
+| Values | Opaque bytes, 1 MB default limit | Typed structures, strings up to 512 MB | Redis when partial reads or updates of a large value are common |
+| Memory model | Slab classes, internal waste, calcification | jemalloc, fragmentation, compact small encodings | Memcached for uniform, mid-sized blobs; Redis hashes for many tiny fields |
+| Eviction | Per-class segmented LRU, scan-resistant | Global sampled LRU or LFU; default `noeviction` | Either, once Redis is configured for eviction |
+| Restart | Empty (warm restart only when graceful) | Optional RDB/AOF reload | Redis when a cold cache would overload the database |
+| Redundancy | Client or proxy writes to several pools | Asynchronous replicas, Sentinel or Cluster failover | Redis when node loss must not become a miss storm |
+| Distribution | Client-side consistent hashing or proxy | Redis Cluster slots, or proxy | Memcached when the routing layer already exists |
+| Background work | LRU maintenance, slab moves | Fork for snapshots, AOF rewrite, full syncs | Memcached when tail latency must not depend on forks |
+| Large-value capacity | extstore on flash | RAM only in open-source Redis and Valkey | Memcached for large values that outgrow RAM |
+
+The table's last row and its "Restart" row point at the same decision from two sides. Memcached's model scales capacity cheaply and fails by losing data the database still has; Redis's model holds data more carefully and fails in more ways while doing it. Licensing is a separate axis: Memcached is BSD-licensed, and the Redis license changes and the Valkey fork are summarized in [Redis Cluster Architecture](/distributed-systems/en/data-management/distributed-caching/redis-cluster/). Managed services (Amazon ElastiCache offers Memcached, Redis OSS, and Valkey; Google Cloud Memorystore offers Memcached and Valkey among others) remove the daemon operations but not the architectural differences above.
+
+The settings that turn each engine into a well-behaved cache are few, and most of them correct defaults:
+
+```shell
+# Memcached: 60 GB arena, 16 workers, connection cap, UDP off (default since 1.5.6)
+memcached -m 61440 -t 16 -c 65536 -U 0 -o modern
+# Watch pages per class and per-class evictions
+echo "stats slabs" | nc -q1 cache01 11211 | grep total_pages
+echo "stats items" | nc -q1 cache01 11211 | grep -E ":evicted |:evicted_time"
+# Redis/Valkey cache profile, applied at runtime (persist in the config file too)
+redis-cli CONFIG SET maxmemory 48gb             # leave room for buffers and fork COW
+redis-cli CONFIG SET maxmemory-policy allkeys-lfu
+redis-cli CONFIG SET save ""                    # no RDB snapshots on a pure cache
+redis-cli CONFIG SET lazyfree-lazy-eviction yes # free evicted values off the main thread
+```
+
+The lazy-free settings illustrate how the two Redis lines diverge: Redis ships `lazyfree-lazy-eviction`, `lazyfree-lazy-expire`, `lazyfree-lazy-server-del`, and `lazyfree-lazy-user-del` as `no`, while Valkey ships them as `yes`, so the same large-value eviction blocks the main thread on one and not on the other. On the Memcached side, `-o modern` is still accepted but currently changes nothing: the segmented LRU, maintainer, crawler, and slab automover it once enabled are defaults in current 1.6 releases. `io-threads` for Redis belongs in the configuration file, since many versions do not accept it at runtime.
+
+## Failure Modes and Their Signatures
+
+### Slab Calcification After a Value-Size Shift
+
+Trigger: a deploy changes serialization (a new field, a compression change) and the median value moves into a different slab class. Symptoms: hit ratio drops and evictions rise although `stats` shows plenty of memory in use by other classes; items in the new class live for minutes instead of hours. Detection: per-class `evicted` and `evicted_time` from `stats items`, `total_pages` per class from `stats slabs`, and `slabs_moved` from `stats` to confirm the automover is working. Mitigation: confirm `slab_automove` is on, trigger moves manually with `slabs reassign` for a known shift, and, for planned changes, roll the new format gradually so the automover keeps up. Recovery completes when page counts per class match the new distribution.
+
+### Writes Rejected on a Full Redis Cache
+
+Trigger: Redis deployed with the default `noeviction` policy, or a `volatile-*` policy while some keys have no TTL, reaches `maxmemory`. Symptoms: reads succeed and writes fail with `OOM command not allowed when used memory > 'maxmemory'`; applications that treat a failed `SET` as non-fatal silently stop refreshing, so the cache serves ever older data. Detection: `evicted_keys` flat at zero while `used_memory` sits at `maxmemory`; rejected-command counters; client-side `SET` error rates. Mitigation: switch to an `allkeys-*` policy at runtime. The same signature on a non-cache Redis is correct behavior, which is why the policy must be chosen per instance and not by template.
+
+### Fork Stall and Copy-on-Write Exhaustion
+
+Trigger: a scheduled RDB save, AOF rewrite, or replica full resynchronization on a large, write-heavy instance.
+
+```mermaid
+timeline
+    title Illustrative fork incident on a 40 GB Redis cache with default save points
+    T+0s : Save point reached, main thread forks
+         : Page-table copy pauses the main thread for hundreds of ms
+    T+1s : Clients see a latency spike and some time out and retry
+    T+30s : Peak write load dirties pages, copy-on-write grows RSS toward 80 GB
+    T+45s : Host memory exhausted, kernel OOM killer selects a process
+    T+46s : Child killed, save fails, stop-writes-on-bgsave-error rejects all writes
+    T+5min : Operator disables save points and clears the error with a successful BGSAVE
+```
+*A hypothetical sequence showing how a persistence default turns into a write outage on a cache; not a real incident. If the parent is killed instead of the child, the outcome is a full node loss.*
+
+Two independent effects compound here. The fork pause is proportional to the size of the page tables, so it grows with the dataset and is visible as a latency spike across every client of the shard; `INFO stats` reports it as `latest_fork_usec`. Copy-on-write cost is proportional to how many pages the parent writes while the child runs, so it grows with write rate and snapshot duration, and it is invisible until the host runs out of memory. With `stop-writes-on-bgsave-error yes` (the default when save points exist), a failed snapshot then turns a cache into a read-only store until a save succeeds. Detection: `latest_fork_usec`, `rdb_last_bgsave_status`, resident memory against host memory during `rdb_bgsave_in_progress`, and kernel OOM-killer logs. Mitigation: disable snapshots on pure caches, disable transparent huge pages as the Redis documentation advises, keep `maxmemory` well below host memory on instances that do fork, and size shards so that each fork is small. Memcached has no equivalent: it never forks.
+
+### One Slow Command Blocks a Shard
+
+Trigger: a `KEYS *` from a debugging session, a synchronous `DEL` of a multi-gigabyte structure, eviction of a large value with lazy-free off, or a Lua script that loops. Symptoms: every client of one shard times out at once while CPU on the host stays modest; retries pile up. Detection: `SLOWLOG GET`, `LATENCY LATEST` with the latency monitor enabled, `blocked_clients` and connected-client spikes. Mitigation: rename or disable `KEYS` and similar commands via ACLs, use `SCAN` and `UNLINK`, enable the lazy-free options, and cap script run time. Memcached's equivalent is bounded by design: no command iterates the keyspace, and one slow client occupies one worker's loop rather than the whole server.
+
+### Divergent Copies After a Flapping Memcached Server
+
+Trigger: a client library with automatic host ejection (a common option in Memcached clients) removes a server after a few timeouts and re-adds it later, while other clients do not see the same failures.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Client A
+    participant B as Client B
+    participant S1 as Server S1
+    participant S2 as Server S2
+    participant DB as Database
+    A->>S1: get user:7 times out, S1 ejected by A only
+    Note over A: A now hashes user:7 to S2
+    A->>DB: Miss on S2, load user:7 version 1
+    A->>S2: set user:7 v1
+    B->>DB: Update user:7 to version 2
+    B->>S1: delete user:7 succeeds, S1 is healthy for B
+    A->>S2: get user:7 returns v1, stale until TTL
+    Note over A,S2: Delete went to the server B believes owns the key
+```
+*Two clients with different views of the pool. Each copy obeys per-key atomicity, but invalidations reach only one copy.*
+
+Step 6 is the defect: the invalidation goes to the server that B's ring names, and A keeps reading the copy it created on S2 in step 4 for a full TTL. When A re-adds S1, it can also read an older copy left there before the ejection. Nothing in the engine detects this, because each server is individually correct; the inconsistency is in the clients' membership views. Detection: per-client ejection logs, divergent hit ratios between clients, and a stale-read sampler comparing cache and database. Mitigation: prefer a routing layer (mcrouter or the built-in proxy) that gives all clients one membership view, route a failed server's keys to a short-TTL gutter pool rather than rehashing them across the ring, and send deletes to every candidate location during a membership change. This is the Memcached face of the lost-invalidation problem covered in [Cache Invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/).
+
+:::danger[An exposed cache port leaks or amplifies]
+Memcached historically listened on UDP port 11211 by default; reflected requests to exposed servers produced the 1.35 Tbps attack on GitHub on February 28, 2018, after which release 1.5.6 disabled UDP by default. Redis without authentication on a reachable port lets anyone read every key, overwrite data, or reconfigure the server. Bind both engines to private interfaces, require authentication and TLS where the network is shared, and confirm UDP is off on older Memcached builds.
+:::
+
+### Failure Signatures at a Glance
+
+| Failure | Engine | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|---|
+| Slab calcification | Memcached | Evictions and hit-ratio drop with memory available | Per-class `evicted`, `total_pages`, `slabs_moved` | Slab automove, manual reassign, gradual format rollout |
+| Writes rejected when full | Redis | `OOM` errors on `SET`, stale data | `evicted_keys` zero at `maxmemory` | `allkeys-lru` or `allkeys-lfu` |
+| Fork stall and COW exhaustion | Redis | Latency spike, then OOM kill or write refusal | `latest_fork_usec`, `rdb_last_bgsave_status`, RSS | No snapshots on caches, THP off, memory headroom |
+| Slow command | Redis | Whole shard times out, low CPU | `SLOWLOG`, latency monitor | ACLs on `KEYS`, `UNLINK`, lazy-free |
+| Divergent copies | Memcached client tier | Stale reads after a server flap | Ejection logs, stale-read sampler | Shared routing layer, gutter pool |
+| Exposed port | Both | Data leak or reflection traffic | External scans, egress volume | Private binding, auth, TLS, UDP off |
+
+## Choosing an Engine
+
+Choose Memcached when the cache holds opaque, serialized objects read and written whole; when the application already owns its logic and needs the cache only to remember results; when one pool must use all cores of large machines and individual hot keys must be served at full machine capacity; when tail latency must not depend on forks or background persistence; or when values are large enough that extstore on flash is cheaper than RAM. Large fleets that treat the cache as disposable memory in front of a database, the model of Facebook's memcache and Netflix's EVCache, fit this description, especially when a routing layer already exists.
+
+Choose Redis or Valkey when the cache does work, not just storage: atomic counters with expiry, sliding-window [rate limiting](/distributed-systems/en/resilience/flow-control/rate-limiting/), leaderboards on sorted sets, deduplication sets, partial reads and updates of large structures, or server-side invalidation tracking; when losing a node must fail over to a warm replica rather than send a node's worth of misses to the database; or when a cold restart would overload the source and a snapshot reload is the cheaper warm-up. Configure it as a cache explicitly: memory limit, an `allkeys-*` policy, a deliberate persistence decision, and lazy-free on.
+
+Do not choose Redis for its data structures and then use only `GET` and `SET` on serialized blobs; the fork and replication machinery then costs operational risk for no semantic gain. Do not treat Redis persistence or replication as durability for data whose acknowledged writes must survive a failover, a limit covered in [Redis Cluster Architecture](/distributed-systems/en/data-management/distributed-caching/redis-cluster/), and do not build correctness-critical locks on either engine without the fencing discussed in [Redlock](/distributed-systems/en/coordination/distributed-locking/redlock/). Do not choose Memcached when the design needs atomicity across two keys, because no client-side protocol recreates it; and do not expect adding Memcached servers to fix a request-rate problem caused by wide multigets, because the fan-out arithmetic above keeps every server busy. Whether a remote cache tier is the right layer at all, rather than an in-process cache, is the subject of [Distributed vs. Local Cache](/distributed-systems/en/data-management/distributed-caching/distributed-vs-local/).
+
+:::note[Running both is common]
+Many large systems run Memcached for bulk object caching and Redis or Valkey for counters, queues, and structures. The split follows the semantics each workload needs, and it keeps the fork-and-replication risk confined to the smaller, logic-bearing tier.
+:::
+
+## Further Reading
+
+- Rajesh Nishtala et al., *Scaling Memcache at Facebook*, USENIX NSDI, 2013.
+- Memcached project, *Protocol documentation (protocol.txt) and Flash Storage (extstore)*, docs.memcached.org and the memcached repository, continuously updated.
+- Redis Ltd., *Key eviction* and *Redis persistence*, Redis documentation, continuously updated.
+- Valkey project, *Unlock 1 Million RPS: Experience Triple the Speed with Valkey*, valkey.io blog, 2024.
+- Valkey project, *A new hash table*, valkey.io blog, 2025.
+- Salvatore Sanfilippo, *Random notes on improving the Redis LRU algorithm*, antirez.com, 2016.

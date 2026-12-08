@@ -1,6 +1,254 @@
 ---
 title: "Memcached ve Redis: Mimari Karşılaştırma"
-description: ""
-sidebar:
-  order: 6
+description: Thread modeli, slab ile jemalloc bellek yönetimi, eviction, kalıcılık ve replikasyonun Memcached ve Redis'i nasıl farklı ölçeklediği ve bozduğu.
+lastUpdated: 2026-12-08
 ---
+
+Memcached, çok thread'li ve bellek içi çalışan bir anahtar-değer cache'idir: string anahtarlar altında opak bayt değerleri tutar, bunları önceden ayrılmış bir slab alanında saklar, boyut sınıfı başına bir LRU ile eviction yapar; kalıcılığı, replikasyonu ve diğer sunuculara dair hiçbir bilgisi yoktur. Redis ise tek thread'li bir veri yapısı sunucusudur: string'ler, hash'ler, listeler, kümeler, sıralı kümeler, stream'ler ve daha fazlası, her biri tek bir thread üzerinde birer birer yürütülen komutlarla işlenir; isteğe bağlı olarak diske snapshot alır ve log yazar, asenkron replikasyon yapar ve yerleşik bir sharding moduna sahiptir. Redis 7.2.4'ün Linux Foundation çatalı olan Valkey, Redis'in mimarisini paylaşır; iki hattın ayrıldığı yerlerde bu sayfa bunu açıkça belirtir.
+
+İkisine de cache denir ve ikisi de `GET`'e bir milisaniyenin çok altında cevap verir; bu yüzden ekipler çoğu zaman aralarında API alışkanlığına göre seçim yapar. Oysa seçim mimaridir. Memcached anahtar başına daha az iş yapar ve daha az durumun sahibidir: arka planda fork yoktur, replikasyon akışı yoktur, anahtarlar arası atomiklik yoktur ve makinenin her core'u istek sunar. Redis anahtar başına daha fazla iş yapar ve daha fazlasının sahibidir: zengin yapılar üzerinde atomik çok adımlı işlemler, yeniden başlatmadan sağ çıkabilen veri, devralabilen replikalar. Bunun bedeli, her shard'ın komut yürütmesinin tek bir core ile sınırlanması ve her birinin kendi hata modları olan bir dizi arka plan mekanizmasıdır (fork, rewrite, replikasyon buffer'ları).
+
+Temel denge, semantik ile operasyonel yüzey arasındadır. Redis, normalde bir veritabanı round trip'i ya da bir kilit gerektirecek mantığın cache'te tutulmasına izin verir: sayaçlar, rate-limit pencereleri, liderlik tabloları, tekilleştirme kümeleri. Memcached bu mantığı uygulamaya geri iter ve karşılığında, hataları neredeyse her zaman "bir sunucu gitti ve anahtarları ıskalıyor" şeklinde olan, saf ve stateless bir bellek katmanı gibi davranır. İki motordan birinin önünde hangi cache stratejisinin durduğu [Önbellek Stratejileri](/distributed-systems/tr/data-management/distributed-caching/cache-strategies/) sayfasında, Redis'in nasıl shard'lanıp failover yaptığı ise [Redis Cluster Mimarisi](/distributed-systems/tr/data-management/distributed-caching/redis-cluster/) sayfasında ele alınır. Bu sayfa motorların kendisini inceler.
+
+## Yürütme Modeli: Worker Thread'ler ve Tek Komut Thread'i
+
+İlk fark, bir isteğin nasıl CPU işine dönüştüğüdür; bu, her motorun tek makinede nasıl ölçeklendiğini, hangi atomikliği sunabildiğini ve yavaş bir isteğin diğerlerini nasıl etkilediğini belirler.
+
+```mermaid
+flowchart LR
+    subgraph MC["Memcached process"]
+        L["Listener thread"] --> W1["Worker 1: epoll loop"]
+        L --> W2["Worker 2: epoll loop"]
+        L --> W3["Worker N: epoll loop"]
+        W1 & W2 & W3 --> HT[("Hash table with striped item locks")]
+        BG1["LRU maintainer, crawler, slab mover"] --> HT
+    end
+    subgraph RD["Redis process"]
+        IO["I/O threads: read, parse, write"] --> MT["Main thread: executes every command"]
+        MT --> DS[("Keyspace dict and data structures")]
+        MT -.->|"fork"| CH["Child: RDB or AOF rewrite"]
+        MT -.-> LZ["Lazyfree thread: frees large values"]
+    end
+```
+*Her motorun thread yerleşimi. Memcached'de worker'lar paylaşılan tabloya ince taneli kilitler altında doğrudan dokunur; Redis'te veriye yalnızca ana thread dokunur, diğer tüm thread'ler onun etrafındaki baytlarla ya da bellekle ilgilenir.*
+
+Memcached'de bir listener thread bağlantıları kabul eder ve her birini N worker thread'den birine atar (varsayılan 4, `-t` ile ayarlanır). Her worker kendi event loop'unu çalıştırır, protokolü parse eder ve arama ile yazma işlemlerini doğrudan paylaşılan tek bir hash tablosu üzerinde yapar. Bu tablodaki eşzamanlılık, anahtarın hash'ine göre indekslenen ikincil bir item kilidi tablosuyla yönetilir; böylece iki worker yalnızca aynı kilit dilimine (stripe) düşen anahtarlara dokunduklarında çekişir. Her LRU listesinin kendi kilidi vardır, slab tahsisi kısa süreli global bir kilit alır ve item'lar atomik referans sayaçları taşır; böylece bir istemciye gönderilmekte olan bir item başka bir istemci tarafından altından serbest bırakılamaz. Arka plan thread'leri LRU'yu korur, süresi dolmuş item'ları tarar, belleği slab sınıfları arasında taşır ve hash tablosunu büyütür. Dolayısıyla throughput, kilit dilimleri, slab kilidi ya da ağ arayüzü paylaşılan kaynak hâline gelene kadar core sayısıyla ölçeklenir.
+
+Bunun sağladığı garanti dar ve kesindir: tek bir anahtar üzerindeki her işlem atomiktir. `incr`, `cas` (64 bitlik bir versiyon token'ı üzerinde compare-and-swap), `add` ve `append`, tek bir sunucuda anahtar başına linearizable'dır. İki anahtara yayılan hiçbir şey yoktur. Transaction yoktur, script yoktur ve iki anahtarı tutarlı tek bir anda okumanın yolu yoktur; çok anahtarlı bir `get`, birbirinden bağımsız aramalardan oluşan bir yığındır.
+
+Redis'te tek bir ana thread her komutu, bir sonraki başlamadan önce sonuna kadar yürütür. Her Redis komutunun atomik olması, `MULTI`/`EXEC` transaction'larının ve Lua script'lerinin araya başka iş girmeden çalışması ve bir sıralı küme güncellemesinin, kırpmalı bir liste ekleme işleminin ya da bir hash artırımının hiçbir kilide ihtiyaç duymaması bundandır: yarışılacak eşzamanlı bir değiştirici yoktur. Bedeli, bir shard'ın komut throughput'unun tek bir core ile sınırlı olması ve uzun süren her komutun, yani milyonlarca anahtar üzerinde bir `KEYS`, on milyon alanlı bir hash'in `DEL` ile silinmesi ya da döngü içeren bir Lua script'inin, o shard'ın diğer tüm istemcilerini kendi süresi boyunca durdurmasıdır. Redis'in tek thread'li tasarımı donanım tarafından [Ölçekleme İkilemi](/distributed-systems/tr/foundations/monoliths-to-distributed/scaling-dilemma/) sayfasında incelenir: veriyi core'lar arasında hiç paylaşmadığı için veri üzerindeki cache-coherence trafiğini tamamen ortadan kaldırır.
+
+Redis 6, socket'leri okuyan, istekleri parse eden ve cevapları paralel yazan I/O thread'lerini (`io-threads`, varsayılan olarak kapalı) ekledi; komutları ise hâlâ ana thread seri olarak yürütür. Dağıtılan yapılandırma dosyası, bunların yalnızca en az dört core'lu makinelerde ve Redis gerçekten CPU'ya bağlı olduğunda açılmasını önerir. Valkey 8.0 bu yolu yeniden tasarladı: ana thread okuma, parse etme, yazma, polling ve bellek serbest bırakma işlerini I/O thread'lerine iş olarak devreder ve bir komut grubunu yürütmeden önce anahtarlarını önceden belleğe çeker (prefetch). Valkey projesi, 8 I/O thread, 512 baytlık değerler ve AWS c7g.16xlarge üzerinde 650 istemciyle saniyede yaklaşık 1,19 milyon `SET` isteği raporladı; Valkey 7.2 için bu sayı 360.000'di. Bu, tek bir iş yükü üzerinde yapılmış bir vendor benchmark'ıdır, ama mekanizma geneldir: parse etme ve sistem çağrıları ana thread'den çıktığında geriye kalan seri iş komutun kendisidir ve bir `GET` için bu, bir hash araması ile bir kopyalamadan ibarettir.
+
+İki model "çok thread'li olan daha hızlıdır" demek değildir. Bir Memcached worker'ı da kendi bağlantılarındaki tüm istekleri seri işler; Redis ise tek bir host üzerinde birkaç shard çalıştırarak core'lara yayılabilir. Asıl fark serileştirme birimidir: Memcached bağlantı ve anahtar başına, Redis shard başına serileştirir. Anahtarlar arası atomiklik gerektiren bir tasarım bunu Redis'ten bedavaya alır, Memcached'den ise hiç alamaz; çok sıcak tek bir anahtarın büyük bir makinenin tüm kapasitesiyle sunulması gereken bir tasarım bunu Memcached'den alır, Redis'ten ise tek bir core'luk kapasite alır.
+
+## Bellek: Slab Sınıfları ve Genel Amaçlı Allocator
+
+İkinci fark, her motorun bir bayt bütçesini saklanan item'lara nasıl dönüştürdüğüdür; bu da bellek verimliliğini, eviction'ın ne anlama geldiğini ve motorun değer boyutları değiştiğinde nasıl tepki verdiğini belirler.
+
+### Memcached'in Slab Allocator'ı ve Segmentli LRU
+
+Memcached item başına asla `malloc` çağırmaz. Bellek 1 MB'lık sayfalara bölünür; her sayfa bir slab sınıfına atanır ve o sınıfın boyutunda eşit chunk'lara kesilir. Sınıf boyutları geometrik olarak büyür: varsayılanlarla (64 bit derlemelerde 48 baytlık item başlığı, `-n 48` asgari anahtar-artı-değer alanı ve `-f 1.25` büyüme çarpanı) sınıflar 96, 120, 152, 192, 240, 304, 384, 480, 600, 752, 944, 1.184 bayt diye yarım sayfaya kadar devam eder. Bir item; başlığını, isteğe bağlı 8 baytlık CAS değerini, anahtarını, flag'lerini ve değerini alabilen en küçük chunk'ta saklanır. 512 KB'tan büyük item'lar birden fazla chunk'a zincirlenir; varsayılan azami item boyutu 1 MB'tır (`-I` bunu 1 GB'a kadar yükseltir).
+
+```mermaid
+block-beta
+    columns 4
+    A["Class 5: 240 B chunks"]:1 P1["Page: 4369 chunks"]:1 P2["Page: 4369 chunks"]:1 P3["Page: 4369 chunks"]:1
+    B["Class 6: 304 B chunks"]:1 P4["Page: 3449 chunks"]:1 P5["Page: 3449 chunks"]:1 E1["free page pool"]:1
+    C["Class 9: 600 B chunks"]:1 P6["Page: 1747 chunks"]:1 E2["evicting at its LRU tail"]:2
+```
+*Slab yerleşimi: boyut sınıflarına atanmış ve her biri eşit chunk'lara kesilmiş 1 MB'lık sayfalar. Eviction bir sınıfın içinde gerçekleşir; bu yüzden diğer sınıflar artık ihtiyaç duymadıkları belleği tutarken 9. sınıf eviction yapıyor olabilir.*
+
+Bu yerleşimin sonucu, her eviction kararının bir slab sınıfına yerel olmasıdır. 9. sınıf bir chunk'a ihtiyaç duyduğunda ve boş sayfa kalmadığında, 5. sınıf günlerdir kimsenin okumadığı item'larla dolu sayfalar tutsa bile Memcached 9. sınıfın LRU kuyruğundan eviction yapar. Buna slab kireçlenmesi (slab calcification) denir: belli bir değer boyutu dağılımı altında sınıflara atanmış bellek, dağılım değiştiğinde orada kalır. Slab yeniden dengeleyicisi (`slab_reassign`) ve onun otomatik taşıyıcısı (`slab_automove`), 1.5.0'dan beri varsayılan olarak açıktır; içeriklerini evict ederek ya da yer değiştirerek tüm sayfaları sınıflar arasında taşırlar. Bu etkiyi sınırlar ama tamamen ortadan kaldırmaz: taşımalar sayfa sayfa yapılır ve eviction baskısına tepki olarak gerçekleşir, dolayısıyla ani bir kayma büyüyen sınıfta yine bir süre eviction'a yol açar.
+
+Her sınıfın içinde Memcached'in varsayılan LRU'su HOT, WARM ve COLD listelerine bölünmüştür (kısa TTL'li item'lar için isteğe bağlı bir TEMP listesi de vardır). Yeni item'lar HOT'a girer; HOT'un ya da COLD'un dibine ulaşmadan önce en az iki kez okunan bir item WARM'a geçer; HOT ve WARM sınırlandırılmıştır (varsayılan olarak sınıf belleğinin %20'si ve %40'ı) ve COLD'a boşalır; eviction COLD'un kuyruğundan yapılır. Çok sayıda anahtarın bir kerelik taranması HOT üzerinden COLD'a akar ve WARM'daki aktif kümeyi yerinden etmeden dışarı çıkar. Bu karıştırmayı arka planda bir maintainer thread yapar; böylece okumaların çoğu hiç LRU kilidi almaz. Bir crawler thread de süresi dolmuş item'ları kuyruğa ulaşmadan geri kazanır.
+
+Bu bellek modelinde allocator parçalanması yoktur, çünkü chunk'lar sabit boyutludur ve sayfalar bütün olarak yeniden atanır. İsraf bunun yerine içseldir: bir item'ın boyutu ile chunk boyutu arasındaki fark; en kötü durumda büyüme çarpanıyla yaklaşık %20'de sınırlıdır, tipik olarak bunun yarısıdır.
+
+### jemalloc Üzerinde Redis: Anahtar Başına Nesneler ve Örneklemeli Eviction
+
+Redis her anahtarı, değeri ve hash tablosu girdisini jemalloc üzerinden ayırır. Redis 7.x yerleşiminde bir string anahtar; bir hash tablosu girdisine, küçük bir başlığı olan bir anahtar string'ine ve değeri gösteren bir nesne başlığına mal olur; her biri jemalloc'un boyut sınıflarına yukarı yuvarlanır. TTL'li bir anahtar, anahtarları sona erme zamanlarına eşleyen ikinci bir tabloya bir girdi daha ekler. Küçük toplu yapılar kompakt kodlamalarla saklanır: yapılandırılabilir eşiklerin altındaki bir hash, küme ya da sıralı küme, ayrı ayrı ayrılmış girdilerden oluşan bir tablo yerine bitişik tek bir listpack ya da intset'tir. Bir nesnenin alanlarını küçük bir hash olarak saklamanın, alan başına bir anahtar kullanmaktan çoğu zaman daha bellek verimli olmasının nedeni budur. Valkey 8.1, zincirli sözlüğü cache line boyutunda bucket'lar kullanan ve anahtarı nesnenin içine gömen bir hash tablosuyla değiştirdi; Valkey projesi bunun anahtar başına kabaca 20 bayt, sona erme süresi olan anahtarlarda ise kabaca 30 bayt tasarruf sağladığını raporluyor. Dolayısıyla anahtar başına ek yük versiyona bağlıdır ve tek güvenilir sayı, temsilî anahtarlar üzerinde `MEMORY USAGE` ile yapılan bir ölçümdür.
+
+Ayırmalar değişken boyutlu ve uzun ömürlü olduğu için Redis belleği parçalanır: çok sayıda küçük değeri serbest bırakmak jemalloc sayfalarında işletim sistemine geri verilmeyen boşluklar bırakır. `INFO memory`, `mem_fragmentation_ratio` değerini (resident belleğin mantıksal belleğe oranı) raporlar; aktif defragmentasyon (`activedefrag`, varsayılan olarak kapalı, yalnızca jemalloc derlemelerinde) canlı ayırmaları kompakt sayfalara taşır, bedeli ise ana thread üzerinde CPU'dur.
+
+Eviction sınıf başına değil, globaldir ve yaklaşıktır. `used_memory`, `maxmemory`'yi aştığında Redis politikaya bağlı olarak anahtar uzayından ya da TTL'li anahtarlardan `maxmemory-samples` kadar (varsayılan 5) anahtar örnekler, küçük bir havuzdan en iyi adayı evict eder ve sınırın altına inene kadar tekrarlar. LRU politikaları nesne başına 24 bitlik bir erişim saati kullanır; LFU politikaları aynı bitleri, zamanla azalan (`lfu-decay-time` 1 dakika) logaritmik bir erişim sayacı (`lfu-log-factor` 10) olarak yeniden kullanır. En çok önem taşıyan politika varsayılan olandır: `maxmemory-policy noeviction`. Sınıra ulaşıldığında bellek gerektiren yazmaları `OOM` hatasıyla reddeder ve hiçbir şeyi evict etmez. Varsayılan politikayla cache olarak dağıtılmış bir Redis instance'ı cache değildir; dolduğunda yazmaları başarısız kılan bir veri deposudur.
+
+:::caution[Redis kutudan cache olarak değil, veritabanı olarak çıkar]
+Redis kurulduğu hâliyle 64 bit derlemelerde bellek sınırı olmadan çalışır, hiçbir şeyi evict etmez (`noeviction`) ve `stop-writes-on-bgsave-error yes` ile birlikte belli bir takvimde RDB snapshot'ları alır. Cache olarak kullanılacaksa `maxmemory`'nin host belleğinden fork ve buffer payı düşüldükten sonra kalanın altında ayarlanması, bir `allkeys-lru` ya da `allkeys-lfu` politikası ve snapshot'ların ya kapatılması (`save ""`) ya da bilinçli olarak boyutlandırılması gerekir. Yönetilen servisler bu varsayılanların bazılarını değiştirir; açık kaynak ya da vendor varsayılanını varsaymak yerine geçerli yapılandırmayı `CONFIG GET` ile okuyun.
+:::
+
+### Sayısal Örnek: Tek Bir Cache Katmanı İçin Bellek, Fan-Out ve Core'lar
+
+Her biri 30 baytlık bir anahtar ve 200 baytlık serileştirilmiş bir değerden oluşan, hepsi TTL'li 200 milyon item tutan ve tepe noktasında saniyede 800.000 okuma sunan bir oturum ve profil cache'i varsayalım. Aşağıdaki tüm ek yük değerleri örnek amaçlı yaklaşık değerlerdir; donanım almadan önce gerçeklerini ölçün.
+
+Memcached'de bir item kabaca 48 bayt başlık, 8 bayt CAS, 31 bayt anahtar, birkaç bayt flag ve sonlandırıcı ile 200 baytlık değerden oluşur, yani yaklaşık 290 bayttır ve 304 baytlık sınıfa düşer: yaklaşık %5 içsel israf. 200 milyon item için yaklaşık 61 GB chunk ve buna ek olarak hash tablosu gerekir (ikinin kuvveti olarak boyutlandırılan bucket başına 8 bayt, bu sayıda yaklaşık 2 GB). Dolayısıyla sunucu başına 64 GB bellek sınırıyla, replikasyon ya da pay hesaba katılmadan önce, veri iki sunuculuk yer tutar.
+
+Redis 7.x'te sona erme tablosu girdisi dahil anahtar başına yaklaşık 90 bayt ek yük varsayalım; buna değerin kendi ayırması eklenir ve string başlığıyla birlikte 200 baytlık bir değer 224 baytlık jemalloc sınıfına yuvarlanır. Item başına yaklaşık 345 bayt, parçalanmadan önce 69 GB eder. 1,2'lik bir parçalanma oranıyla resident küme yaklaşık 83 GB olur. Valkey 8.1'in TTL'li anahtar başına raporladığı yaklaşık 30 baytlık tasarruf, mantıksal değeri kabaca 63 GB'a indirir. Küçük değerlerde bellek faturasını motorun manşet verimliliği değil, anahtar başına ek yük belirler; çok sayıda küçük anahtarı kullanıcı başına tek bir hash'e taşımak, motor seçiminden daha önemli olabilir.
+
+Fan-out ise CPU tablosunu değiştirir. Her sayfa görüntülemesinin, anahtarın hash'ine göre `N` sunucuya dağıtılmış 100 anahtarlık tek bir çok anahtarlı okuma yaptığını varsayalım. Dokunulan sunucuların beklenen sayısı `N * (1 - (1 - 1/N)^100)` olur.
+
+```mermaid
+xychart-beta
+    title "Servers touched by one 100-key multiget (expected)"
+    x-axis "Servers in pool N" [5, 10, 20, 40, 80, 160]
+    y-axis "Distinct servers contacted" 0 --> 170
+    line [5, 10, 19.9, 36.8, 57.3, 74.5]
+    line [5, 10, 20, 40, 80, 160]
+```
+*Alt çizgi: 100 anahtarlık istek başına temas edilen beklenen farklı sunucu sayısı. Üst çizgi: havuz boyutu. Yukarıdaki tekdüze hash formülünden hesaplanmıştır.*
+
+Yaklaşık 20 sunucuya kadar her sayfa görüntülemesi her sunucuya temas eder. 40 sunucuda her sunucu sayfa görüntülemelerinin hâlâ %92'sinden istek alır; dolayısıyla havuzu 20'den 40 sunucuya çıkarmak sunucu başına baytları yarıya indirir ama sunucu başına istek hızını neredeyse hiç düşürmez. Sunucu başına istek hızı ancak 80 sunucudan sonra anlamlı biçimde düşer. Küçük değerlerde istek başına iş, yani sistem çağrıları, paket ve parse etme baskındır; bu yüzden multiget ağırlıklı bir havuza sunucu eklemek istek kapasitesi değil, bellek satın alır. Saniyedeki 800.000 anahtar okuması her biri 100 anahtarlık 8.000 sayfa görüntülemesi olarak gelirse, 40 sunuculuk bir havuzda sunucu başına saniyede yaklaşık 7.400 istek düşer; bu iki motor için de önemsizdir. Aritmetik, istek başına anahtar sayısı binlere ya da havuz yüzlere çıktığında önem kazanır ve çözüm motor seçimi değil yerleşimdir: küçük ve sıcak anahtar ailelerini, Facebook'un memcache makalesinde anlatıldığı gibi, daha küçük bir havuzun her sunucusuna replike etmek ya da Redis Cluster'da bir sayfanın anahtarlarını tek bir hash tag altında toplayarak tek isteğin tek shard'a dokunmasını sağlamak. Sıcak anahtar replikasyonu [Çarpıklık ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasında ele alınır.
+
+Core sayısı serileştirme biriminden çıkar. 8 worker'lı bir Memcached sunucusu büyük bir makinenin tüm core'larını tek bir havuzun isteklerine harcayabilir. Bir Redis shard'ının komut yürütmesi ise tek bir core'dur. Bir shard'ın (gerçek instance tipinde, pipelining ve I/O thread'leri production'daki gibi ayarlanmış olarak) gecikme hedefinde saniyede örneğin 150.000 tek anahtarlı `GET` taşıdığı ölçülürse, 800.000 okumalık bir tepe en az altı shard'lık ana thread gerektirir ve her sıcak anahtar kendi tek shard'ının sunabildiğiyle sınırlanır. Aynı tepe Memcached'de belleğin gerektirdiği kadar sunucu ister ve en sıcak anahtar tek bir core ile değil, tek bir makineyle sınırlanır.
+
+## Motorun Sahiplendikleri: Kalıcılık, Replikasyon ve Dağıtım
+
+Üçüncü fark, sunucunun komutlara cevap vermenin ötesinde neyin sorumluluğunu aldığıdır. Memcached kendi belleği dışında hiçbir şeyin sorumluluğunu almaz; dağıtımı ve yedekliliği istemcilere ya da proxy'lere bırakır. Redis ise kalıcılığın, replikasyonun ve cluster modunda partition'lama ile failover'ın sorumluluğunu alır.
+
+### Memcached: Dağıtım ve Yedeklilik Sunucunun Dışında Yaşar
+
+Bir Memcached sunucusu diğer sunucular hakkında hiçbir şey bilmez. İstemciler anahtarları sunuculara neredeyse her zaman consistent hashing ile eşler; örneğin [Consistent Hashing](/distributed-systems/tr/data-management/data-partitioning/consistent-hashing/) sayfasında anlatılan ketama şeması sayesinde bir sunucu eklemek ya da çıkarmak yalnızca onun payındaki anahtarları yeniden eşler. Yedeklilik istendiğinde bir yönlendirme katmanında kurulur: Facebook'un mcrouter'ı ya da Memcached'in kendi yerleşik proxy'si (1.6.23'ten itibaren kullanılabilir olarak belgelenmiştir) istekleri havuzlara yönlendirir, birkaç havuza birden yazabilir ve okumaları zone'lar arasında failover ettirebilir. Netflix'in EVCache'i de aynı modeli izler; istemci kütüphaneleri her availability zone'daki bir cache kopyasına yazar. Bunların hiçbiri veritabanı anlamında replikasyon değildir: log yoktur, kopyalar arasında sıralama yoktur ve bir kopya bir yazmayı kaçırdıktan sonra yetişme mekanizması yoktur; bu yüzden kopyalar TTL'ler ya da silmeler onları geri getirene kadar ayrışır.
+
+Yeniden başlatıldığında bir Memcached sunucusu boştur. 1.5.18'den beri yeniden başlatılabilir cache seçeneği (`-e` ile tmpfs üzerinde bir bellek dosyası), düzgün durdurulmuş bir sürecin belleğine yeniden bağlanmasını sağlar; bu planlı yükseltmelere yardımcı olur, ama çökmelere ya da host değişimine değil. Harici depolama (extstore, 1.5.4'te deneysel olarak tanıtıldı), varsayılan olarak en az 512 bayt olan değerleri flash'a taşırken anahtarları ve item başlıklarını RAM'de tutar; büyük değerli iş yüklerinde kapasiteyi bir büyüklük mertebesi artırır. O da yeniden başlatmadan sağ çıkmaz.
+
+### Redis: Kalıcılık, Replikasyon ve Fork
+
+Redis iki şekilde kalıcılık sağlayabilir. Bir RDB snapshot'ı süreç fork edilerek alınır: child süreç veri kümesini bir dosyaya yazarken parent sunmaya devam eder ve işletim sisteminin copy-on-write mekanizmasına güvenir; böylece yalnızca parent'ın snapshot sırasında değiştirdiği sayfalar çoğaltılır. Append-only dosya (AOF) her yazma komutunu loglar ve `appendfsync`'e göre fsync edilir (varsayılan `everysec`; yani bir çökmede yaklaşık bir saniyelik onaylanmış yazma kaybolabilir); periyodik rewrite'lar da fork eder. Write-ahead log'un genel mekaniği [Write-Ahead Log](/distributed-systems/tr/data-management/storage-engines/write-ahead-log/) sayfasında ele alınır. Replikasyon yazma komutlarını replikalara asenkron olarak akıtır ve bir replikanın tam yeniden senkronizasyonu da snapshot için fork eder. Üç yol da tek bir mekanizmayı paylaşır ve Redis'in karakteristik operasyonel risklerinin kaynağı bu mekanizmadır: fork'un kendisi, sayfa tabloları kopyalanırken ana thread'i duraklatır; bu süre büyük veri kümelerinde daha uzun, transparent huge pages açıkken çok daha uzundur. Copy-on-write ise yoğun yazma altında snapshot süresince instance'ın resident belleğini iki katına çıkarabilir.
+
+Replikasyon, failover ve kayıp pencereleri [Redis Cluster Mimarisi](/distributed-systems/tr/data-management/distributed-caching/redis-cluster/) sayfasında, temel teori ise [Lider Tabanlı Replikasyon](/distributed-systems/tr/data-management/replication/leader-based-replication/) sayfasında ele alınır; buradaki mesele karşıtlıktır. Bir Redis replikası okuma sunabilen ve sıcak veriyle saniyeler içinde devralabilen bir kopya tutar; bu da bir cache node'unun kaybını bir miss fırtınasından bir failover'a dönüştürür. Bir Memcached havuzu ise o node'un anahtarlarını kaybeder ve onları veritabanından yeniden doldurur; bu senaryo [Önbellek Stratejileri](/distributed-systems/tr/data-management/distributed-caching/cache-strategies/) sayfasında sayısal olarak incelenir. Replikanın belleğine değip değmeyeceği, cache'in arkasındaki veritabanının bir node'luk miss'i kaldırıp kaldıramayacağına bağlıdır.
+
+:::tip[Cache'te kalıcılık güvenlikle değil, sıcak yeniden başlatmayla ilgili bir seçimdir]
+Doğruluk kaynağı bir veritabanıysa, Redis cache'indeki bir RDB snapshot'ı yalnızca yeniden başlatma sonrası sıcak bir cache satın alır ve bedeli belli bir takvimde yapılan bir fork'tur. Soğuk bir yeniden başlatma veritabanını dakikalarca aşırı yükleyecekse buna değer; replikalar zaten sıcak failover sağlıyorsa saf risktir. Bunu bilinçli olarak kararlaştırın ve snapshot'lar açık kalacaksa host'a tepe yazma yükü altındaki copy-on-write için yeterli bellek verin.
+:::
+
+### Protokol ve Özellik Yüzeyi
+
+Memcached bir metin protokolü ve daha yeni meta protokolünü (`mg`, `ms`, `md`, `ma`, `mn`) konuşur. Meta protokolünün tek harfli flag'leri, eskiden ayrı komutlar ve artık kullanımdan kaldırılmış binary protokol gerektiren işleri kapsar: değerle birlikte CAS, TTL ve son erişim zamanını döndürmek; okuma sırasında TTL'yi yenilemek; silme sırasında item'ı kaldırmak yerine bayat olarak işaretlemek (`I` ile `md`); ve diğerleri eski değeri alırken bayat ya da süresi dolmak üzere olan bir item'ı yeniden cache'leme için tam olarak tek bir istemciye "win" flag'i vermek. Bunlar [Cache Stampede ve Thundering Herd](/distributed-systems/tr/data-management/distributed-caching/cache-stampede/) sayfasında anlatılan stale-while-revalidate ve tek yeniden cache'leme mekanizmalarının sunucuda uygulanmış hâlidir. Redis RESP konuşur ve tam veri yapısı komut setini, sunucu tarafı Lua ve function'ları, publish/subscribe'ı, stream'leri, keyspace bildirimlerini ve sunucu destekli istemci tarafı cache'lemeyi ([Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasında ele alınır) sunar. İkisi de TLS destekler; Memcached SASL ya da basit bir auth dosyasıyla, Redis ise parolalar ve kullanıcı başına erişim kontrol listeleriyle (ACL) kimlik doğrular.
+
+## Motorların Production'da Karşılaştırılması
+
+| Boyut | Memcached | Redis / Valkey | Ne zaman tercih edilmeli |
+|---|---|---|---|
+| Komut yürütme | Çok thread'li, anahtar başına kilitler | Shard başına tek ana thread; I/O thread'leri isteğe bağlı | Büyük makinelerde tek büyük havuz için Memcached; atomik çok adımlı işlemler önemliyse Redis |
+| Atomiklik | Tek anahtar (`cas`, `incr`, `add`) | Her komut, `MULTI`/`EXEC`, tek shard'ın anahtarları üzerinde Lua | Mantık içeren sayaçlar, rate limit'ler, tekilleştirme kümeleri için Redis |
+| Değerler | Opak baytlar, varsayılan 1 MB sınırı | Tipli yapılar, 512 MB'a kadar string'ler | Büyük bir değerin kısmi okunması ya da güncellenmesi yaygınsa Redis |
+| Bellek modeli | Slab sınıfları, içsel israf, kireçlenme | jemalloc, parçalanma, küçük yapılar için kompakt kodlamalar | Tekdüze, orta boy blob'lar için Memcached; çok sayıda minik alan için Redis hash'leri |
+| Eviction | Sınıf başına segmentli LRU, taramaya dayanıklı | Global örneklemeli LRU ya da LFU; varsayılan `noeviction` | Redis eviction için ayarlandıktan sonra ikisi de |
+| Yeniden başlatma | Boş (sıcak yeniden başlatma yalnızca düzgün durdurmada) | İsteğe bağlı RDB/AOF yüklemesi | Soğuk cache veritabanını aşırı yükleyecekse Redis |
+| Yedeklilik | İstemci ya da proxy birkaç havuza yazar | Asenkron replikalar, Sentinel ya da Cluster failover'ı | Node kaybı miss fırtınasına dönüşmemeliyse Redis |
+| Dağıtım | İstemci tarafı consistent hashing ya da proxy | Redis Cluster slot'ları ya da proxy | Yönlendirme katmanı zaten varsa Memcached |
+| Arka plan işi | LRU bakımı, slab taşımaları | Snapshot için fork, AOF rewrite, tam senkronizasyonlar | Kuyruk gecikmesi fork'lara bağlı olmamalıysa Memcached |
+| Büyük değer kapasitesi | Flash üzerinde extstore | Açık kaynak Redis ve Valkey'de yalnızca RAM | RAM'e sığmayan büyük değerler için Memcached |
+
+Tablonun son satırı ile "Yeniden başlatma" satırı aynı karara iki yönden işaret eder. Memcached'in modeli kapasiteyi ucuza ölçekler ve veritabanının hâlâ sahip olduğu veriyi kaybederek bozulur; Redis'in modeli veriyi daha özenle tutar ve bunu yaparken daha fazla şekilde bozulur. Lisanslama ayrı bir eksendir: Memcached BSD lisanslıdır; Redis lisans değişiklikleri ve Valkey çatalı [Redis Cluster Mimarisi](/distributed-systems/tr/data-management/distributed-caching/redis-cluster/) sayfasında özetlenir. Yönetilen servisler (Amazon ElastiCache Memcached, Redis OSS ve Valkey; Google Cloud Memorystore diğerlerinin yanında Memcached ve Valkey sunar) daemon operasyonlarını ortadan kaldırır, ama yukarıdaki mimari farkları kaldırmaz.
+
+Her motoru iyi huylu bir cache'e dönüştüren ayarlar azdır ve çoğu varsayılanları düzeltir:
+
+```shell
+# Memcached: 60 GB arena, 16 workers, connection cap, UDP off (default since 1.5.6)
+memcached -m 61440 -t 16 -c 65536 -U 0 -o modern
+# Watch pages per class and per-class evictions
+echo "stats slabs" | nc -q1 cache01 11211 | grep total_pages
+echo "stats items" | nc -q1 cache01 11211 | grep -E ":evicted |:evicted_time"
+# Redis/Valkey cache profile, applied at runtime (persist in the config file too)
+redis-cli CONFIG SET maxmemory 48gb             # leave room for buffers and fork COW
+redis-cli CONFIG SET maxmemory-policy allkeys-lfu
+redis-cli CONFIG SET save ""                    # no RDB snapshots on a pure cache
+redis-cli CONFIG SET lazyfree-lazy-eviction yes # free evicted values off the main thread
+```
+
+Lazy-free ayarları, iki Redis hattının nasıl ayrıştığını gösterir: Redis `lazyfree-lazy-eviction`, `lazyfree-lazy-expire`, `lazyfree-lazy-server-del` ve `lazyfree-lazy-user-del` ayarlarını `no` olarak dağıtırken Valkey bunları `yes` olarak dağıtır; yani aynı büyük değerin eviction'ı birinde ana thread'i bloklar, diğerinde bloklamaz. Memcached tarafında `-o modern` hâlâ kabul edilir ama şu anda hiçbir şeyi değiştirmez: bir zamanlar açtığı segmentli LRU, maintainer, crawler ve slab otomatik taşıyıcısı güncel 1.6 sürümlerinde varsayılandır. Redis için `io-threads` yapılandırma dosyasına yazılmalıdır, çünkü birçok sürüm onu çalışma anında kabul etmez.
+
+## Hata Modları ve İmzaları
+
+### Değer Boyutu Kayması Sonrası Slab Kireçlenmesi
+
+Tetikleyici: bir deploy serileştirmeyi değiştirir (yeni bir alan, bir sıkıştırma değişikliği) ve medyan değer başka bir slab sınıfına kayar. Belirtiler: `stats` diğer sınıfların bol bellek kullandığını gösterirken isabet oranı düşer ve eviction'lar artar; yeni sınıftaki item'lar saatler yerine dakikalar yaşar. Tespit: `stats items`'tan sınıf başına `evicted` ve `evicted_time`, `stats slabs`'tan sınıf başına `total_pages` ve otomatik taşıyıcının çalıştığını doğrulamak için `stats`'tan `slabs_moved`. Hafifletme: `slab_automove`'un açık olduğunu doğrulamak, bilinen bir kayma için taşımaları `slabs reassign` ile elle tetiklemek ve planlı değişikliklerde yeni formatı kademeli olarak yaymak ki otomatik taşıyıcı yetişebilsin. Toparlanma, sınıf başına sayfa sayıları yeni dağılıma uyduğunda tamamlanır.
+
+### Dolu Bir Redis Cache'inde Reddedilen Yazmalar
+
+Tetikleyici: varsayılan `noeviction` politikasıyla ya da bazı anahtarların TTL'si yokken bir `volatile-*` politikasıyla dağıtılmış Redis `maxmemory`'ye ulaşır. Belirtiler: okumalar başarılı olur, yazmalar `OOM command not allowed when used memory > 'maxmemory'` hatasıyla başarısız olur; başarısız bir `SET`'i ölümcül saymayan uygulamalar sessizce tazelemeyi bırakır ve cache giderek eskiyen veri sunar. Tespit: `used_memory` `maxmemory`'de dururken sıfırda sabit kalan `evicted_keys`; reddedilen komut sayaçları; istemci tarafı `SET` hata oranları. Hafifletme: çalışma anında bir `allkeys-*` politikasına geçmek. Cache olmayan bir Redis'te aynı imza doğru davranıştır; bu yüzden politika şablona göre değil, instance başına seçilmelidir.
+
+### Fork Duraklaması ve Copy-on-Write Tükenmesi
+
+Tetikleyici: büyük ve yoğun yazma alan bir instance'ta zamanlanmış bir RDB kaydı, AOF rewrite'ı ya da bir replikanın tam yeniden senkronizasyonu.
+
+```mermaid
+timeline
+    title Illustrative fork incident on a 40 GB Redis cache with default save points
+    T+0s : Save point reached, main thread forks
+         : Page-table copy pauses the main thread for hundreds of ms
+    T+1s : Clients see a latency spike and some time out and retry
+    T+30s : Peak write load dirties pages, copy-on-write grows RSS toward 80 GB
+    T+45s : Host memory exhausted, kernel OOM killer selects a process
+    T+46s : Child killed, save fails, stop-writes-on-bgsave-error rejects all writes
+    T+5min : Operator disables save points and clears the error with a successful BGSAVE
+```
+*Bir kalıcılık varsayılanının cache'te nasıl yazma kesintisine dönüştüğünü gösteren varsayımsal bir akış; gerçek bir olay değildir. Child yerine parent öldürülürse sonuç node'un tamamen kaybıdır.*
+
+Burada iki bağımsız etki birbirini büyütür. Fork duraklaması sayfa tablolarının boyutuyla orantılıdır; veri kümesiyle büyür ve shard'ın tüm istemcilerinde bir gecikme sıçraması olarak görünür; `INFO stats` bunu `latest_fork_usec` olarak raporlar. Copy-on-write maliyeti ise child çalışırken parent'ın kaç sayfaya yazdığıyla orantılıdır; yazma hızı ve snapshot süresiyle büyür ve host'un belleği bitene kadar görünmezdir. Kayıt noktaları varken varsayılan olan `stop-writes-on-bgsave-error yes` ile başarısız bir snapshot, ardından cache'i bir kayıt başarılı olana kadar salt okunur bir depoya çevirir. Tespit: `latest_fork_usec`, `rdb_last_bgsave_status`, `rdb_bgsave_in_progress` sırasında resident belleğin host belleğine oranı ve kernel OOM-killer logları. Hafifletme: saf cache'lerde snapshot'ları kapatmak, Redis dokümantasyonunun önerdiği gibi transparent huge pages'i kapatmak, fork eden instance'larda `maxmemory`'yi host belleğinin epey altında tutmak ve her fork küçük kalsın diye shard'ları boyutlandırmak. Memcached'in bir karşılığı yoktur: asla fork etmez.
+
+### Tek Bir Yavaş Komutun Shard'ı Bloklaması
+
+Tetikleyici: bir hata ayıklama oturumundan gelen `KEYS *`, çok gigabaytlık bir yapının senkron `DEL` ile silinmesi, lazy-free kapalıyken büyük bir değerin evict edilmesi ya da döngüye giren bir Lua script'i. Belirtiler: host'taki CPU ılımlı kalırken bir shard'ın tüm istemcileri aynı anda timeout'a düşer; retry'lar birikir. Tespit: `SLOWLOG GET`, latency monitor açıkken `LATENCY LATEST`, `blocked_clients` ve bağlı istemci sayısındaki sıçramalar. Hafifletme: `KEYS` ve benzeri komutları ACL'lerle yeniden adlandırmak ya da kapatmak, `SCAN` ve `UNLINK` kullanmak, lazy-free seçeneklerini açmak ve script çalışma süresini sınırlamak. Memcached'deki karşılığı tasarım gereği sınırlıdır: hiçbir komut anahtar uzayını dolaşmaz ve yavaş bir istemci tüm sunucuyu değil, yalnızca bir worker'ın döngüsünü meşgul eder.
+
+### Gidip Gelen Bir Memcached Sunucusundan Sonra Ayrışan Kopyalar
+
+Tetikleyici: otomatik host çıkarma (Memcached istemcilerinde yaygın bir seçenek) özelliği olan bir istemci kütüphanesi, birkaç timeout sonrasında bir sunucuyu havuzdan çıkarır ve daha sonra geri ekler; bu sırada diğer istemciler aynı hataları görmez.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Client A
+    participant B as Client B
+    participant S1 as Server S1
+    participant S2 as Server S2
+    participant DB as Database
+    A->>S1: get user:7 times out, S1 ejected by A only
+    Note over A: A now hashes user:7 to S2
+    A->>DB: Miss on S2, load user:7 version 1
+    A->>S2: set user:7 v1
+    B->>DB: Update user:7 to version 2
+    B->>S1: delete user:7 succeeds, S1 is healthy for B
+    A->>S2: get user:7 returns v1, stale until TTL
+    Note over A,S2: Delete went to the server B believes owns the key
+```
+*Havuza farklı gözlerle bakan iki istemci. Her kopya anahtar başına atomikliğe uyar, ama geçersizleştirmeler yalnızca bir kopyaya ulaşır.*
+
+Kusur 6. adımdadır: geçersizleştirme B'nin halkasının işaret ettiği sunucuya gider ve A, 4. adımda S2 üzerinde oluşturduğu kopyayı tam bir TTL boyunca okumaya devam eder. A, S1'i geri eklediğinde, çıkarmadan önce orada kalmış daha eski bir kopyayı da okuyabilir. Motorda hiçbir şey bunu tespit etmez, çünkü her sunucu tek başına doğrudur; tutarsızlık istemcilerin üyelik görüşlerindedir. Tespit: istemci başına çıkarma logları, istemciler arasında ayrışan isabet oranları ve cache ile veritabanını karşılaştıran bir bayat okuma örnekleyicisi. Hafifletme: tüm istemcilere tek bir üyelik görüşü veren bir yönlendirme katmanını (mcrouter ya da yerleşik proxy) tercih etmek, başarısız bir sunucunun anahtarlarını halkaya yeniden hash'lemek yerine kısa TTL'li bir gutter havuzuna yönlendirmek ve bir üyelik değişikliği sırasında silmeleri her aday konuma göndermek. Bu, [Önbellek Geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/) sayfasında ele alınan kayıp geçersizleştirme probleminin Memcached'deki yüzüdür.
+
+:::danger[Açıkta kalan bir cache port'u veri sızdırır ya da saldırıyı büyütür]
+Memcached tarihsel olarak varsayılan olarak UDP 11211 port'unu dinliyordu; açıkta kalan sunuculara yansıtılan istekler 28 Şubat 2018'de GitHub'a yönelik 1,35 Tbps'lik saldırıyı üretti ve ardından 1.5.6 sürümü UDP'yi varsayılan olarak kapattı. Erişilebilir bir port'ta kimlik doğrulamasız çalışan Redis, herkesin her anahtarı okumasına, veriyi üzerine yazmasına ya da sunucuyu yeniden yapılandırmasına izin verir. İki motoru da özel arayüzlere bağlayın, ağın paylaşıldığı yerlerde kimlik doğrulama ve TLS isteyin ve eski Memcached derlemelerinde UDP'nin kapalı olduğunu doğrulayın.
+:::
+
+### Hata İmzalarının Özeti
+
+| Hata | Motor | Dışarıdan belirti | Tespit sinyali | Hafifletme |
+|---|---|---|---|---|
+| Slab kireçlenmesi | Memcached | Bellek varken eviction ve isabet oranı düşüşü | Sınıf başına `evicted`, `total_pages`, `slabs_moved` | Slab automove, elle reassign, kademeli format yayılımı |
+| Doluyken reddedilen yazmalar | Redis | `SET`'te `OOM` hataları, eskiyen veri | `maxmemory`'de sıfır `evicted_keys` | `allkeys-lru` ya da `allkeys-lfu` |
+| Fork duraklaması ve COW tükenmesi | Redis | Gecikme sıçraması, ardından OOM kill ya da yazma reddi | `latest_fork_usec`, `rdb_last_bgsave_status`, RSS | Cache'lerde snapshot yok, THP kapalı, bellek payı |
+| Yavaş komut | Redis | Tüm shard timeout'a düşer, CPU düşük | `SLOWLOG`, latency monitor | `KEYS` için ACL, `UNLINK`, lazy-free |
+| Ayrışan kopyalar | Memcached istemci katmanı | Sunucu gidip geldikten sonra bayat okumalar | Çıkarma logları, bayat okuma örnekleyicisi | Ortak yönlendirme katmanı, gutter havuzu |
+| Açıkta kalan port | İkisi de | Veri sızıntısı ya da yansıma trafiği | Harici taramalar, çıkış trafiği hacmi | Özel bağlama, kimlik doğrulama, TLS, UDP kapalı |
+
+## Motor Seçimi
+
+Cache bütün olarak okunup yazılan opak, serileştirilmiş nesneler tutuyorsa; uygulama mantığına zaten sahipse ve cache'e yalnızca sonuçları hatırlamak için ihtiyaç duyuyorsa; tek bir havuzun büyük makinelerin tüm core'larını kullanması ve tek tek sıcak anahtarların tam makine kapasitesiyle sunulması gerekiyorsa; kuyruk gecikmesi fork'lara ya da arka plan kalıcılığına bağlı olmamalıysa; ya da değerler flash üzerindeki extstore'un RAM'den ucuz olacağı kadar büyükse Memcached'i seçin. Cache'i bir veritabanının önünde atılabilir bellek olarak gören büyük filolar, yani Facebook'un memcache'i ve Netflix'in EVCache modeli, bu tanıma uyar; özellikle bir yönlendirme katmanı zaten varsa.
+
+Cache yalnızca saklama değil iş yapıyorsa Redis ya da Valkey'i seçin: sona erme süreli atomik sayaçlar, kayan pencereli [rate limiting](/distributed-systems/tr/resilience/flow-control/rate-limiting/), sıralı kümeler üzerinde liderlik tabloları, tekilleştirme kümeleri, büyük yapıların kısmi okunması ve güncellenmesi ya da sunucu tarafı geçersizleştirme takibi. Bir node'un kaybı veritabanına bir node'luk miss göndermek yerine sıcak bir replikaya failover etmeliyse ya da soğuk bir yeniden başlatma kaynağı aşırı yükleyecek ve snapshot yüklemesi daha ucuz bir ısınma olacaksa da Redis doğru seçimdir. Onu açıkça cache olarak yapılandırın: bellek sınırı, bir `allkeys-*` politikası, bilinçli bir kalıcılık kararı ve açık lazy-free.
+
+Redis'i veri yapıları için seçip ardından serileştirilmiş blob'lar üzerinde yalnızca `GET` ve `SET` kullanmayın; o durumda fork ve replikasyon mekanizması hiçbir semantik kazanç olmadan operasyonel risk getirir. Onaylanmış yazmaları bir failover'dan sağ çıkması gereken veri için Redis kalıcılığını ya da replikasyonunu dayanıklılık olarak görmeyin; bu sınır [Redis Cluster Mimarisi](/distributed-systems/tr/data-management/distributed-caching/redis-cluster/) sayfasında ele alınır. Doğruluğun bağlı olduğu kilitleri [Redlock](/distributed-systems/tr/coordination/distributed-locking/redlock/) sayfasında tartışılan fencing olmadan iki motorun hiçbirinin üzerine kurmayın. Tasarım iki anahtar arasında atomiklik gerektiriyorsa Memcached'i seçmeyin, çünkü hiçbir istemci tarafı protokol bunu yeniden yaratamaz; ve geniş multiget'lerin yol açtığı bir istek hızı problemini Memcached sunucusu ekleyerek çözmeyi beklemeyin, çünkü yukarıdaki fan-out aritmetiği her sunucuyu meşgul tutar. Uzak bir cache katmanının, süreç içi bir cache yerine, doğru katman olup olmadığı [Dağıtık ve Yerel Önbellek](/distributed-systems/tr/data-management/distributed-caching/distributed-vs-local/) sayfasının konusudur.
+
+:::note[İkisini birlikte çalıştırmak yaygındır]
+Birçok büyük sistem toplu nesne cache'leme için Memcached'i, sayaçlar, kuyruklar ve yapılar için Redis ya da Valkey'i çalıştırır. Bu ayrım her iş yükünün ihtiyaç duyduğu semantiği izler ve fork ile replikasyon riskini daha küçük, mantık taşıyan katmanla sınırlar.
+:::
+
+## İleri Okuma
+
+- Rajesh Nishtala et al., *Scaling Memcache at Facebook*, USENIX NSDI, 2013.
+- Memcached project, *Protocol documentation (protocol.txt) and Flash Storage (extstore)*, docs.memcached.org ve memcached deposu, sürekli güncellenir.
+- Redis Ltd., *Key eviction* ve *Redis persistence*, Redis dokümantasyonu, sürekli güncellenir.
+- Valkey project, *Unlock 1 Million RPS: Experience Triple the Speed with Valkey*, valkey.io blog, 2024.
+- Valkey project, *A new hash table*, valkey.io blog, 2025.
+- Salvatore Sanfilippo, *Random notes on improving the Redis LRU algorithm*, antirez.com, 2016.
