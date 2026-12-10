@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 92 / 346 done.
+Progress: 93 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -102,7 +102,7 @@ Progress: 92 / 346 done.
 | 090 | done | topic | deep | `data-management/distributed-caching/distributed-vs-local` | Distributed vs. Local Cache: Consistency Trade-offs | 2026-12-07, 5567 words |
 | 091 | done | topic | deep | `data-management/distributed-caching/memcached-vs-redis` | Memcached vs. Redis: Architectural Comparison | 2026-12-08, 4879 words |
 | 092 | done | chapter-overview | - | `data-management/distributed-caching` | Distributed Caching | 2026-12-09, 1792 words |
-| 093 | todo | part-overview | - | `data-management` | Data Management & Consistency |  |
+| 093 | done | part-overview | - | `data-management` | Data Management & Consistency | 2026-12-10, 1996 words |
 | 094 | todo | topic | - | `data-processing/batch-processing/mapreduce` | The MapReduce Paradigm: Functional Roots, Map, Shuffle, Reduce |  |
 | 095 | todo | topic | - | `data-processing/batch-processing/distributed-sort` | Distributed Sort: The Challenge of the Shuffle Phase |  |
 | 096 | todo | topic | - | `data-processing/batch-processing/hadoop-to-spark` | From Hadoop to Apache Spark: In-Memory Processing, RDDs, and DataFrames |  |
