@@ -1,5 +1,298 @@
 ---
 title: "The MapReduce Paradigm: Functional Roots, Map, Shuffle, Reduce"
-sidebar:
-  order: 1
+description: "How MapReduce turns two pure functions into a fault-tolerant cluster job: partitioning, the shuffle barrier, re-execution, atomic commit, and their costs."
+lastUpdated: 2026-12-11
 ---
+
+MapReduce is a programming model and an execution strategy for batch computation over data too large for one machine. The programmer writes two functions. `map` takes one input record and emits zero or more intermediate key/value pairs; `reduce` takes one intermediate key together with every value emitted for it and produces output. Between the two, the framework runs a step the programmer never writes: it routes every intermediate pair to the reducer responsible for its key and groups the values by key. That step is the shuffle, and it is where nearly all of the cost and most of the failures of a MapReduce job live.
+
+The problem the model solves is not parallelism as such; any team can split a file and run a script on a hundred machines. The problem is doing it on thousands of commodity machines where some fail during every large job, without each application re-implementing partitioning, scheduling, data movement, retry, and output cleanup. MapReduce solves it by restricting what a program may do. Because `map` sees one record and keeps no shared state, and because `reduce` sees one key's values and nothing else, the framework can run any task anywhere, run it twice, kill it, and re-run it after a crash, and still produce the output a single sequential run would have produced, provided the functions are deterministic.
+
+The core trade-off is generality and latency against automatic fault tolerance. Every job has exactly one global synchronization point, the barrier between the last map and the first reduce, and every job materializes its intermediate data on disk and its output in a replicated file system. That materialization is what makes recovery cheap: a failed task is re-run from durable inputs, with no checkpoint protocol and no coordination among the survivors. It is also what makes MapReduce slow for iterative algorithms, interactive queries, and multi-stage pipelines, which is why its successors kept the model and replaced the execution strategy, as described in [From Hadoop to Apache Spark](/distributed-systems/en/data-processing/batch-processing/hadoop-to-spark/).
+
+## From Functional Fold to Grouping by Key
+
+The names come from functional programming. In Lisp and its descendants, `map` applies a function to each element of a list independently, and `reduce` (also called `fold`) combines a list into one value with a binary operator. The independence of `map` is what makes it trivially parallel: the result for element `i` depends only on element `i`, so elements can be processed in any order, on any machine, and any element can be processed again without changing the result.
+
+A plain fold over a whole dataset is not parallel at all, because it threads one accumulator through every element. The MapReduce model makes reduction parallel by changing its scope: instead of one fold over everything, it runs one independent fold per intermediate key. The signatures in the original paper make this explicit. `map` has type `(k1, v1) -> list(k2, v2)` and `reduce` has type `(k2, list(v2)) -> list(v2)`. The key type `k2` is chosen by the programmer inside `map`, which means the programmer decides, record by record, which records must meet each other. Word counting emits the word as the key; an inverted index emits the term; a join emits the join key; a "group by" emits the grouping columns. Everything that needs to be computed together is given the same key, and everything with different keys can be computed on different machines.
+
+The hidden third operator, grouping by key, is what turns two local functions into a distributed algorithm. It is a total repartitioning of the intermediate data: every mapper may hold pairs for every reducer, so in the worst case all `M` mappers send data to all `R` reducers. A deterministic partitioning function, `hash(k2) mod R` by default, decides which reducer owns which key; [hash partitioning](/distributed-systems/en/data-management/data-partitioning/hash-partitioning/) covers its balance properties. Because the function is the same on every mapper, all pairs for one key, no matter which mapper produced them, land at the same reducer.
+
+### What the Model Guarantees, and What It Does Not
+
+The guarantee in Dean and Ghemawat's paper is precise: when the user's `map` and `reduce` functions are deterministic functions of their inputs, the distributed execution produces the same output as a non-faulting sequential execution of the whole program. Machine crashes, re-executed tasks, and duplicate executions are invisible in the final output. Within each reduce partition, keys are processed in increasing order, so every output file is sorted by key; that is a guarantee about each file, not about the order across files unless the partitioning function is order-preserving.
+
+When the functions are not deterministic, the paper offers a weaker guarantee. The output of each individual reduce task equals the output of some sequential execution, but two different reduce tasks may correspond to different sequential executions. The mechanism behind this is concrete: if a map task runs twice and its two executions emit different pairs, reducer 1 may have read the first execution's output and reducer 2 the second's. The job output is then a mixture that no single run of the program could have produced. Random sampling with an unseeded generator, reading the wall clock, consulting an external service whose answer changes, or iterating over a hash map whose order varies between processes are all sources of this.
+
+What the model explicitly does not guarantee is the effect of anything a task does outside its declared output. If `map` writes a row into a database, sends a message, or creates an auxiliary file, that action happens once per execution, and executions are repeated after failures and by [speculative execution](/distributed-systems/en/data-processing/batch-processing/straggler-speculative-execution/). The paper states that atomicity and idempotence of such side effects are the application writer's responsibility. The general techniques for making repeated effects safe are covered in [Idempotency](/distributed-systems/en/communication/api-gateway/idempotency/).
+
+### The Combiner and the Algebra It Requires
+
+Word counting emits one `(word, 1)` pair per word. A map task over a split containing "the" fifty thousand times produces fifty thousand identical pairs, all of which cross the network to one reducer. A combiner is a reduce function run on the map side, over the pairs of one map task, before they are written for the shuffle: those fifty thousand pairs become one `(the, 50000)`. The paper notes that the combiner is usually the same code as the reducer; the difference is that its output goes into an intermediate file for a reducer rather than into the final output.
+
+A combiner is only correct when the reduction is associative and commutative and its output type equals its input value type, because the framework applies it to arbitrary subsets of the values for a key, in arbitrary groupings, and then applies the reducer to the partial results. Sum, count, minimum, maximum, and set union qualify. Average does not, unless the intermediate value is changed to a `(sum, count)` pair; median and distinct count do not, without changing the algorithm. The same pre-aggregation idea, applied to hot keys in online systems, is analyzed in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/).
+
+```text
+map(offset, line):
+    for word in tokenize(line):
+        emit(word, 1)
+
+combine(word, counts):          # runs 0..n times per map task, on any subset
+    emit(word, sum(counts))     # same type in and out: required
+
+reduce(word, counts):           # runs once per key, after all maps finish
+    emit(word, sum(counts))
+
+partition(word, R) = hash(word) mod R   # must be identical on every mapper
+```
+
+:::tip[A combiner may run zero, one, or many times]
+Hadoop treats the combiner as an optimization the framework may apply or skip: it can run during each spill of the map-side sort buffer, again while merging spills, and not at all for small outputs. A combiner that counts how often it was called, emits a different value type, or filters records changes the job's result depending on memory settings. Test the job with the combiner disabled and with a tiny sort buffer; the outputs must be identical.
+:::
+
+## Execution: Splits, Partitions, the Barrier, and Commit
+
+The runtime has one coordinator and many workers. In the original Google implementation, the coordinator is called the master; in Hadoop MapReduce version 1 it is the JobTracker, and in version 2 on YARN (Yet Another Resource Negotiator) it is a per-job ApplicationMaster. The input is divided into `M` splits, typically 16 to 64 MB in the paper and one file-system block in Hadoop (128 MB by default in Hadoop 2 and later). The user chooses `R`, the number of reduce partitions and therefore the number of output files.
+
+```mermaid
+flowchart LR
+    subgraph IN["Input in distributed FS"]
+        S1["Split 1"]
+        S2["Split 2"]
+        S3["Split 3"]
+    end
+    subgraph MAP["Map tasks, local disk output"]
+        M1["Map 1: P0 | P1"]
+        M2["Map 2: P0 | P1"]
+        M3["Map 3: P0 | P1"]
+    end
+    subgraph RED["Reduce tasks"]
+        R0["Reduce 0: fetch, merge, group"]
+        R1["Reduce 1: fetch, merge, group"]
+    end
+    S1 --> M1
+    S2 --> M2
+    S3 --> M3
+    M1 & M2 & M3 -->|"partition 0"| R0
+    M1 & M2 & M3 -->|"partition 1"| R1
+    R0 --> O0[("part-00000")]
+    R1 --> O1[("part-00001")]
+```
+*Dataflow for M = 3 and R = 2. Each map task writes one local file divided into R regions; each reducer pulls its region from every map task.*
+
+The diagram shows the two properties that decide performance. On the left, each map task reads one split and needs nothing from any other task, which is why the coordinator can place it on a machine that already stores a replica of the split and avoid the network entirely; the paper reports that with this placement most input is read locally. In the middle, every reducer depends on every map task. That all-to-all edge set is the shuffle, and it is the reason the reduce phase cannot finish until the slowest mapper has finished: a reducer cannot know it has seen all values for a key until every mapper has delivered its region.
+
+### The Protocol Between Coordinator and Workers
+
+The coordinator keeps, for every task, its state and the worker running it, and for every completed map task, the location and size of each of its `R` output regions. Its scheduling decisions are `O(M + R)` and its state is `O(M * R)`; the paper puts that state at roughly one byte per map/reduce task pair, and cites jobs with `M = 200,000` and `R = 5,000` on 2,000 worker machines.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Coordinator
+    participant MW as Map worker
+    participant D as Local disk
+    participant RW as Reduce worker
+    participant FS as Distributed FS
+    C->>MW: Assign map task 7 (split near this host)
+    MW->>FS: Read split 7, preferably a local replica
+    MW->>D: Buffer pairs, sort per partition, spill R regions
+    MW->>C: Task 7 done, region locations and sizes
+    C->>RW: Map 7 output for partition 3 is on host H
+    RW->>MW: Fetch region 3 of map 7
+    Note over RW: Repeat for all M maps, merge sorted runs
+    RW->>RW: Call reduce once per key, in key order
+    RW->>FS: Write temporary output file
+    RW->>FS: Atomic rename to part-00003
+    RW->>C: Reduce task 3 done
+```
+*One map task and one reduce task. Steps 5 and 6 repeat for every map task; step 9 is the only step whose effect is visible to readers of the output.*
+
+Steps 1 to 4 are local: the map worker parses records, calls `map`, and buffers the pairs in memory, writing them periodically to local disk divided into `R` regions by the partitioning function. Hadoop sorts each region by key before writing it, so that the reducer only has to merge pre-sorted runs; the paper's implementation sorts on the reduce side, with an external sort when the data does not fit in memory. The mechanics of that sort, the spill and merge passes, and the network pattern of the fetch phase are the subject of [Distributed Sort: The Challenge of the Shuffle Phase](/distributed-systems/en/data-processing/batch-processing/distributed-sort/); this page treats the shuffle as the contract "all values for a key, sorted, at one reducer".
+
+In step 4 the map worker reports completion and the locations of its regions; the coordinator ignores a completion message for a map task that is already complete, which makes duplicate executions harmless at this layer. Steps 5 and 6 can start before the map phase ends, so reducers overlap copying with mapping, but step 7 cannot: a reducer calls `reduce` only after it holds regions from every map task. Hadoop exposes the overlap as `mapreduce.job.reduce.slowstart.completedmaps`, the fraction of maps that must finish before reducers are scheduled at all (default 0.05).
+
+Steps 8 and 9 are the commit. The reducer writes to a temporary file and, when finished, renames it to the final name. If two executions of the same reduce task both finish, both issue a rename to the same final name, and the file system's atomic rename guarantees that the final file contains exactly one execution's output. The correctness of the whole model in the presence of duplicates rests on this one primitive of the underlying file system.
+
+### Task States and Re-Execution
+
+Failure handling is per task, not per job, and it is asymmetric between maps and reduces because their outputs live in different places.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> InProgress: scheduled on a worker
+    InProgress --> Completed: success reported
+    InProgress --> Idle: worker failed or attempt failed
+    Completed --> Idle: map only, worker lost, output on its local disk
+    Completed --> [*]: reduce, output in distributed FS
+    InProgress --> Failed: attempts exhausted
+    Failed --> [*]: job fails
+```
+*Lifecycle of one task in the coordinator. The transition from Completed back to Idle exists only for map tasks.*
+
+The coordinator detects a dead worker by periodic heartbeat or ping. Any task in progress on it returns to Idle and is rescheduled. A completed map task on it also returns to Idle, because its output sat on that worker's local disk and is now unreachable; the coordinator re-runs it and notifies the reducers that have not yet read its output to fetch from the new location. A completed reduce task stays completed, because its output was committed to the replicated file system. A task that fails repeatedly on different workers moves to Failed, and the job fails with it; Hadoop allows four attempts per task by default (`mapreduce.map.maxattempts`, `mapreduce.reduce.maxattempts`).
+
+Keeping map output on local disk rather than in the replicated file system is a deliberate bet. Writing it to the distributed file system would survive node loss, but it would multiply the intermediate write volume by the replication factor and send most of it across the network, on every job, to protect against an event that affects a small fraction of tasks. Re-running a few lost map tasks is cheaper on average. The bet loses when nodes are lost late in a large job, as the failure section below shows.
+
+### Why the Output Is Correct Despite Re-Execution
+
+The correctness argument has three parts. First, every map task is a deterministic function of an immutable input split, so any two executions of it produce identical regions; a reducer that fetched region 3 of map 7 from the first execution received exactly the bytes the second execution would have produced, so it does not matter which execution each reducer read. Second, every reduce task is a deterministic function of the union of its regions, and that union is fixed once each map task has completed once, so any execution of reduce task 3 produces the same file. Third, the coordinator accepts only the first completion of a map task, and the file system's rename lets only one execution of each reduce task become visible. Together these mean that every visible output file was produced by exactly one execution from a well-defined set of inputs, and that set is the same set a sequential run would have used.
+
+Each part fails separately. A non-deterministic `map` breaks the first part; that produces the weaker semantics described earlier. A mutable input, such as a file appended to while the job runs or a table read through a live connection, breaks the fixed-input assumption, because a re-executed map task reads different data. A non-atomic commit breaks the third part, and that is the failure that has caused the most silent data corruption in practice, described below.
+
+:::note[The model, the implementation, and the functional operators]
+"MapReduce" names three different things. The programming model is map, group-by-key, reduce. Google's MapReduce and Hadoop MapReduce are execution engines that implement it with a specific strategy: local-disk map output, pull-based shuffle, one job per map/reduce pair. Spark, Flink, and Apache Beam implement the same model's operators (`map`, `groupByKey`, `reduceByKey`, `combinePerKey`) on different execution strategies. Criticism of MapReduce's latency is criticism of the execution strategy, not of the model.
+:::
+
+## Worked Example: A 10 TiB Aggregation on 200 Nodes
+
+Assume a log of page views, 10 TiB of text with records averaging 1 KiB, and a job that counts views per URL. The cluster has 200 worker nodes, each able to run 16 map tasks concurrently. The input is split into 128 MiB blocks. Every number in this section is illustrative unless stated otherwise.
+
+The number of map tasks is `10 TiB / 128 MiB = 81,920`. With 3,200 map slots, the map phase runs in `81,920 / 3,200 = 25.6` waves, rounded up to 26: 25 full waves and a final wave that keeps only 60% of the slots busy. If one map task takes 20 seconds, including container launch, the map phase takes about `26 * 20 s = 520 s`, slightly under nine minutes. Wave quantization matters for small jobs: a job with 3,300 map tasks runs two waves, the second using 3% of the cluster, and takes twice as long as a job with 3,200.
+
+Each split holds `128 MiB / 1 KiB = 131,072` records, so the map phase emits about 10.7 billion `(url, 1)` pairs. At an assumed 60 bytes per serialized pair, that is about 644 GB of intermediate data without a combiner. With uniform hash partitioning, a pair stays on the node that produced it only if its reducer happens to run there, so with 200 nodes `199 / 200`, 99.5%, of the shuffle crosses the network.
+
+The combiner's effect depends on how often a key repeats within one split, not across the whole dataset. If a typical split contains 20,000 distinct URLs, each map task emits 20,000 pairs after combining instead of 131,072, a factor of 6.55, and the shuffle shrinks to about 98 GB.
+
+```mermaid
+xychart-beta
+    title "Shuffle volume vs. distinct keys per split (81,920 maps, 60 B pairs)"
+    x-axis "Distinct URLs per 128 MiB split" ["1k", "5k", "20k", "50k", "100k", "131k"]
+    y-axis "Shuffle volume, GB" 0 --> 700
+    bar [4.9, 24.6, 98.3, 245.8, 491.5, 644.2]
+    line [644.2, 644.2, 644.2, 644.2, 644.2, 644.2]
+```
+*Bars: shuffle volume with a combiner. Line: without a combiner. Computed from the illustrative assumptions above.*
+
+The chart shows why a combiner that removes 99% of the shuffle on one dataset does nothing on another. At 1,000 distinct URLs per split, combining collapses 131 pairs into one and the shuffle falls to 4.9 GB. When every record in a split has a distinct key, which is the case for a job keyed by session ID or request ID, the combiner does the work of a reducer and removes nothing; it only adds CPU and a sort. The density of repeats per split, not the total number of distinct keys in the dataset, decides whether a combiner is worth enabling. Sorting the input by the grouping key before the job raises that density and is sometimes cheaper than the shuffle it removes.
+
+The choice of `R` sets three quantities at once. With `R = 400`, each reducer receives on average `98 GB / 400 = 245 MB`, a comfortable size. But the shuffle consists of `M * R = 81,920 * 400`, about 32.8 million separate region fetches, each averaging `98 GB / 32.8 M`, about 3 KB. The number of fetches grows with the product of the two task counts while the bytes stay constant, so the shuffle degenerates into tens of millions of tiny random reads; this is why large jobs merge small splits into larger ones and why later shuffle services consolidate map output, as discussed in [Distributed Sort](/distributed-systems/en/data-processing/batch-processing/distributed-sort/). The coordinator's `O(M * R)` state, at roughly one byte per pair, is about 33 MB, which is small; the fetch count, not the coordinator's memory, is the constraint.
+
+Finally, consider losing one node after the map phase completes but before reducers have fetched everything. The node held `1 / 200` of the map output, so about 410 map tasks must be re-run. On the remaining 3,184 slots that is one wave, about 20 seconds of work. The cost in wall-clock time is set not by that work but by how long the coordinator takes to learn that the output is gone, which is the subject of the shuffle failure below.
+
+## Implementations and Their Departures from the Paper
+
+Google's implementation, described in the 2004 OSDI (Operating Systems Design and Implementation) paper, ran on the Google File System and was used for indexing, log analysis, and machine-learning data preparation; the paper reports 29,423 jobs in August 2004 and a rewrite of one indexing phase that shrank it from about 3,800 to about 700 lines of C++. Its master was a single process, and the paper's implementation aborted the job if the master failed, relying on the client to retry. The paper's benchmark sorted 10^10 100-byte records, one terabyte, on about 1,800 machines in 891 seconds; with backup tasks disabled the same sort took 44% longer, and with 200 of 1,746 worker processes killed mid-job it finished in 933 seconds.
+
+Hadoop MapReduce reimplemented the model on HDFS (Hadoop Distributed File System). Version 1 had a single JobTracker for the whole cluster, which scheduled every task of every job and became both a scalability limit and a single point of failure. Hadoop 2 moved resource management into YARN and gave each job its own ApplicationMaster, so a coordinator failure affects one job. YARN restarts a failed ApplicationMaster up to `mapreduce.am.max-attempts` times (default 2, capped by the cluster-wide `yarn.resourcemanager.am.max-attempts`), and the MapReduce ApplicationMaster can recover tasks completed by the previous attempt instead of re-running the whole job. Map output is served after the map task's process exits by a shuffle handler running inside the NodeManager on each host (port 13562 by default), so map output survives a task crash but not the loss of the host or its disks.
+
+### Output Commit: Where Hadoop and the Paper Differ
+
+Hadoop generalizes the paper's rename into an `OutputCommitter`, and the default `FileOutputCommitter` has two algorithms selected by `mapreduce.fileoutputcommitter.algorithm.version`. In version 1, a task commit renames the attempt's directory into a job-level temporary directory, and the job commit, run once by the ApplicationMaster after all tasks succeed, moves every task's files into the destination and writes a `_SUCCESS` marker. Task commit is a single directory rename and therefore atomic on HDFS, but job commit is serial and can take minutes for jobs with many files. Version 2 moves the files of each task directly into the destination at task commit, one file at a time, making job commit nearly free. The Hadoop configuration still documents version 2 as the default in Hadoop 3.
+
+The cost of version 2 is atomicity. Its task commit is a sequence of file renames, so a task that fails halfway through committing leaves some of its files in the final output, and a retry adds a second copy of the rest. MAPREDUCE-7282 documented this as unsafe because both MapReduce and Spark assume atomic task commit; it was closed without changing the Hadoop default, and Spark switched its own default to version 1 in SPARK-33019. On object stores the problem is worse: rename in Amazon S3 is a copy followed by a delete, not an atomic operation, so neither algorithm is safe there, and purpose-built committers that use multipart-upload completion as the commit primitive replace them.
+
+:::danger[Non-atomic commit silently duplicates or truncates output]
+With `FileOutputCommitter` version 2, or with any rename-based committer on an object store, a task attempt that fails or is partitioned during commit can leave partial files in the destination, and its retry adds complete ones. The job still reports success and writes `_SUCCESS`, and downstream jobs read duplicated or missing records with no error. Use version 1 on HDFS when correctness matters more than commit time, and use a committer designed for the store on S3 and similar object stores.
+:::
+
+Hadoop also bounds a zombie coordinator's ability to commit: `yarn.app.mapreduce.am.job.committer.commit-window` (default 10 seconds) allows output commit only if the ApplicationMaster has contacted the ResourceManager within that window, so an ApplicationMaster cut off from the cluster, which may already have been replaced, stops committing. It is a time-based guard with the limits of any lease; the general problem is covered in [Fencing Tokens](/distributed-systems/en/coordination/distributed-locking/fencing-tokens/).
+
+### From One Job to Pipelines
+
+Real analyses are rarely one map and one reduce. Apache Hive and Apache Pig compiled SQL and dataflow scripts into chains of MapReduce jobs, and each link in the chain wrote its full output to HDFS with three-way replication, only for the next job to read it back. A five-stage pipeline whose stages each emit 2 TiB writes 10 TiB of logical intermediate data, 30 TiB of physical replicas, and launches five rounds of task containers; none of that is needed for correctness, because only the final output must be durable. Google's FlumeJava (2010) attacked the same problem by building a deferred execution plan from parallel collections and fusing chains of operations into as few MapShuffleCombineReduce stages as possible. Google said in 2014, when it launched Cloud Dataflow, that it had largely moved away from MapReduce internally; Dataflow's programming model later became Apache Beam. Apache Spark keeps intermediate results in memory or on local disk across stages and recovers lost partitions from lineage rather than from replicated materialization, the approach covered in [Checkpointing and Fault Tolerance](/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/).
+
+| Engine | Unit of work | Intermediate data between stages | Recovery | When to prefer |
+|---|---|---|---|---|
+| Hadoop MapReduce | One map + one reduce per job | Local disk within a job; replicated HDFS between jobs | Re-run tasks; completed maps re-run on node loss | Very large single-pass jobs on existing Hadoop clusters where per-task isolation and predictable memory use matter more than latency |
+| Apache Spark | DAG of stages | Memory or local disk; shuffle files between stages | Recompute lost partitions from lineage; optional checkpoints | Multi-stage, iterative, or SQL workloads; interactive analysis |
+| Apache Beam on Dataflow or Flink | Fused pipeline of transforms | Managed shuffle service or streaming state | Runner-specific, transparent to the program | One codebase for batch and streaming; managed execution |
+| MPP SQL warehouse | Query plan of operators | Pipelined in memory, spilled when needed | Retry query or fragment | Ad hoc SQL over structured, columnar data |
+| Single machine | Process or thread | Memory | Rerun the program | Data that fits one large machine; the baseline every cluster job should beat |
+
+The last row is not a joke. McSherry, Isard, and Murray showed in *Scalability! But at what COST?* that single-threaded programs on a laptop outperformed several published distributed graph-processing results; a 50 GB job does not need a cluster, and the framework overhead per task (scheduling, container launch, a JVM start) dominates small jobs.
+
+### Parameters That Change Behavior in Hadoop
+
+| Parameter | Default | Effect | Guidance |
+|---|---|---|---|
+| `mapreduce.job.reduces` | 1 | Number of reduce tasks and output files | Always set it; size reducers to a few hundred MB to a few GB of input each |
+| `mapreduce.job.reduce.slowstart.completedmaps` | 0.05 | Fraction of maps finished before reducers launch | Raise it on busy clusters so idle reducers do not hold slots while maps run |
+| `mapreduce.task.io.sort.mb` | 100 | Map-side sort buffer in MB | Larger buffers mean fewer spills and merges; must fit in the task heap |
+| `mapreduce.map.output.compress` | false | Compress map output before the shuffle | Enable with a fast codec when the shuffle is network- or disk-bound |
+| `mapreduce.map.maxattempts`, `mapreduce.reduce.maxattempts` | 4 | Attempts per task before the job fails | Lowering it fails fast on poison inputs; raising it hides them |
+| `mapreduce.map.speculative`, `mapreduce.reduce.speculative` | true | Backup attempts for slow tasks | Disable for tasks with external side effects |
+| `mapreduce.task.timeout` | 600000 ms | Kill a task that reports no progress | Long reduce calls on one huge key need progress reporting, not a longer timeout |
+| `mapreduce.fileoutputcommitter.algorithm.version` | 2 | Commit algorithm | Prefer 1 when partial output is unacceptable |
+
+:::caution[One reducer by default]
+`mapreduce.job.reduces` defaults to 1. A job that forgets to set it funnels the entire shuffle through one task on one machine: the map phase finishes in minutes on hundreds of nodes, and the job then runs for hours on one. The symptom is a reduce phase with a single task whose shuffle bytes equal the job's total map output.
+:::
+
+## Failure Modes in Production
+
+MapReduce's task-level recovery handles isolated crashes well. The failures that hurt are the ones the recovery mechanism does not see, or the ones it makes worse.
+
+### Lost Map Output During the Shuffle
+
+Trigger: a node, or a disk holding map output, is lost after its map tasks completed and before every reducer fetched their regions. Symptoms: reducers stall in the copy phase, logs fill with fetch failures against one host, and the job's progress freezes near the map/reduce boundary. Detection: fetch failures per host in reducer logs, the ApplicationMaster's "Too many fetch-failures" messages, and re-executed map tasks in the job counters.
+
+The delay is set by the detection path. In Hadoop on YARN, a NodeManager is declared lost only after `yarn.nm.liveness-monitor.expiry-interval-ms`, 600,000 ms by default. The faster path runs through the reducers: each reports fetch failures for a map attempt, and the ApplicationMaster declares that attempt faulty and re-runs it once at least three reports (`mapreduce.reduce.shuffle.max-fetch-failures-notifications`, default 3) have arrived and the failures account for at least half of the reducers currently shuffling.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant AM as ApplicationMaster
+    participant H as Host H (holds 410 map outputs)
+    participant R as Reducers (400)
+    participant W as Other workers
+    Note over AM,W: All 81,920 maps complete, reducers copying
+    H--xR: Host H fails, its shuffle handler is gone
+    R->>H: Fetch region, connection refused, retry with backoff
+    R->>AM: Fetch failure reports for maps on H
+    rect rgb(70, 40, 40)
+    Note over AM,R: Window: reducers hold slots and make no progress
+    AM->>AM: Threshold reached per map attempt, mark faulty
+    end
+    AM->>W: Re-run 410 map tasks, about one wave
+    W->>AM: Maps complete, new output locations
+    AM->>R: Fetch from new locations
+    R->>R: Copy completes, merge, reduce
+    Note over AM,H: Node lost by liveness timeout only after 10 minutes
+```
+*Recovery from losing one host after the map phase. Counts follow the worked example; timings are illustrative.*
+
+Steps 1 to 4 are the expensive part: the re-execution in step 5 is one wave of work, but it waits for reducers to fail their fetches, back off, report, and for the reports to cross the threshold, per map attempt. Mitigation is preventive. Keep spare map slots so re-execution does not queue; spread map output across several local disks so one disk failure loses less; and enable the NodeManager recovery features so a NodeManager restart, as opposed to a host loss, does not discard map output that is still on disk. Recovery from a correlated failure, such as a rack switch that takes 40 hosts with it, means re-running a fifth of the map phase, and on a job with a long map phase it is often faster to resubmit the job at a quieter time than to wait.
+
+### Reducer Skew
+
+Trigger: the distribution of intermediate keys is skewed, typically a null, empty, or default key, or one dominant customer. Symptoms: 399 reducers finish in minutes and one runs for hours; the job's end time is set entirely by it. Detection: per-reducer shuffle bytes and input records in the job counters, compared with the median. Speculative execution does not help, because a backup attempt receives the same input and takes as long. Mitigation: filter or separately handle the degenerate key, salt the heavy key across several reducers with a second aggregation step, or use a map-side join for small dimension tables. The remedies are analyzed in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/), and join placement in [Colocated Joins](/distributed-systems/en/data-management/data-partitioning/colocated-joins/).
+
+### Poison Records
+
+Trigger: one malformed record crashes the parser or a library deterministically. Symptoms: the same task fails on every attempt, on different hosts, with the same stack trace, and the job fails when the attempt limit is reached, after hours of otherwise successful work. Detection: identical failure traces across attempts of one task, and the split offset in the task log. The paper's implementation handled this with a signal handler that sent a "last gasp" UDP packet with the record's sequence number to the master; after more than one failure on the same record, the master told the next attempt to skip it. Hadoop has an equivalent skip mode, off by default (`mapreduce.map.skip.maxrecords` is 0), that starts after `mapreduce.task.skip.start.attempts` failed attempts (default 2), narrows the bad range by retrying, and writes skipped records under `_logs/skip` in the output directory unless told not to. Silently skipping records is a correctness decision, not an operational one: count skipped records, write them to a side output, and alert when the count is non-zero. The same trade-off in messaging systems is covered in [Dead Letter Queues and Poison Message Handling](/distributed-systems/en/communication/async-messaging/dlq-poison-messages/).
+
+### Non-Determinism Exposed by Re-Execution
+
+Trigger: a `map` function whose output depends on something other than its input record: random sampling without a seed derived from the input, the current time, an external lookup, or unordered iteration. Re-execution after a failure or a speculative backup attempt then produces different pairs. Symptoms: job outputs differ between runs over the same input; totals across output files do not reconcile; the problem appears only on runs that had failures or speculation, so it looks intermittent. Detection: run the job twice on a fixed input and compare output checksums, and correlate discrepancies with the job's failed and killed attempt counters. Mitigation: derive randomness from the record (for example a hash of its key), pass time in as a job parameter, and snapshot external reference data into the job's input.
+
+### Coordinator Loss and Small-File Overload
+
+When the ApplicationMaster fails, YARN starts a new attempt, and recovery depends on that attempt reading the previous one's history; with recovery disabled or exhausted attempts, the job restarts from zero, and a five-hour job that dies in hour four costs nine. In MRv1, the JobTracker's failure took down every running job on the cluster. A separate overload comes from input consisting of millions of small files: each becomes at least one split, so `M` explodes, task launch overhead dominates, and the HDFS NameNode, which keeps all file metadata in memory, carries the cost. Combining small files into larger ones, or using a combining input format that packs several files into one split, removes both effects.
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Lost map output | Progress freezes at the map/reduce boundary | Fetch failures per host, re-executed map count | Spare slots, multiple local disks, NodeManager recovery |
+| Reducer skew | One task runs far longer than the rest | Per-reducer input bytes vs. median | Salting, special-casing hot keys, map-side join |
+| Poison record | Same task fails on every attempt | Identical traces across attempts | Fix parser; skip mode with counted, side-output records |
+| Non-determinism | Outputs differ between runs | Checksum comparison, failed-attempt correlation | Seeded randomness, parameterized time, snapshotted inputs |
+| Non-atomic commit | Duplicated or missing records after success | Record counts vs. counters; files from failed attempts | Committer version 1 on HDFS, store-specific committers |
+| Coordinator loss | Job restarts or fails late | AM attempt count, job history | AM recovery, split long jobs into checkpointed stages |
+
+## When MapReduce Is the Right Model
+
+Use the model when the computation decomposes into independent per-record work followed by per-key aggregation, the input is immutable for the duration of the job, the output is a full recomputation rather than an incremental update, and minutes of latency are acceptable. Index construction, log aggregation, large joins, sorting, and periodic recomputation of derived datasets fit this shape. The model's guarantee, that a deterministic program produces the output of a failure-free sequential run, is the strongest correctness argument in batch processing and costs the programmer nothing beyond writing pure functions.
+
+Use the original execution strategy, one materialized job per map/reduce pair, when the job is a single pass over very large input, when per-task isolation and bounded memory per task matter more than speed, or when the cluster's operational tooling is built around it. Prefer an engine that plans whole pipelines, such as Spark, Flink, or a Beam runner, when the analysis has several stages, iterates, or is expressed in SQL, because materializing every intermediate result in replicated storage buys nothing for data that only the next stage reads.
+
+Do not use MapReduce for interactive queries, where task launch and the shuffle barrier alone exceed the latency budget; for iterative algorithms such as graph processing and model training, where each iteration would be a separate job rereading its input; for incremental updates of a small fraction of a large dataset, where recomputing everything wastes the cluster; or for data that fits on one machine, where a single process is faster and simpler. Do not use it for unbounded input either: a MapReduce job needs the input to end before reducers can finish, and the distinction is the subject of [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/).
+
+## Further Reading
+
+- Jeffrey Dean and Sanjay Ghemawat, *MapReduce: Simplified Data Processing on Large Clusters*, OSDI, 2004.
+- Sanjay Ghemawat, Howard Gobioff, and Shun-Tak Leung, *The Google File System*, SOSP, 2003.
+- Craig Chambers, Ashish Raniwala, Frances Perry, Stephen Adams, Robert R. Henry, Robert Bradshaw, and Nathan Weizenbaum, *FlumeJava: Easy, Efficient Data-Parallel Pipelines*, PLDI, 2010.
+- Vinod Kumar Vavilapalli et al., *Apache Hadoop YARN: Yet Another Resource Negotiator*, SoCC, 2013.
+- Frank McSherry, Michael Isard, and Derek G. Murray, *Scalability! But at what COST?*, USENIX HotOS, 2015.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017, chapter 10.
