@@ -1,6 +1,292 @@
 ---
 title: "Dağıtık Sıralama: Shuffle Aşamasının Zorluğu"
-description: ""
-sidebar:
-  order: 2
+description: "Hiçbir makineye sığmayan veriyi cluster nasıl sıralar: splitter örneklemesi, map tarafı spill'leri, reduce tarafı merge'leri, M x R blok sorunu, push shuffle."
+lastUpdated: 2026-12-13
 ---
+
+Dağıtık sıralama, birçok makineye yayılmış bir veri kümesini alır ve `R` adet çıktı dosyası üretir: `i` numaralı dosyadaki her anahtar, `i + 1` numaralı dosyadaki her anahtardan küçük ya da ona eşittir ve her dosya kendi içinde sıralıdır. Dosyalar indeks sırasıyla okunduğunda veri kümesinin tamamı anahtar sırasıyla elde edilir; üstelik hiçbir makine verinin bir parçasından fazlasını hiçbir anda tutmamıştır. Sıralama şartı gevşetildiğinde aynı mekanizma her toplu işleme motorunun shuffle'ına dönüşür: MapReduce, Hadoop, Spark ve dağıtık SQL motorlarının exchange operatörleri, ara kayıtları sahiplerine partition'lama, sıralama ya da kovalara ayırma (bucketing) ve merge ile taşır. Bir cluster'ın nasıl sıraladığını anlamak, bir batch işinin zamanını nerede harcadığını anlamaktır.
+
+Sorun, sıralamanın yerel olarak yapılamamasıdır. Bir kaydın son konumu diğer bütün kayıtlara bağlıdır; dolayısıyla her kayıt potansiyel olarak başka bir makineye taşınmak, her makine de diğer her makineden veri almak zorundadır. Belleğe sığmayan veri için ders kitabı cevabı olan tek düğümlü harici sıralama (external sort), tek bir diske ve tek bir ağ arayüzüne bağlıdır: 100 TB'ta ve varsayılan 2 GB/s sıralı disk hızında, girdiyi yalnızca bir kez okumak yaklaşık 14 saat sürer. Cluster bu süreyi düğüm sayısına böler; ama yalnızca tek bir global sıralama problemini çok sayıda bağımsız yerel probleme dönüştürebilirse. Bunun tek yolu da maliyeti hem veri hacmiyle hem de iki taraftaki görev sayısıyla büyüyen, herkesin herkese veri gönderdiği (all-to-all) bir değiş tokuştur.
+
+Asıl denge; dengeli dağılım, sıralama gücü ve değiş tokuşun taneciklik düzeyi arasındadır. Total order (tam sıralama) range partitioning gerektirir; range partitioning anahtar dağılımını önceden bilmeyi gerektirir; bu da bir örnekleme geçişine mal olur ve yine de ağır anahtarlarda başarısız olur. Hash partitioning örnekleme istemez ve iyi dengeler, ama yalnızca partition içi sıra verir. Hangi partition'lama seçilirse seçilsin, map görevi sayısı `M` ve reduce görevi sayısı `R`, hem her reducer'ın ihtiyaç duyduğu belleği (daha az ama daha büyük partition'lar) hem de değiş tokuşun taşıması gereken ayrı blok sayısını (`M * R`; ikisinden biri büyüdükçe her biri küçülür) birlikte belirler. Belli bir ölçeğin ötesinde shuffle'ı sınırlayan bayt değil rastgele okuma sayısıdır ve modern shuffle servislerindeki mühendisliğin büyük kısmı bunu çözmek için vardır.
+
+## Örnekle, Partition'la, Sırala, Merge Et
+
+Motor ne olursa olsun her dağıtık sıralama aynı dört adımı izler. Önce, anahtar uzayını kabaca eşit büyüklükte `R` aralığa bölen `R - 1` sınır anahtarı, yani splitter seçilir. İkinci adımda her map görevi kendi input split'ini okur ve her kaydı anahtarını içeren aralığa atar. Üçüncü adımda her map görevi kayıtlarını önce aralığa, sonra anahtara göre sıralar ve `R` ardışık segmentten oluşan tek bir dosya olarak yazar. Dördüncü adımda `i` numaralı reduce görevi her map görevinden `i` numaralı segmenti çeker ve bu zaten sıralı run'ları tek bir sıralı çıktı dosyasında birleştirir.
+
+```mermaid
+flowchart LR
+    IN[("Input splits in distributed FS")] --> SM["Sample keys from a few splits"]
+    SM --> SP["Choose R-1 splitters"]
+    SP --> MAP
+    IN --> MAP["Map tasks: assign range, sort, spill"]
+    MAP --> MO[("Map output: R sorted segments per task")]
+    MO -->|"segment i from all M maps"| RED["Reduce task i: fetch and k-way merge"]
+    RED --> OUT[("part-i: keys in range i, sorted")]
+    OUT --> CAT["Read part-0 .. part-R-1 in order = total order"]
+```
+*Sıralı bir shuffle'ın dört aşaması. Örnekleme ana işten önce ayrı bir geçiştir; ondan sonrası MapReduce sayfasında anlatılan shuffle'dır.*
+
+Diyagram her garantinin nereden geldiğini gösterir. Herhangi bir map çalışmadan önce bir kez hesaplanan splitter'lar, aralıkları görevler arasında karşılaştırılabilir kılar: her map aynı splitter'ları kullandığı için anahtarı `i` aralığında olan her kayıt, nerede okunmuş olursa olsun `i` numaralı reducer'a varır. Her map görevinin içindeki sıralama, reducer'ın işini bir sıralamadan merge'e indirger: `i` numaralı reducer, her biri zaten sıralı `M` run alır ve yalnızca bunları iç içe geçirmesi gerekir. Global sıranın görünür hâle geldiği tek yer, çıktıların birleştirildiği sıradır, yani son kutu; hiçbir makine bu sırayı tek başına tutmaz. Map ile reduce arasında bir gruplama sözleşmesi olarak shuffle'ın kendisi [MapReduce sayfasında](/distributed-systems/tr/data-processing/batch-processing/mapreduce/) tanımlanır; bu sayfa o sözleşmenin altındaki mekanikle ilgilidir.
+
+### Splitter'ları Örnekleyerek Seçmek
+
+Splitter'lar veri tamamen okunmadan seçilmek zorundadır, bu yüzden bir örneklemden gelirler. Hadoop'un TeraSort örneği varsayılan olarak girdiye eşit aralıklarla yayılmış 10 input split'ten 100.000 kayıt okur (`mapreduce.terasort.partitions.sample`), örneklemi sıralar ve her `(örneklem boyutu / R)`'inci anahtarı splitter olarak alır. `sortByKey`'in kullandığı Spark `RangePartitioner`'ı, toplamda bir milyonla sınırlı olmak üzere çıktı partition'ı başına 20 örnek noktası ister; ilk geçişte her input partition'ını üç kat fazla örnekler ve ortalamadan çok büyük çıkan input partition'larını yeniden örnekler ki büyük girdiler az temsil edilmesin. Her örneklenmiş anahtar, temsil ettiği kayıt sayısına eşit bir ağırlık taşır ve sınırlar, kümülatif ağırlığın `toplam / R`'nin katlarını geçtiği noktalara konur. Limitsiz `ORDER BY`'ı yürüten Spark SQL range exchange'i aynı partitioner'ı, çıktı partition'ı başına 100 örnek noktasıyla kurar; bu dahili bir ayardır.
+
+Örneklem boyutu aralıkların ne kadar eşitsiz olacağını belirler. İki ardışık splitter arasına `s` örnek noktası düşüyorsa, gerçek verinin o aralığa düşen oranı ortalaması `1 / R`, göreli standart sapması yaklaşık `1 / sqrt(s)` olan rastgele bir büyüklüktür. Aralık başına 20 noktayla tipik bir aralık ortalamadan yaklaşık %22 sapar; 100 noktayla yaklaşık %10. İşin süresini tipik aralık değil en büyük aralık belirler ve binlerce aralığın maksimumu dağılımın uzak kuyruğundadır. Bu dağılımın bir simülasyonu (bu sayfa için hesaplanmıştır, anahtarlar düzgün dağılımlı) en büyük aralığın ortalamaya oranı için şu medyanları verir: `R = 1.000` iken `s = 20`'de yaklaşık 1,9 kat, `s = 100`'de 1,35 kat, `s = 400`'de 1,17 kat; `R = 20.000` iken sırasıyla yaklaşık 2,2, 1,45 ve 1,21 kat. Dolayısıyla aralık başına 20 örnekle yapılan 1.000 yollu bir sıralamada en büyük reducer ortalamanın neredeyse iki katı girdi alır ve reduce aşaması kusursuz bir bölünmeye göre neredeyse iki kat uzun sürer. Bununla kıyaslandığında daha fazla örneklemek ucuzdur: `R = 1.000` için aralık başına 400 örnek 400.000 anahtar, yani birkaç megabayttır.
+
+TeraSort'un partitioner'ı bundan sonra milyarlarca kaydın her biri için doğru aralığı hızla bulmak zorundadır. Her kayıt için splitter'lar üzerinde ikili arama yapmak yerine, anahtarın ilk iki baytı üzerinde iki seviyeli bir trie kurar: her biri o öneki paylaşan birkaç splitter'ı tutan 65.536 yaprak. Böylece çoğu arama iki dizi indekslemesi ve kısa bir karşılaştırmadır. Aralık ataması map'in sıcak yolu (hot path) üzerindedir ve trie, bu ölçekte CPU zamanına oradaki karşılaştırmalar hâkim olduğu için vardır. Çevrimiçi sistemlerin bölme noktalarını nasıl seçip taşıdığı dahil, anahtar aralığına dayalı yerleşimin genel tasarımı [Anahtar Aralığı Bölümleme](/distributed-systems/tr/data-management/data-partitioning/key-range-partitioning/) sayfasına aittir.
+
+### Çıktı Neden Tam Sıralıdır
+
+Doğruluk argümanı kısadır. Partition fonksiyonu `p(k)` bir anahtarı onu içeren aralığın indeksine eşler ve splitter'lar sıralı olduğu için `p` monotondur: `a <= b` ise `p(a) <= p(b)`. Çıktıdaki herhangi iki `a < b` anahtarını alın. `p(a) < p(b)` ise `a` daha önceki bir dosyadadır ve birleştirmede `b`'den önce gelir. `p(a) = p(b)` ise ikisi de aynı dosyadadır ve o dosya, her biri anahtara göre sıralı `M` run'ın merge'ünün çıktısıdır; girdileri arasında her zaman en küçük başı çıkaran bir k-way merge, çıkarılan kayıt sayısı üzerinden tümevarımla, sıralı bir dizi üretir. Her iki durumda da `a`, `b`'den önce gelir. Tekrarlanan yürütme hiçbir şeyi değiştirmez: her map görevi kendi split'inin deterministik bir fonksiyonu olduğu için yeniden çalıştırılan bir map aynı segmentleri üretir ve dosya sisteminin atomik rename'i her reducer'ın yalnızca tek bir yürütmesinin dosyasını yayımlamasına izin verir.
+
+Argüman, neyin garanti edilmediğini de gösterir. Denge garanti edilmez, çünkü örnekleme bağlıdır. Kararlılık (stability) garanti edilmez: eşit anahtarlı kayıtlar bir reducer'a farklı map'lerden gelir ve çıktıdaki göreli sıraları, merge'ün önce hangi map'in run'ından çektiğine, bu da fetch zamanlamasına bağlıdır. Kayıtların ikincil bir alana göre de sıralı olmasını isteyen bir uygulama o alanı sıralama anahtarının parçası yapmalıdır; Hadoop'un secondary sort kalıbı tam olarak bunu yapar: bileşik bir anahtar, yalnızca birincil kısma bakan bir partitioner ve birincil kısma göre gruplayan bir grouping comparator. Son olarak, `p` monoton olduğu için aynı anahtara sahip bütün kayıtlar aynı aralığa düşer: hiçbir splitter tek bir anahtarı bölemez. Bu son özellik, en yıkıcı sıralama hatasının, aşağıda anlatılan bölünemeyen ağır anahtarın kökenidir.
+
+:::note[Gruplama sıralama gerektirmez ve Spark bunu bilir]
+Hadoop her map çıktısını anahtara göre sıralar, çünkü reduce arayüzü anahtarları sıralı vermeyi vaat eder. Spark'ın sıralama tabanlı shuffle'ı ise map çıktısını yalnızca partition ID'sine göre sıralar; bir partition içinde anahtara göre sıralamayı yalnızca işlem bir sıra gerektirdiğinde yapar, `sortByKey` ve `ORDER BY` gibi. Bu yüzden bir toplama ya da join için yapılan shuffle tam bir karşılaştırmalı sıralamanın değil yalnızca kovalara ayırmanın bedelini öder; reduce tarafı da hash'leyerek gruplar. Bu sayfada "sıralama" denildiğinde tam sıralamanın gerektirdiği karşılaştırmalı sıralama kastedilir; kovalara ayıran shuffle onun bütün I/O ve ağ mekaniğini paylaşır.
+:::
+
+## Shuffle'ın İçi: Map Tarafı Spill'ler ve Reduce Tarafı Merge'ler
+
+Sıralama dağıtıktır, ama her düğümdeki harici sıralamalardan inşa edilir ve onların bellek ile disk davranışı her baytın kaç kez okunup yazılacağını belirler. En açık referans Hadoop'un gerçeklemesidir, çünkü parametreleri her aşamayı görünür kılar.
+
+### Map Tarafındaki Sıralama Tamponu
+
+Bir Hadoop map görevi kayıtları ürettiği anda diske yazmaz. Her kaydı, varsayılanı 100 olan ve gerçekleme gereği 2.048'den küçük olmak zorunda olan `mapreduce.task.io.sort.mb` megabaytlık dairesel bir bellek tamponuna serileştirir ve aynı tamponda kayıt başına 16 baytlık metadata tutar: anahtar offset'i, değer offset'i, değer uzunluğu ve partition numarası. Tampon kapasitesinin `mapreduce.map.sort.spill.percent` kadarına, varsayılan olarak 0,80'ine ulaştığında, bir arka plan thread'i metadata girdilerini önce partition'a, sonra anahtara göre, serileştirilmiş baytları karşılaştıran bir bellek içi quicksort ile sıralar ve her partition'ın kayıtlarının ardışık olduğu bir spill dosyası yazar. Spill sürerken map tamponun kalan %20'sini doldurmaya devam eder; spill'e yetişirse bloklanır. Bir combiner tanımlıysa her spill'in her partition'ı üzerinde çalışır, böylece ön toplama veri diske ulaşmadan gerçekleşir.
+
+Çıktısı tamponu aşan bir map birden fazla spill dosyası üretir. Map bittiğinde bunları tek bir nihai çıktı dosyasında birleştirir; bir seferde en fazla `mapreduce.task.io.sort.factor` akış (varsayılan 10) merge edilir. Spill sayısı bundan fazlaysa merge turlar hâlinde ilerler ve her tur, sonraki bir turun yeniden okuyacağı bir ara dosya yazar. En az üç spill varsa (`mapreduce.map.combine.minspills`) combiner bu merge sırasında tekrar çalışır. Sonuç aşağıdaki yerleşimdir.
+
+```mermaid
+block-beta
+    columns 6
+    F["file.out"]:6
+    P0["P0 sorted"] P1["P1 sorted"] P2["P2 sorted"] D["..."] PR["P(R-1) sorted"] space
+    I["file.out.index"]:6
+    I0["P0: offset, raw len, part len"] I1["P1: offset, raw len, part len"] I2["P2: ..."] ID["..."] IR["P(R-1): ..."] IE["24 B each"]
+```
+*Tamamlanmış bir Hadoop map çıktısı: R ardışık sıralı segment içeren tek bir veri dosyası ve partition başına her segmentin offset'ini, sıkıştırılmamış uzunluğunu ve diskteki uzunluğunu veren 24 baytlık girdiler içeren bir indeks dosyası.*
+
+Shuffle'ı gönderen taraf için ucuz kılan indekstir. `i` numaralı reducer kendi segmentini istediğinde, map'in host'undaki shuffle handler önbellekte tuttuğu indeksin `i` numaralı girdisini okur ve tam olarak o offset ile offset artı uzunluk arasındaki baytları akıtır; ne ayrıştırma ne tarama gerekir. Shuffle'ın merkezi verimsizliğinin kaynağı da aynı yerleşimdir. Bir map görevi tek bir dosya yazar, ama `R` okuyucunun her biri o dosyanın farklı bir dilimini okur; sıralı yazılmış bir dosya `R` bağımsız aralık olarak okunur ve reducer sayısı çoksa her aralık küçüktür. Yerleşim yazanı okuyanların aleyhine optimize eder ve aşağıdaki maliyet modeli bu faturanın ne zaman geldiğini gösterir.
+
+Map tarafında bir baytın kaç kez yazıldığı tampon boyutundan çıkar. Çıktısı sıralama tamponunun %80'ine sığan bir map bir kez yazar. Çıktısı spill eşiğinin 10 katı olan bir map 10 spill yazar ve bunları tek geçişte merge eder: her bayt iki kez yazılır, bir kez okunur. 10 merge faktörüyle 100 spill üreten bir map iki merge geçişine ihtiyaç duyar ve her bayt üç kez yazılır. Tamponu map çıktısına göre ya da split'leri map çıktısı tampona sığacak şekilde boyutlandırmak verinin üzerinden yapılan geçişlerin tamamını ortadan kaldırır; yavaş bir map aşamasında ilk bakılacak şeyin iş sayaçlarında `SPILLED_RECORDS` değerinin `MAP_OUTPUT_RECORDS` değerini aşıp aşmadığı olmasının nedeni budur.
+
+### Reduce Tarafında Kopyalama ve Merge
+
+Bir reduce görevinin üç aşaması vardır: copy (kopyalama), merge (Hadoop buna sort der) ve reduce. Copy sırasında `mapreduce.reduce.shuffle.parallelcopies` kadar (varsayılan 5) fetcher thread'i, map tamamlanmaları duyuruldukça görevin segmentini bitmiş her map'ten çeker. Çekilen segmentler boyutlarına göre belleğe ya da diske gider.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant AM as Coordinator
+    participant F as Fetcher threads (5)
+    participant SH as Shuffle handler on map host
+    participant MEM as In-memory segments
+    participant DSK as Reducer local disk
+    participant RD as reduce()
+    AM->>F: Map 17 done, segment for this reducer on host H
+    F->>SH: GET segment i of map 17
+    SH-->>F: Stream bytes at index offset
+    alt Segment fits 25% of shuffle memory
+        F->>MEM: Keep in memory
+    else Larger segment
+        F->>DSK: Write to local disk
+    end
+    Note over MEM: At 66% full or 1000 segments, merge to disk
+    MEM->>DSK: In-memory merge writes one sorted run
+    Note over F,DSK: Repeat until segments from all M maps are present
+    DSK->>DSK: Merge on-disk runs, factor 10 per pass, until few remain
+    DSK->>RD: Final merge streams keys in order, no file written
+```
+*Bir Hadoop shuffle'ının reduce tarafı. Eşikler varsayılan değerlerdir: shuffle belleği heap'in %70'idir, tek bir segment bunun en fazla %25'ini kullanabilir ve bellek içi merge %66 dolulukta ya da 1.000 segmentten sonra başlar.*
+
+1-3. adımlar her map görevi için bir kez tekrarlanır; bu reducer başına `M`, iş başına `M * R` kez demektir. 4-7. adımlar reducer'ın bellek yönetimidir. Shuffle belleği heap'in `mapreduce.reduce.shuffle.input.buffer.percent` kadarıdır, varsayılan 0,70. O alanın `mapreduce.reduce.shuffle.memory.limit.percent` kadarından (varsayılan 0,25) büyük bir segment doğrudan diske gider, çünkü onu tutmak diğer fetcher'ları aç bırakır. Shuffle belleği `mapreduce.reduce.shuffle.merge.percent` (0,66) seviyesine ulaştığında ya da `mapreduce.reduce.merge.inmem.threshold` kadar segment (1.000) biriktiğinde bellekteki segmentler diskte sıralı bir run'a merge edilir. Son segment geldikten sonra 9. adım diskteki run'ları, yeterince az run kalana kadar merge faktörü büyüklüğündeki turlarla birleştirir; 10. adım ise nihai merge'dür ve hiçbir yere yazılmaz: kalan run'lar üzerinde çıktısı doğrudan kullanıcının `reduce` fonksiyonuna, her seferinde bir anahtar grubu olarak verilen bir k-way merge'dür.
+
+9. ve 10. adımlardaki merge, `n` kayıt ve `k` run için `O(n log k)` karşılaştırma yapan bir öncelik kuyruğu merge'üdür ve doğruluğu önceki bölümdeki tümevarımdır. I/O maliyeti ise sabit değildir. Girdisi shuffle belleğine sığan bir reducer, reduce etmeden önce kendi diskine hiçbir şey yazmaz; girdisi shuffle belleğinin 10 katı olan bir reducer her baytı en az bir kez daha yazar ve okur; `mapreduce.reduce.input.buffer.percent` varsayılan değeri 0,0'da olduğu için de copy aşamasının sonunda bellekte kalan her şey, reduce fonksiyonu heap'in tamamını alsın diye önce diske boşaltılır. Partition sayısının bellek baskısı olarak ortaya çıktığı yer reduce tarafıdır: `R`'yi yarıya indirmek her reducer'ın girdisini iki katına çıkarır ve her reducer'a bir merge geçişi ekleyebilir.
+
+## Herkesten Herkese Değiş Tokuşun Maliyeti
+
+Shuffle'ın üç ayrı maliyeti vardır ve bir iş hangisi en büyükse onunla sınırlanır. Ağ baytları: `N` düğüm üzerinde düzgün partition'lamada verinin `(N - 1) / N` kadarı, yani neredeyse tamamı ağı geçer. Disk geçişleri: her bayt map tarafında en az bir kez yazılır ve sunulmak için en az bir kez okunur; buna her iki taraftaki her ek spill ve merge geçişi eklenir. Ve istekler: değiş tokuş `M * R` ayrı segmentten oluşur; her biri map host'unda ayrı bir okuma, genellikle de ağ üzerinde ayrı bir istektir ve `D` baytlık bir shuffle için ortalama boyutları `D / (M * R)`'dir. Bant genişliği maliyetleri baytla, seek ve istek maliyetleri blok sayısıyla ölçeklenir; ikisi görev sayılarına ters yönde tepki verir. Shuffle'ı ayarlamanın "daha fazla paralellik" meselesi değil bir dengeleme işi olmasının nedeni budur.
+
+### Çalışılmış Örnek: 200 Düğümde 100 TB Sıralamak
+
+200 düğüm üzerinde 100 TB girdi olduğunu varsayalım; her düğümde yaklaşık 3 GB/s veren 25 Gb/s bir ağ arayüzü ve her biri saniyede yaklaşık 120 rastgele okuma yapabilen on iki sabit disk bulunsun. Bu örnekteki bütün sayılar örnek amaçlıdır ve aritmetiği yuvarlak tutmak için seçilmiştir. Input split'leri 256 MB'tır, dolayısıyla `M = 100 TB / 256 MB`, yaklaşık 390.600 map görevi.
+
+Ağ tabanı, verinin neredeyse tamamını cluster'ın toplam bant genişliği üzerinden taşıma süresidir: `100 TB * 199 / 200 / (200 * 3 GB/s)`, yaklaşık 166 saniye, üç dakikanın altında. Kapasite planlayıcılarının genellikle hesapladığı sayı budur ve bu cluster için yanlış sayıdır.
+
+Şimdi blokları sayalım. `R = 20.000` iken her reducer rahat bir boyut olan 5 GB alır ve shuffle `390.600 * 20.000`, yaklaşık 7,8 milyar segmentten oluşur; ortalama boyut 12,8 KB'tır. Dönen disklerde her segment yaklaşık bir rastgele okumaya mal olur ve cluster saniyede `200 * 12 * 120`, yaklaşık 288.000 rastgele okuma sağlar. 7,8 milyar segmenti sunmak yaklaşık 27.000 saniye, yedi buçuk saat sürer; bu, ağ tabanının 160 katından fazladır. Diskler bütün bu süre boyunca meşguldür ama sıralı hızlarının küçük bir kesriyle aktarım yaparlar.
+
+```mermaid
+xychart-beta
+    title "Seek-bound shuffle time vs. reduce count (100 TB, 390,600 maps, HDD)"
+    x-axis "Reduce tasks R" ["1k", "2k", "5k", "10k", "20k", "50k"]
+    y-axis "Minutes" 0 --> 1200
+    bar [23, 45, 113, 226, 452, 1130]
+    line [2.8, 2.8, 2.8, 2.8, 2.8, 2.8]
+```
+*Çubuklar: saniyede 288.000 rastgele okumayla M x R segmenti sunma süresi. Çizgi: 600 GB/s toplam bant genişliğinde ağ tabanı. Yukarıdaki örnek varsayımlardan hesaplanmıştır.*
+
+Grafik, `R`'yi düşürmenin işi neden kurtarmadığını gösterir. `R = 1.000` iken bile segment sayısı 390 milyondur, shuffle yaklaşık 23 dakikayla seek'e bağlıdır, yani ağ tabanının sekiz katı; üstelik her reducer artık 100 GB merge etmek zorundadır ve birkaç gigabaytlık shuffle belleğiyle bu, reducer başına birkaç disk üzerinde merge geçişi demektir. Reducer'ları dengelemek için `R`'yi artırmak seek sorununu doğrusal olarak kötüleştirir. İşe yarayan kaldıraç diğer çarpandır. Her düğümdeki map çıktısı, reduce aşamasından önce düğüm başına tek dosyada birleştirilirse segment sayısı `N * R` olur: `R = 20.000` için 25 MB'lık 4 milyon segment, yaklaşık 14 saniyelik seek süresiyle sunulur ve shuffle yeniden bant genişliğine bağlı hâle gelir. Sürücü başına saniyede yüz binlerce rastgele okuma yapan NVMe depolamada bu örnekteki birleştirilmemiş shuffle artık seek'e bağlı değildir; ama istek başına maliyetler ağ yığınına ve shuffle sunucularının CPU'suna taşınır ve aynı 7,8 milyar isteğin yine gönderilmesi, izlenmesi ve yeniden denenmesi gerekir.
+
+Map çıktısını birleştirmek Riffle'ın, Magnet'in ve uzak shuffle servislerinin farklı yerlerde yaptığı şeydir ve yayımlanmış ölçümleri bu örneğin şekliyle örtüşür. Riffle'ın değerlendirmesi, 40 yollu bir merge'den sonra reducer'ların ortalaması 150 KB olan yaklaşık 8.000 okuma isteğinden 6,2 MB'a kadar çıkan 200 isteğe indiğini bildirir. Magnet makalesi LinkedIn'deki ortalama shuffle bloklarının yalnızca onlarca kilobayt olduğunu ve günde onlarca milyar böyle blok okunduğunu bildirir.
+
+Disk geçişi sayısı resmi tamamlar. Çıktının map tarafında bir kez yazıldığı, sunulmak için bir kez okunduğu, reducer'lar tarafından bir kez yazıldığı ve dağıtık dosya sistemi tarafından replike edildiği bir sıralama, girdisinin birkaç katını disklerden geçirir. Databricks, 2014'teki 100 TB sıralama rekorunun yaklaşık 500 TB disk I/O'su ve 200 TB ağ I/O'su ürettiğini bildirmiştir; fazladan hacim çıktı replikasyonundan ve yukarıda anlatılan ara yazmalardan gelir.
+
+:::tip[Shuffle baytlarına değil fetch bekleme süresine bakın]
+Blok sayısı yüzünden yavaşlayan bir shuffle, bant genişliği grafiklerinde sağlıklı görünür: ağ ve disk aktarım hızı düşüktür, disk doluluğu yüksektir, CPU boştadır. Spark'ta görev başına "Shuffle Read Fetch Wait Time" metriği görevin bloklar için ne kadar beklediğini ölçer; Hadoop'ta reduce copy aşamasının süresini shuffle baytlarının kullanılabilir bant genişliğine bölümüyle karşılaştırın. Toplam shuffle baytını blok sayısına bölün: dönen disklerde kabaca yüz kilobaytın altındaki bir ortalama, işin seek bedeli ödediği anlamına gelir ve düğüm ya da bant genişliği eklemek işe yaramaz.
+:::
+
+## Üretimdeki Shuffle Motorları
+
+Dört adım evrenseldir; verinin nerede tamponlandığı, kaç dosya yazıldığı ve dosyaları kimin sunduğu motordan motora değişir ve bu farklar her birinin nasıl çöktüğünü belirler.
+
+Hadoop MapReduce her map çıktısını anahtara göre sıralar, map host'unun yerel disklerinde tutar ve her YARN NodeManager'ın içindeki, map sürecinden daha uzun yaşayan bir Netty sunucusu olan shuffle handler üzerinden sunar. Reducer'lar çeker (pull). Yukarıda anlatılan tasarım budur ve benchmark geçmişi hem erişimini hem bedelini gösterir: Yahoo'nun 2008'deki TeraSort'u 910 düğümde 1 TB'ı 209 saniyede sıraladı; 2014'te geçerli olan Hadoop rekoru ise 2.100 düğümde 102,5 TB'ı 72 dakikada sıralamıştı.
+
+Spark'ın ilk shuffle'ı hash tabanlıydı: her map görevi reduce partition'ı başına bir dosya açıyor, toplamda `M * R` dosya yazıyordu. 10.000 map ve 10.000 reducer'lı bir iş, her biri map sırasında bellekte kendi yazma tamponuna sahip 100 milyon dosya oluşturuyor; bu da dosya tanıtıcılarını, inode'ları ve belleği tüketiyordu. Bir konsolidasyon seçeneği dosyaları aynı çekirdekteki map'ler arasında yeniden kullandı; Spark 1.1'de gelip 1.2'de varsayılan olan sıralama tabanlı shuffle ise bunun yerine map görevi başına bir veri ve bir indeks dosyasından oluşan Hadoop tarzı yerleşimi getirdi. Hash shuffle Spark 2.0'da tamamen kaldırıldı. Databricks'in 100 TB'ı 206 EC2 `i2.8xlarge` instance'ı ve 29.000 reducer'la 23 dakikada sıralayan 2014 Daytona GraySort girdisi, bir Netty taşıma katmanı ve harici bir shuffle servisiyle bu sıralama tabanlı shuffle üzerinde çalıştı ve reduce aşamasında düğüm başına yaklaşık 1,1 GB/s ağ trafiğini sürdürdüğünü bildirdi.
+
+Spark'ın sıralama tabanlı shuffle'ının bugün üç yazma yolu vardır. Map tarafında toplama yoksa ve partition sayısı en fazla `spark.shuffle.sort.bypassMergeThreshold` (varsayılan 200) ise bypass yolu partition başına bir geçici dosya yazar ve bunları uç uca ekler, sıralamayı tümüyle atlar; bu aslında yine hash shuffle'dır ve yalnızca `R` küçük olduğu için güvenlidir. Map tarafında toplama yoksa ve serializer serileştirilmiş kayıtların yerini değiştirebiliyorsa, serileştirilmiş yol Java nesneleri yerine 8 baytlık paketlenmiş pointer'lardan oluşan bir diziyi sıralar.
+
+```mermaid
+packet-beta
+    0-23: "Partition ID (24 bits)"
+    24-36: "Page (13 bits)"
+    37-63: "Offset within page (27 bits)"
+```
+*Spark'ın serileştirilmiş shuffle sıralayıcısındaki 64 bitlik kayıt pointer'ı; en anlamlı bit başta. En üstteki 24 bite göre sıralamak, kayıtların kendisine dokunmadan onları partition'a göre sıralar.*
+
+Yerleşim hem bu yolun hızını hem sınırlarını açıklar. Partition ID'si en anlamlı bitleri kapladığı için pointer'ları düz tamsayılar olarak sıralamak kayıtları partition'a göre sıralar; Spark bunu radix sort ile yapar ve bellek sayfalarındaki serileştirilmiş baytlar olan kayıtların kendisi ne taşınır ne de deserialize edilir; spill merge'ü sıkıştırılmış partition segmentlerini açmadan uç uca bile ekleyebilir. 24 bitlik alan bu yolu 16.777.216 partition ile sınırlar; 13 bitlik sayfa numarası ve 27 bitlik offset de bir görevi en fazla 128 MB'lık 8.192 sayfayla sınırlar. Diğer bütün shuffle'lar nesneleri sıralayan ve map tarafında combine'ı destekleyen üçüncü, deserialize edilmiş yoldan gider.
+
+Spark'ta executor'lar varsayılan olarak kendi shuffle dosyalarını sunar; dolayısıyla bir executor'ı kaybetmek onun map çıktısını kaybetmektir. Harici shuffle servisi (`spark.shuffle.service.enabled`, varsayılan false; port 7337) sunmayı her düğümdeki uzun ömürlü bir sürece taşır ve dynamic allocation'ın boştaki executor'ları çıktılarını atmadan kaldırabilmesini sağlayan şey budur. Executor kaybına karşı korur ama düğüm kaybına karşı korumaz; Hadoop'un NodeManager handler'ının sınırı da aynıdır.
+
+Push tabanlı shuffle blok sayısı sorununa doğrudan saldırır. LinkedIn'de geliştirilen ve Spark 3.2 ile gelen Magnet'te map görevleri çıktılarını yaklaşık megabaytlık parçalara böler ve merger olarak seçilmiş başka düğümlerdeki shuffle servislerine iter (push); bu servisler parçaları reduce partition'ı başına tek bir birleştirilmiş dosyaya ekler. Reducer'lar böylece `M` küçük segment yerine birkaç büyük dosya okur. Merge en iyi çaba (best effort) ile yapılır: bir merger bir bloğu yalnızca bütün olarak ekleyebiliyorsa kabul eder, hangi map'leri merge ettiğini bir bitmap'te izler ve map'ler bittikten sonra sürücü (driver) bir zaman aşımının ardından merge'ü sonlandırır (`spark.shuffle.push.finalize.timeout`, varsayılan 10 saniye); reducer'lar birleştirilmiş dosyaları mümkün olan yerde okur, eksik olan her şey için asıl birleştirilmemiş bloklara geri düşer. Birleştirilmiş dosya aynı zamanda verinin ikinci bir kopyasıdır, bu da kurtarmaya yardım eder. Spark'ın push tabanlı shuffle'ı varsayılan olarak kapalıdır ve Spark dokümantasyonuna göre yalnızca harici shuffle servisiyle YARN üzerinde desteklenir. Facebook ve Princeton'dan çıkan Riffle ise map çıktı dosyalarını, map'ler bittikten sonra onları yazan düğümde, benzer bir en iyi çaba kesimiyle birleştirir.
+
+Uzak shuffle servisleri bir adım daha ileri gider ve shuffle'ı hesaplama düğümlerinden tamamen ayırır. Map görevleri partition verisini ayrı bir shuffle worker cluster'ına iter; bu worker'lar veriyi partition'a göre toplar, saklar ya da replike eder ve reducer'lar kendi partition'larını bu worker'lardan okur. Apache Celeborn ve Apache Uniffle açık kaynak örneklerdir; Google Cloud Dataflow'un shuffle servisi ve Facebook'un Cosco'su ise yönetilen ya da şirket içi örneklerdir. Kazanç, hesaplama düğümlerinin shuffle verisi açısından durumsuz (stateless) hâle gelmesidir: executor'lar önceliği kaybedip kesilebilir (preemption), otomatik ölçeklenebilir ya da yerel diski olmayan Kubernetes pod'larında çalışabilir ve kaybedilen bir hesaplama düğümü hiçbir map çıktısını kaybetmez. Bedeli, her bayt için fazladan bir ağ atlaması ve kapasitesi ile hata yönetimi artık shuffle'ın kapasitesi ve hata yönetimi olan yeni, durum tutan bir servistir.
+
+| Strateji | Map çıktısı | Reducer okumaları | Dosya ve blok sayısı | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Hash shuffle (erken Spark, bypass yolu) | Map başına partition başına bir dosya | Küçük dosyaların tamamı | `M * R` dosya | Az partition, toplama yok, küçük veri |
+| Sıralama tabanlı pull (Hadoop, Spark varsayılanı) | Map başına bir sıralı dosya artı indeks | Map başına bir segment | `M` dosya, `M * R` segment | Orta büyüklükte `M * R` için varsayılan; SSD ya da NVMe yerel diskler |
+| Düğüm içi merge (Riffle) | Map dosyaları düğüm başına birleştirilir | Birleştirilmiş dosya başına bir segment | Yaklaşık `N * R` segment | Dönen diskler, büyük `M`, kesintiye uğratılmayan hesaplama düğümleri |
+| Push tabanlı merge (Magnet) | Parçalar merger düğümlerine itilir | Partition başına birleştirilmiş dosya, geri düşüş blokları | Yaklaşık `R` birleştirilmiş dosya artı geride kalanlar | Minik bloklu büyük shuffle'lar, YARN üzerinde Spark |
+| Uzak shuffle servisi | Ayrı shuffle cluster'ına itilir | Servisten partition dosyaları | `R` dosya, replike | Kubernetes, kesilebilir ya da disksiz hesaplama, çok büyük shuffle'lar |
+
+Tablonun son sütunu `M * R` çarpanının nerede ödendiğinden çıkar. Pull tabanlı shuffle'lar onu okuma anında rastgele okumalar olarak öder; düğüm içi ve push tabanlı merge'ler bir kısmını, sıralı okumalara dönüştürmek için map anında fazladan bir yazma geçişi olarak öder; uzak bir servis ise onu, bunu emmek için kurulmuş bir bileşene ağ aktarımı olarak öder. Hiçbiri herkesten herkese değiş tokuşun kendisini ortadan kaldırmaz. Aynı değiş tokuş, shuffle'ı Ray dağıtık future sistemi üzerinde bir kütüphane olarak gerçekleyen ve map, merge ve reduce'u boru hattı gibi iç içe yürüten push tabanlı bir shuffle ile 100 TB'ı sıralayarak 2022 CloudSort rekorunu terabayt başına 0,97 ABD dolarıyla kıran Exoshuffle'da da görülür.
+
+### Shuffle Davranışını Belirleyen Parametreler
+
+| Parametre | Varsayılan | Etki | Yönlendirme |
+|---|---|---|---|
+| `mapreduce.task.io.sort.mb` | 100 | Map tarafı sıralama tamponu, MB | Tipik bir map'in çıktısı tek spill'e sığacak şekilde boyutlandırın; 2.048'in altında ve görev heap'i içinde olmalı |
+| `mapreduce.task.io.sort.factor` | 10 | Geçiş başına merge edilen akış, map ve reduce tarafı | Çok spill'li işlerde merge geçişlerini kaldırmak için 50-100'e çıkarın |
+| `mapreduce.reduce.shuffle.parallelcopies` | 5 | Reducer başına eşzamanlı fetch | Çok büyük `M` için artırın; shuffle sunucusu yüküyle sınırlıdır |
+| `mapreduce.reduce.shuffle.input.buffer.percent` | 0.70 | Çekilen segmentler için heap payı | Yalnızca `reduce`'un kendisi heap'e ihtiyaç duyuyorsa düşürün |
+| `spark.sql.shuffle.partitions` | 200 | SQL join ve toplamaları için reduce partition'ları | Veri boyutundan belirleyin ya da adaptive execution'ın birleştirmesine bırakın |
+| `spark.reducer.maxSizeInFlight` | 48m | Reduce görevi başına fetch tamponu | Az sayıda büyük blok için artırın; görev başına sabit bir bellek maliyetidir |
+| `spark.reducer.maxBlocksInFlightPerAddress` | sınırsız | Bir host'tan aynı anda istenen blok sayısı | Shuffle sunucuları yoğun gelen bağlantılar (fan-in) altında çöküyorsa sınırlayın |
+| `spark.shuffle.io.maxRetries`, `spark.shuffle.io.retryWait` | 3, 5s | Bir fetch hatasından önceki yeniden denemeler | Artırmak GC duraklamalarını atlatır ama ölü host'ların tespitini geciktirir |
+
+```shell
+# Spark settings that change the shape of a large shuffle (values illustrative)
+spark-submit \
+  --conf spark.sql.adaptive.enabled=true \
+  --conf spark.sql.adaptive.coalescePartitions.enabled=true \
+  --conf spark.sql.adaptive.advisoryPartitionSizeInBytes=256m \
+  --conf spark.sql.shuffle.partitions=4000 \
+  --conf spark.shuffle.service.enabled=true \
+  --conf spark.reducer.maxBlocksInFlightPerAddress=256 \
+  --conf spark.shuffle.push.enabled=true \
+  job.py
+# spark.shuffle.push.enabled=true also needs the server side on YARN:
+# spark.shuffle.push.server.mergedShuffleFileManagerImpl=
+#   org.apache.spark.network.shuffle.RemoteBlockPushResolver
+```
+
+Örnekteki kombinasyon bilerek yüksek bir başlangıç partition sayısı belirler ve gerçek map çıktısını ölçtükten sonra adaptive query execution'ın (AQE, Spark 3.2'den beri varsayılan olarak açık) komşu küçük partition'ları önerilen boyuta doğru birleştirmesine izin verir. Bu, her shuffle'a küçük bloklar dayatmadan reducer'ları dengeli tutar; ama birleştirme segmentleri değil reducer'ları birleştirir: map tarafındaki 4.000 partition yine `M * 4.000` segment üretir. Push ayarlarının yanında yer almasının nedeni budur.
+
+:::caution[spark.sql.shuffle.partitions = 200 bir sabittir, bir sezgisel değil]
+Spark SQL, aksi söylenmedikçe shuffle 2 GB da olsa 20 TB da olsa 200 partition'a shuffle eder. 20 TB'ta her reducer 100 GB alır ve tekrar tekrar spill eder ya da belleği tükenir; birkaç megabaytta ise 200 görevin her biri birkaç kilobayt işler ve zamanlama yükü baskın hâle gelir. AQE açıkken bu ayar birleştirmenin üst sınırıdır; bu yüzden varsayılanda bırakılmamalı, işteki en büyük shuffle'a yetecek kadar yüksek ayarlanmalıdır.
+:::
+
+## Shuffle'ın Hata Modları
+
+Shuffle, her görevin diğer her göreve bağımlı olduğu tek aşamadır; bu yüzden kısmi hatalar burada yayılır. Aşağıdaki her hatanın kendine özgü bir imzası vardır.
+
+### Bölünemeyen Ağır Anahtar
+
+Tetikleyici: genellikle null, boş bir string ya da varsayılan bir değer olan tek bir anahtar kayıtların büyük bir kısmını tutar. Partition fonksiyonu monoton olduğu için o anahtara sahip her kayıt tek bir aralığa gider ve örnekleme yardım edemez: Spark'ın `RangePartitioner`'ı tekrar eden aday sınırları açıkça atlar; örneklemin beş aralığa yayılması gerektiğini söylediği bir anahtar, hepsini tutan tek bir aralık üretir ve sıralama istenenden az partition'la sonuçlanabilir. Belirtiler: bir reducer diğerlerinden çok daha uzun çalışır, saatlerce spill edebilir ya da bellek yetersizliği hatalarıyla çöker, diğerleri ise biter. Tespit: Spark UI'ın stage özetinde ya da Hadoop'un görev başına sayaçlarında görev başına shuffle okuma baytları ve kayıtları, maksimum ile medyan karşılaştırması; ayrıca istenenden az çıktı dosyası.
+
+Çözüm sıralama ile gruplama arasında farklıdır. Global bir sıralamada ağır bir anahtar doğruluk bozulmadan bölünebilir, çünkü eşit anahtarlı kayıtların sırası tanımsızdır: sıralama anahtarına kaydın hash'i ya da rastgele bir sonek gibi bir eşitlik bozucu (tie-breaker) ekleyin; böylece `(k, 0)` ile `(k, 999)` arası, örnekleyicinin farklı aralıklara yerleştirebileceği ayrı anahtarlar olur ve çıktı `k`'ya göre sıralı kalır. Gruplamada bir anahtarı bölmek iki aşamalı bir toplama gerektirir; bu, [Çarpıklık ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasında incelenen salting tekniğidir. Spark'ın AQE'si, bir partition varsayılan olarak hem medyanın beş katını hem de 256 MB'ı aştığında çarpık join partition'larını otomatik olarak böler; ama bu `ORDER BY` için değil join'ler için geçerlidir.
+
+### Spill Çığları
+
+Tetikleyici: map çıktısının ya da reducer girdisinin, onu sıralamak veya merge etmek için ayrılan belleğin büyük bir katı olması; tipik olarak bellek ayarları yıllar önce yapılmış bir işte veri büyüdükten sonra. Belirtiler: görevler girdi boyutlarının düşündürdüğünden birkaç kat yavaş çalışır, yerel disklerde sürekli yazma trafiği görülür ve merge geçişleri basamaklar hâlinde eklendiği için çalışma süresi girdi boyutundan hızlı büyür. Tespit: Hadoop'un `SPILLED_RECORDS` sayacının `MAP_OUTPUT_RECORDS` artı `REDUCE_INPUT_RECORDS` ile karşılaştırması (oran 1 ise kayıt başına bir yazma, 3 ise üç yazma vardır); Spark'ın "Spill (Memory)" ve "Spill (Disk)" görev metrikleri. Çözüm: daha büyük sıralama tamponları ve merge faktörleri, daha küçük split'ler, daha fazla reduce partition'ı ya da map çıktısını küçülten bir combiner; kaldırılan her geçiş verinin tam bir okuma ve yazmasını ortadan kaldırır.
+
+### Blok Sayısı Çöküşü
+
+Tetikleyici: ortalama segment birkaç kilobayta düşene kadar `M`'nin, `R`'nin ya da ikisinin büyümesi; girdiyi daha fazla dosyaya böldükten, çarpıklığı ya da bellek sorununu çözmek için partition sayısını artırdıktan veya dönen disklere geçtikten sonra yaygındır. Belirtiler: reduce copy aşaması baskındır, diskler küçük okumalarla doyarken aktarım grafikleri düşüktür ve shuffle sunucularında yüksek istek hızı ve CPU görülür. Tespit: shuffle baytının `M * R`'ye bölümü; görev başına fetch bekleme süresi; shuffle disklerinde saniye başına okuma işlemi. Çözüm: daha az ve daha büyük split'ler; AQE birleştirmesiyle birlikte daha az partition; push tabanlı ya da düğüm içi merge; uzak bir shuffle servisi. Yukarıdaki çalışılmış örnek bu hatayı boyutlandırır.
+
+### Fetch Hataları ve Stage'in Yeniden Hesaplanması
+
+Tetikleyici: map çıktısını sunan bir host ölür, diski bozulur, shuffle sunucusu yoğun gelen bağlantılar altında aşırı yüklenir ya da kendi shuffle dosyalarını tutan bir executor kaybedilir. Spark'ta `spark.shuffle.io.maxRetries` denemeden sonra bir bloğu çekemeyen reducer bir `FetchFailedException` fırlatır. Bu olağan anlamda bir görev hatası değildir: zamanlayıcı o host'taki map çıktısını kayıp olarak işaretler, reduce stage denemesini başarısız sayar ve yalnızca eksik map partition'larını yeniden hesaplamak için üst map stage'ini yeniden gönderir, ardından reduce stage'ini tekrar dener.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver (DAG scheduler)
+    participant E3 as Executor 3 (holds map output)
+    participant R as Reduce tasks
+    participant X as Other executors
+    Note over D,X: Map stage complete, reduce stage running
+    E3--xR: Executor 3 lost, no external shuffle service
+    R->>E3: Fetch block, connection refused
+    loop Up to maxRetries, retryWait apart
+        R->>E3: Retry fetch
+    end
+    R->>D: FetchFailedException for map outputs on executor 3
+    rect rgb(70, 40, 40)
+    Note over D,R: Reduce stage attempt failed, running reducers wasted
+    D->>D: Unregister lost map outputs, resubmit parent stage
+    end
+    D->>X: Re-run missing map partitions only
+    X->>D: New map output locations
+    D->>R: Retry reduce stage attempt 2
+```
+*Kendi shuffle dosyalarını sunan bir executor kaybedildikten sonra Spark'ta bir fetch hatası. Süreler yeniden deneme ayarlarına bağlıdır; stage, spark.stage.maxConsecutiveAttempts (varsayılan 4) sonra iptal edilir.*
+
+3-5. adımlar tespit gecikmesidir: varsayılanlarla, sürücü bir şey öğrenmeden önce her reducer için beşer saniye arayla en az üç yeniden deneme, yani 15 saniye ya da daha fazlası geçer. Pahalı kısım 6. adımdır, çünkü başarısız olan bir reduce stage denemesi devam etmekte olan işi atar ve birçok host'a yayılan bir shuffle'da tek bir sorunlu host birkaç denemeyi art arda başarısız kılabilir; ardışık dört başarısızlık stage'i ve işi iptal eder. Belirtiler: UI'da stage yeniden denemeleri, görev hata nedenlerinde `FetchFailed`, işin geçmişinde aynı map stage'inin birkaç kez görünmesi. Tespit: host başına fetch hatası sayısı; çoğunda görünen bir host suçluyu gösterir ve onu dışlamak (Spark'ın executor dışlama ayarları) tekrar denemelerin oraya zamanlanmasını önler. Çözüm: executor kaybı çıktı kaybına yol açmasın diye harici shuffle servisi ya da push tabanlı shuffle; kaldırılan düğümlerden shuffle bloklarını taşıyan zarif devreden çıkarma (graceful decommissioning); ve binlerce reducer'ın yoğun bağlantısının bir shuffle sunucusunu kendi başına zaman aşımlarına sürüklemesin diye host başına uçuştaki istek sınırları. Tetikleyici ölüm değil aşırı yükse, yeniden denemeler aşırı yüklü sunucuya yük ekler; bu dinamik [Retry Fırtınaları ve Metastabil Hatalar](/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasında anlatılır.
+
+:::danger[Deterministik olmayan bir partitioner, yeniden denemeyi veri kaybına çevirir]
+Stage'in yeniden hesaplanması yalnızca kaybedilen map görevlerini yeniden çalıştırır ve bunların öncekiyle aynı partition atamasını üreteceğini varsayar. Atama kayıt sırasına bağlıysa, örneğin girdisi sırası çalıştırmadan çalıştırmaya değişen önceki bir shuffle'dan gelen round-robin bir `repartition(n)`'de olduğu gibi, yeniden çalıştırılan bir map her reducer'a farklı kayıtlar gönderir. Eski çıktıyı zaten tüketmiş reducer'lar onu tutar, yeniden çeken reducer'lar yenisini alır ve hiçbir görev hata bildirmeden kayıtlar sessizce çoğalır ya da kaybolur. Spark bunu `repartition` için SPARK-23207'de, round-robin atamadan önce satırları yerel olarak sıralayarak düzeltti (`spark.sql.execution.sortBeforeRepartition`, varsayılan açık); ama rastgelelik, duvar saati ya da girdi sırası kullanan her özel partitioner aynı kusuru taşır.
+:::
+
+### Yerel Disk Tükenmesi ve Bozulma
+
+Tetikleyici: shuffle ve spill dosyaları yerel dizinleri (`spark.local.dir`, YARN yerel dizinleri) doldurur; çoğu zaman çarpık bir reducer tek bir düğüme ortalamadan çok daha fazla spill ettiği için ya da bitmiş stage'lerin shuffle dosyaları yeniden kullanım için tutulduğu için. Kubernetes'te aynı büyüme pod'un ephemeral storage sınırını aşar ve kubelet pod'u tahliye eder (evict); bu da executor kaybı ve fetch hataları olarak görünür. Belirtiler: görev loglarında "No space left on device", tahliye edilmiş pod'lar ve disk tükenmesini dakikalar sonra izleyen fetch hataları. Tespit: yalnızca boşta değil shuffle sırasında düğüm başına yerel disk kullanımı. Çözüm: en büyük shuffle artı spill'e yetecek yerel disk sağlamak, reducer'ları dengelemek ve bitmiş işlerin shuffle verisini temizlemek.
+
+Bozulma daha nadirdir ve daha kötüdür. Bozuk bir bellek modülü, arızalı bir disk ya da bir codec hatası, bir shuffle bloğu yazıldıktan sonra bitlerini değiştirebilir. Spark çekilen bloklardaki bozulmayı açma (decompression) sırasında tespit eder (`spark.shuffle.detectCorrupt`, varsayılan açık) ve fetch'i yeniden dener; 3.2'den beri de bozulmanın diskte mi yoksa aktarımda mı olduğunu teşhis edebilmek için map çıktısıyla birlikte partition başına checksum yazar (`spark.shuffle.checksum.enabled`, varsayılan true, varsayılan algoritma Adler-32). Sıkıştırılmamış shuffle verisi ya da yine de temiz açılan bir bozulma fark edilmeden geçer; shuffle sıkıştırmasını açık tutmanın bir nedeni de budur.
+
+| Hata | Dışarıdan belirti | Tespit sinyali | Çözüm |
+|---|---|---|---|
+| Bölünemeyen ağır anahtar | Bir reducer saatlerce çalışır, daha az çıktı dosyası | Görev başına maksimum ve medyan shuffle okuması | Sıralamada eşitlik bozucu sonek, gruplamada salting |
+| Spill çığı | Çalışma süresi girdiden hızlı büyür | Spill edilen ve çıktı kayıt oranı, spill metrikleri | Daha büyük tampon ve merge faktörü, daha çok partition, combiner |
+| Blok sayısı çöküşü | Copy aşaması baskın, diskler düşük MB/s'te meşgul | Blok başına bayt, fetch bekleme süresi | Daha az split, birleştirme, push ya da uzak shuffle |
+| Fetch hatası | Stage yeniden denemeleri, map stage'i yeniden çalışır | Host başına `FetchFailed` sayıları | Harici ya da push shuffle, host dışlama, uçuştaki istek sınırı |
+| Disk tükenmesi | Tahliyeler, "No space left on device" | Shuffle sırasında yerel disk kullanımı | Yerel diski boyutlandırmak, reducer'ları dengelemek |
+| Sessiz bozulma | Yanlış çıktı ya da açma hataları | Checksum uyuşmazlıkları, bozuk blok yeniden denemeleri | Sıkıştırma ve checksum açık, bozuk donanımı değiştirmek |
+
+## Global Sıralama Bedeline Ne Zaman Değer
+
+Çıktının tüketicisi sıralı dosyalara ihtiyaç duyuyorsa tam sıralamanın bedelini ödeyin. HBase için HFile'lar gibi, range partition'lı bir depoya toplu yükleme yapılacak sıralı depolama dosyaları oluşturmak, her çıktı dosyasının deponun region'larıyla hizalı ardışık bir anahtar aralığını kapsamasını gerektirir; bu da range partition'lı bir sıralamadır. Aynı şekilde sıralanıp range partition'lanmış iki veri kümesi arasındaki bir merge join başka bir shuffle olmadan çalışabilir; en sık kullanılan filtre sütununa göre kümelenmiş bir tablo, sonraki sorguların min ve max istatistikleriyle dosyaların tamamını atlamasını sağlar; sıralı bir çıktı ikili aramayla taranabilir ya da doğrudan bir arama indeksi olarak sunulabilir. Her durumda sıralama bir kez yapılır ve maliyeti birçok okumaya yayılır.
+
+Gruplamak için sıralamayın. Bir toplama, bir distinct sayımı ya da bir eşitlik join'i eşit anahtarlı kayıtların sıralı değil bir arada olmasını ister; hash partition ile bellek içi bir hash tablosu ya da Spark'ın yaptığı gibi yalnızca partition'a göre sıralama, hem örnekleme geçişinden hem de karşılaştırmalı sıralamadan kaçınır. En büyük birkaç kaydı bulmak için sıralamayın: bir `ORDER BY ... LIMIT 100` her partition'da bir top-k ve ardından partition başına kazananların merge'ü olarak yürütülmelidir; bu, kayıtların tamamı yerine `100 * M` kayıt taşır ve optimizer'lar limit kendilerine görünür olduğunda bunu yapar. Yüzdelik hesaplamak için sıralamayın: partition başına hesaplanıp birleştirilen, birleştirilebilir (mergeable) bir quantile sketch, verinin hiç shuffle edilmediği tek bir geçişte yaklaşık yüzdelikleri verir. Ve tek makineye sığan bir sıralamayı dağıtmayın: hızlı yerel depolamaya sahip tek bir düğüm, onlarca gigabaytı bir cluster'ın iki aşamalı bir işi zamanlayabileceğinden daha hızlı sıralar.
+
+Shuffle kaçınılmazsa, ayarlamadan önce şeklini seçin. Onu tamamen ortadan kaldıran yerleşimleri tercih edin; veri kümelerini [Colocated Joins](/distributed-systems/tr/data-management/data-partitioning/colocated-joins/) sayfasında anlatıldığı gibi join ya da gruplama anahtarında aynı yere yerleştirin. `R`'yi reducer başına hedef bayttan seçin, ardından `D / (M * R)`'yi shuffle'ın üzerinde çalışacağı depolamayla karşılaştırın; bu ortalama onlarca kilobayta düştüğünde birleştirilmiş, push tabanlı ya da uzak shuffle'a geçin; ve işin süresini belirleyen birim olarak ortalamayı değil en ağır anahtarı esas alın. Motorların shuffle çıktısını stage'ler arasında nasıl tuttuğu ve hatalardan sonra nasıl kurtardığı [Checkpointing ve Hata Toleransı](/distributed-systems/tr/data-processing/batch-processing/checkpointing-fault-tolerance/) sayfasında, çarpıklık dışındaki nedenlerle yavaş kalan reducer'lar ise [Yavaş Kalan Görevler: Spekülatif Yürütme](/distributed-systems/tr/data-processing/batch-processing/straggler-speculative-execution/) sayfasında ele alınır.
+
+## İleri Okuma
+
+- Jeffrey Dean and Sanjay Ghemawat, *MapReduce: Simplified Data Processing on Large Clusters*, OSDI, 2004.
+- Owen O'Malley, *TeraByte Sort on Apache Hadoop*, Sort Benchmark report, Yahoo, 2008.
+- Reynold S. Xin, Parviz Deyhim, Ali Ghodsi, Xiangrui Meng, and Matei Zaharia, *GraySort on Apache Spark by Databricks*, Sort Benchmark report, 2014.
+- Haoyu Zhang, Brian Cho, Ergin Seyfe, Avery Ching, and Michael J. Freedman, *Riffle: Optimized Shuffle Service for Large-Scale Data Analytics*, EuroSys, 2018.
+- Min Shen, Ye Zhou, and Chandni Singh, *Magnet: Push-based Shuffle Service for Large-scale Data Processing*, PVLDB 13(12), 2020.
+- Donald E. Knuth, *The Art of Computer Programming, Volume 3: Sorting and Searching*, 2nd ed., Addison-Wesley, 1998, section 5.4 (external sorting).

@@ -1,5 +1,292 @@
 ---
 title: "Distributed Sort: The Challenge of the Shuffle Phase"
-sidebar:
-  order: 2
+description: "How clusters sort data no machine can hold: splitter sampling, map-side spills, reduce-side merges, the M x R block problem, and push-based and remote shuffle."
+lastUpdated: 2026-12-13
 ---
+
+A distributed sort takes a dataset spread over many machines and produces `R` output files such that every key in file `i` is less than or equal to every key in file `i + 1`, and each file is sorted internally. Reading the files in index order yields the whole dataset in key order, without any machine ever having held more than a fraction of it. The same machinery, with the ordering requirement relaxed, is the shuffle of every batch engine: MapReduce, Hadoop, Spark, and the exchange operators of distributed SQL engines all move intermediate records to their owners by partitioning, sorting or bucketing, and merging. Understanding how a cluster sorts is understanding where a batch job spends its time.
+
+The problem is that sorting cannot be done locally. A record's final position depends on every other record, so every record must potentially move to a different machine, and every machine must receive data from every other. A single-node external sort, the textbook answer for data larger than memory, is bounded by one disk and one network interface; at 100 TB and an assumed 2 GB/s of sequential disk throughput, just reading the input once takes about 14 hours. A cluster divides that by its node count, but only if it can turn one global ordering problem into many independent local ones, and the only way to do that is an all-to-all exchange whose cost grows with both data volume and the number of tasks on each side.
+
+The core trade-off is between balance, ordering strength, and the granularity of the exchange. A total order requires range partitioning, which requires knowing the key distribution in advance, which costs a sampling pass and still fails on heavy keys. Hash partitioning needs no sampling and balances well, but gives only per-partition order. And whichever partitioning is used, the number of map tasks `M` and reduce tasks `R` sets both the memory each reducer needs (fewer, larger partitions) and the number of separate blocks the exchange must move (`M * R`, each smaller as either grows). Past a certain scale, the shuffle is limited not by bytes but by the number of random reads, and most of the engineering in modern shuffle services exists to fix that.
+
+## Sample, Partition, Sort, Merge
+
+Every distributed sort follows the same four steps, regardless of the engine. First, choose `R - 1` boundary keys, called splitters, that divide the key space into `R` ranges of roughly equal size. Second, each map task reads its input split and assigns every record to the range that contains its key. Third, each map task sorts its records by range and then by key, and writes them as one file with `R` contiguous segments. Fourth, reduce task `i` fetches segment `i` from every map task and merges those already-sorted runs into one sorted output file.
+
+```mermaid
+flowchart LR
+    IN[("Input splits in distributed FS")] --> SM["Sample keys from a few splits"]
+    SM --> SP["Choose R-1 splitters"]
+    SP --> MAP
+    IN --> MAP["Map tasks: assign range, sort, spill"]
+    MAP --> MO[("Map output: R sorted segments per task")]
+    MO -->|"segment i from all M maps"| RED["Reduce task i: fetch and k-way merge"]
+    RED --> OUT[("part-i: keys in range i, sorted")]
+    OUT --> CAT["Read part-0 .. part-R-1 in order = total order"]
+```
+*The four phases of a sorted shuffle. Sampling is a separate pass before the main job; everything after it is the shuffle described on the MapReduce page.*
+
+The diagram shows where each guarantee comes from. The splitters, computed once before any map runs, are what make ranges comparable across tasks: because every map uses the same splitters, every record with a key in range `i` ends up at reducer `i`, wherever it was read. The sort inside each map task is what makes the reducer's job a merge instead of a sort: reducer `i` receives `M` runs that are each already sorted and only has to interleave them. The order in which outputs are concatenated, the last box, is the only place the global order becomes visible; no single machine ever holds it. The shuffle itself, as a grouping contract between map and reduce, is defined on the [MapReduce page](/distributed-systems/en/data-processing/batch-processing/mapreduce/); this page is about the mechanics underneath that contract.
+
+### Choosing Splitters by Sampling
+
+Splitters must be chosen before the data is read in full, so they come from a sample. Hadoop's TeraSort example reads 100,000 records by default (`mapreduce.terasort.partitions.sample`) from 10 input splits spread evenly over the input, sorts the sample, and takes every `(sample size / R)`-th key as a splitter. Spark's `RangePartitioner`, used by `sortByKey`, asks for 20 sample points per output partition, capped at one million in total, over-samples each input partition by a factor of three in a first pass, and re-samples input partitions that turned out to be much larger than average so that large inputs are not under-represented. Each sampled key carries a weight equal to the number of records it stands for, and the bounds are placed where the cumulative weight crosses multiples of `total / R`. Spark SQL's range exchange, which executes `ORDER BY` without a limit, builds the same partitioner with 100 sample points per output partition, an internal setting.
+
+The sample size decides how unequal the ranges are. If `s` sample points fall between two consecutive splitters, the fraction of the real data in that range is a random quantity with mean `1 / R` and a relative standard deviation of about `1 / sqrt(s)`. With 20 points per range, a typical range deviates from the mean by about 22%; with 100 points, by about 10%. The job's duration is set by the largest range, not the typical one, and the maximum over thousands of ranges sits far in the tail. A simulation of that distribution (computed for this page, uniformly distributed keys) gives the following medians for the largest range relative to the mean: with `R = 1,000`, about 1.9 times at `s = 20`, 1.35 times at `s = 100`, and 1.17 times at `s = 400`; with `R = 20,000`, about 2.2, 1.45, and 1.21 times. The largest reducer in a 1,000-way sort with 20 samples per range therefore has almost twice the average input, and the reduce phase takes almost twice as long as a perfect split would. Sampling more is cheap compared with that: 400 samples per range at `R = 1,000` is 400,000 keys, a few megabytes.
+
+TeraSort's partitioner then has to find the right range for each of billions of records quickly. Instead of a binary search over the splitters for every record, it builds a two-level trie on the first two bytes of the key: 65,536 leaves, each holding the few splitters that share that prefix, so most lookups are two array indexings and a short comparison. Range assignment is on the map's hot path, and the trie exists because comparisons there dominate CPU time at this scale. The general design of key-range placement, including how online systems choose and move split points, belongs to [Key-Range Partitioning](/distributed-systems/en/data-management/data-partitioning/key-range-partitioning/).
+
+### Why the Output Is Totally Ordered
+
+The correctness argument is short. The partition function `p(k)` maps a key to the index of the range containing it, and because splitters are sorted, `p` is monotone: `a <= b` implies `p(a) <= p(b)`. Take any two keys `a < b` in the output. If `p(a) < p(b)`, `a` is in an earlier file and precedes `b` in the concatenation. If `p(a) = p(b)`, both are in the same file, and that file is the output of merging `M` runs that were each sorted by key; a k-way merge that always emits the smallest head among its inputs produces a sorted sequence, by induction on the number of records emitted. In both cases `a` precedes `b`. Duplicated execution changes nothing: every map task is a deterministic function of its split, so a re-executed map produces identical segments, and the file system's atomic rename lets only one execution of each reducer publish its file.
+
+The argument also shows what is not guaranteed. Balance is not, because it depends on the sample. Stability is not: records with equal keys arrive at a reducer from different maps, and their relative order in the output depends on which map's run the merge happens to draw from first, which depends on fetch timing. An application that needs records sorted by a secondary field must make that field part of the sort key; Hadoop's secondary-sort pattern does exactly that with a composite key, a partitioner on the primary part only, and a grouping comparator that groups by the primary part. And because `p` is monotone, all records with the same key land in the same range: no splitter can divide a single key. That last property is the root of the most damaging sort failure, the unsplittable heavy key, described below.
+
+:::note[Grouping does not need sorting, and Spark knows it]
+Hadoop sorts every map output by key, because its reduce interface promises keys in order. Spark's sort-based shuffle sorts map output only by partition ID; it sorts by key within a partition only when the operation requires an ordering, as `sortByKey` and `ORDER BY` do. A shuffle for an aggregation or a join therefore pays for bucketing, not for a full comparison sort, and the reduce side groups by hashing. When this page says "sort", it means the comparison sort a total order needs; the bucketing shuffle shares all of its I/O and network mechanics.
+:::
+
+## Inside the Shuffle: Map-Side Spills and Reduce-Side Merges
+
+The sort is distributed, but it is built from external sorts on each node, and their memory and disk behavior decides how many times each byte is read and written. Hadoop's implementation is the clearest reference, because its parameters expose every stage.
+
+### The Map-Side Sort Buffer
+
+A Hadoop map task does not write records to disk as it emits them. It serializes each record into a circular in-memory buffer of `mapreduce.task.io.sort.mb` megabytes, 100 by default and limited to less than 2,048 by the implementation, and records 16 bytes of metadata per record in the same buffer: the key offset, the value offset, the value length, and the partition number. When the buffer reaches `mapreduce.map.sort.spill.percent` of capacity, 0.80 by default, a background thread sorts the metadata entries by partition and then by key with an in-memory quicksort that compares serialized bytes, and writes a spill file in which each partition's records are contiguous. While the spill runs, the map keeps filling the remaining 20% of the buffer; if it catches up with the spill, it blocks. If a combiner is configured, it runs over each partition of each spill, so pre-aggregation happens before the data ever reaches disk.
+
+A map whose output exceeds the buffer produces several spill files. When the map finishes, it merges them into one final output file, at most `mapreduce.task.io.sort.factor` streams at a time (10 by default); with more spills than that, the merge proceeds in rounds, each writing an intermediate file that a later round re-reads. If there are at least three spills (`mapreduce.map.combine.minspills`), the combiner runs again during this merge. The result is the layout shown below.
+
+```mermaid
+block-beta
+    columns 6
+    F["file.out"]:6
+    P0["P0 sorted"] P1["P1 sorted"] P2["P2 sorted"] D["..."] PR["P(R-1) sorted"] space
+    I["file.out.index"]:6
+    I0["P0: offset, raw len, part len"] I1["P1: offset, raw len, part len"] I2["P2: ..."] ID["..."] IR["P(R-1): ..."] IE["24 B each"]
+```
+*A finished Hadoop map output: one data file with R contiguous sorted segments, and an index file with a 24-byte entry per partition giving each segment's offset, uncompressed length, and on-disk length.*
+
+The index is what makes serving the shuffle cheap for the sender. When reducer `i` asks for its segment, the shuffle handler on the map's host reads entry `i` of the index, which it keeps cached, and streams exactly the bytes between that offset and offset plus length; no parsing and no scan. The same layout is the source of the shuffle's central inefficiency. A map task writes one file but `R` readers each read a different slice of it, so a file written sequentially is read as `R` independent ranges, and with many reducers each range is small. The layout optimizes the writer at the expense of the readers, and the cost model below shows when that bill comes due.
+
+The number of times a byte is written on the map side follows from the buffer size. A map whose output fits within 80% of the sort buffer writes once. One whose output is 10 times the spill threshold writes 10 spills and then merges them in one pass: every byte is written twice and read once. One with 100 spills, at a merge factor of 10, needs two merge passes, and every byte is written three times. Sizing the buffer to the map's output, or sizing splits so that map output fits the buffer, removes whole passes over the data, which is why `SPILLED_RECORDS` exceeding `MAP_OUTPUT_RECORDS` in the job counters is the first thing to check on a slow map phase.
+
+### The Reduce-Side Copy and Merge
+
+A reduce task has three phases: copy, merge (Hadoop calls it sort), and reduce. During copy, fetcher threads, `mapreduce.reduce.shuffle.parallelcopies` of them (5 by default), pull the task's segment from every finished map, as map completions are announced. Fetched segments go to memory or disk according to their size.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant AM as Coordinator
+    participant F as Fetcher threads (5)
+    participant SH as Shuffle handler on map host
+    participant MEM as In-memory segments
+    participant DSK as Reducer local disk
+    participant RD as reduce()
+    AM->>F: Map 17 done, segment for this reducer on host H
+    F->>SH: GET segment i of map 17
+    SH-->>F: Stream bytes at index offset
+    alt Segment fits 25% of shuffle memory
+        F->>MEM: Keep in memory
+    else Larger segment
+        F->>DSK: Write to local disk
+    end
+    Note over MEM: At 66% full or 1000 segments, merge to disk
+    MEM->>DSK: In-memory merge writes one sorted run
+    Note over F,DSK: Repeat until segments from all M maps are present
+    DSK->>DSK: Merge on-disk runs, factor 10 per pass, until few remain
+    DSK->>RD: Final merge streams keys in order, no file written
+```
+*The reduce side of a Hadoop shuffle. Thresholds are the defaults: shuffle memory is 70% of the heap, one segment may use at most 25% of it, and an in-memory merge starts at 66% full or after 1,000 segments.*
+
+Steps 1 to 3 repeat once per map task, which is `M` times per reducer and `M * R` times per job. Steps 4 to 7 are the reducer's memory management. Shuffle memory is `mapreduce.reduce.shuffle.input.buffer.percent` of the heap, 0.70 by default. A segment larger than `mapreduce.reduce.shuffle.memory.limit.percent` of that space, 0.25 by default, goes straight to disk, because holding it would starve the other fetchers. In-memory segments are merged into a sorted on-disk run whenever shuffle memory reaches `mapreduce.reduce.shuffle.merge.percent` (0.66) or `mapreduce.reduce.merge.inmem.threshold` segments (1,000) accumulate. After the last segment arrives, step 9 merges on-disk runs in rounds of the merge factor until few enough remain, and step 10 is the final merge, which is not written anywhere: it is a k-way merge over the remaining runs whose output is fed directly to the user's `reduce` function, one key group at a time.
+
+The merge in steps 9 and 10 is a priority-queue merge, `O(n log k)` comparisons for `n` records and `k` runs, and its correctness is the induction from the previous section. Its I/O cost is not fixed. A reducer whose input fits in shuffle memory writes nothing to its own disk before reducing; one whose input is 10 times its shuffle memory writes and reads every byte at least once more; and with `mapreduce.reduce.input.buffer.percent` at its default of 0.0, everything still in memory at the end of the copy phase is first flushed to disk so that the reduce function gets the full heap. The reduce side is where the partition count shows up as memory pressure: halving `R` doubles each reducer's input and can add a merge pass to every reducer.
+
+## The Cost of an All-to-All Exchange
+
+The shuffle has three separate costs, and a job is limited by whichever is largest. Network bytes: with uniform partitioning over `N` nodes, a fraction `(N - 1) / N` of the data crosses the network, nearly all of it. Disk passes: every byte is written at least once on the map side and read at least once to be served, plus every extra spill and merge pass on either side. And requests: the exchange consists of `M * R` separate segments, each a separate read on the map host and usually a separate request over the network, with an average size of `D / (M * R)` for a shuffle of `D` bytes. Bandwidth costs scale with bytes; seek and request costs scale with block count; and the two respond in opposite directions to the task counts, which is why tuning the shuffle is a balancing act rather than a matter of "more parallelism".
+
+### Worked Example: Sorting 100 TB on 200 Nodes
+
+Assume 100 TB of input on 200 nodes, each with a 25 Gb/s network interface delivering about 3 GB/s, and twelve hard disks capable of about 120 random reads per second each. Every number in this example is illustrative and chosen for round arithmetic. Input splits are 256 MB, so `M = 100 TB / 256 MB`, about 390,600 map tasks.
+
+The network floor is the time to move almost all of the data across the cluster's aggregate bandwidth: `100 TB * 199 / 200 / (200 * 3 GB/s)`, about 166 seconds, under three minutes. That is the number capacity planners usually compute, and it is the wrong one for this cluster.
+
+Now count blocks. With `R = 20,000`, each reducer receives 5 GB, a comfortable size, and the shuffle consists of `390,600 * 20,000`, about 7.8 billion segments, averaging 12.8 KB. On spinning disks each segment costs about one random read, and the cluster supplies `200 * 12 * 120`, about 288,000 random reads per second. Serving 7.8 billion segments takes about 27,000 seconds, seven and a half hours, more than 160 times the network floor. The disks are busy the whole time while transferring at a small fraction of their sequential throughput.
+
+```mermaid
+xychart-beta
+    title "Seek-bound shuffle time vs. reduce count (100 TB, 390,600 maps, HDD)"
+    x-axis "Reduce tasks R" ["1k", "2k", "5k", "10k", "20k", "50k"]
+    y-axis "Minutes" 0 --> 1200
+    bar [23, 45, 113, 226, 452, 1130]
+    line [2.8, 2.8, 2.8, 2.8, 2.8, 2.8]
+```
+*Bars: time to serve M x R segments at 288,000 random reads per second. Line: network floor at 600 GB/s aggregate. Computed from the illustrative assumptions above.*
+
+The chart shows why lowering `R` does not rescue the job. Even at `R = 1,000`, the segment count is 390 million, the shuffle is seek-bound at about 23 minutes, eight times the network floor, and each reducer now has to merge 100 GB, which at a few gigabytes of shuffle memory means several on-disk merge passes per reducer. Raising `R` to balance reducers makes the seek problem linearly worse. The lever that works is the other factor. If map output on each node is merged into one file per node before the reduce phase, the segment count becomes `N * R`: at `R = 20,000`, 4 million segments of 25 MB, served in about 14 seconds of seek time, and the shuffle returns to being bandwidth-bound. On NVMe storage with hundreds of thousands of random reads per second per drive, the unmerged shuffle in this example is no longer seek-bound, but the per-request costs move to the network stack and the shuffle servers' CPU, and the same 7.8 billion requests still have to be issued, tracked, and retried.
+
+Merging map output is what Riffle, Magnet, and remote shuffle services do in different places, and their published measurements match the shape of this example. Riffle's evaluation reports reducers going from about 8,000 read requests averaging 150 KB to 200 requests of up to 6.2 MB after a 40-way merge. Magnet's paper reports average shuffle blocks at LinkedIn of only tens of kilobytes, and tens of billions of such blocks read per day.
+
+The disk-pass count completes the picture. With output written once on the map side, read once to serve, written once by the reducers, and replicated by the distributed file system, a sort moves several times its input through disks. Databricks reported that its 2014 100 TB sort record generated about 500 TB of disk I/O and 200 TB of network I/O, the extra volume coming from output replication and the intermediate writes described above.
+
+:::tip[Read fetch wait time, not shuffle bytes]
+A shuffle that is slow because of block count looks healthy on bandwidth graphs: network and disk throughput are low, disk utilization is high, and CPU is idle. In Spark, the per-task "Shuffle Read Fetch Wait Time" metric measures how long the task waited for blocks; in Hadoop, compare the duration of the reduce copy phase with shuffle bytes divided by available bandwidth. Divide total shuffle bytes by the number of blocks: an average below roughly a hundred kilobytes on spinning disks means the job is paying for seeks, and adding nodes or bandwidth will not help.
+:::
+
+## Shuffle Engines in Production
+
+The four steps are universal; where data is buffered, how many files are written, and who serves them differ between engines, and those differences decide how each fails.
+
+Hadoop MapReduce sorts every map output by key, keeps it on the map host's local disks, and serves it through a shuffle handler inside each YARN NodeManager, a Netty server that outlives the map process. Reducers pull. That is the design described above, and its benchmark history shows both its reach and its cost: Yahoo's 2008 TeraSort sorted 1 TB in 209 seconds on 910 nodes, and the Hadoop record that stood in 2014 sorted 102.5 TB in 72 minutes on 2,100 nodes.
+
+Spark's first shuffle was hash-based: each map task opened one file per reduce partition, writing `M * R` files in total. A job with 10,000 maps and 10,000 reducers created 100 million files, each with its own write buffer in memory during the map, which exhausted file handles, inodes, and memory. A consolidation option reused files across maps on the same core, and the sort-based shuffle, introduced in Spark 1.1 and made the default in 1.2, replaced it with the Hadoop-style layout of one data file and one index file per map task. The hash shuffle was removed entirely in Spark 2.0. Databricks' 2014 Daytona GraySort entry, which sorted 100 TB in 23 minutes on 206 EC2 `i2.8xlarge` instances with 29,000 reducers, ran on this sort-based shuffle with a Netty transport and an external shuffle service, and reported sustaining about 1.1 GB/s of network traffic per node in the reduce phase.
+
+Spark's sort-based shuffle now has three write paths. When there is no map-side aggregation and at most `spark.shuffle.sort.bypassMergeThreshold` partitions (200 by default), the bypass path writes one temporary file per partition and concatenates them, skipping the sort entirely; this is the hash shuffle again, safe only because `R` is small. When there is no map-side aggregation and the serializer can relocate serialized records, the serialized path sorts an array of 8-byte packed pointers rather than Java objects.
+
+```mermaid
+packet-beta
+    0-23: "Partition ID (24 bits)"
+    24-36: "Page (13 bits)"
+    37-63: "Offset within page (27 bits)"
+```
+*The 64-bit record pointer of Spark's serialized shuffle sorter, most significant bit first. Sorting by the top 24 bits orders records by partition without touching the records themselves.*
+
+The layout explains both the path's speed and its limits. Because the partition ID occupies the most significant bits, sorting the pointers as plain integers sorts records by partition, which Spark does with a radix sort, and the records themselves, serialized bytes in memory pages, never move or get deserialized; spill merging can even concatenate compressed partition segments without decompressing them. The 24-bit field caps this path at 16,777,216 partitions, and the 13-bit page number and 27-bit offset limit a task to 8,192 pages of at most 128 MB. All other shuffles take the third, deserialized path, which sorts objects and supports map-side combining.
+
+Spark's executors serve their own shuffle files by default, so losing an executor loses its map output. The external shuffle service (`spark.shuffle.service.enabled`, default false; port 7337) moves serving into a long-lived process on each node, which is what lets dynamic allocation remove idle executors without discarding their output. It protects against executor loss but not node loss, which is the same boundary Hadoop's NodeManager handler has.
+
+Push-based shuffle attacks the block-count problem directly. In Magnet, built at LinkedIn and available in Spark 3.2, map tasks divide their output into chunks of up to about a megabyte and push them to shuffle services on other nodes, chosen as mergers, which append them into one merged file per reduce partition. Reducers then read a few large files instead of `M` small segments. The merge is best effort: a merger accepts a block only if it can append it whole, tracks which maps it has merged in a bitmap, and the driver finalizes merging after a timeout (`spark.shuffle.push.finalize.timeout`, 10 seconds by default) once maps finish; reducers read merged files where available and fall back to the original unmerged blocks for anything missing. The merged file is also a second copy of the data, which helps recovery. Spark's push-based shuffle is disabled by default and, per the Spark documentation, is supported only on YARN with the external shuffle service. Riffle, from Facebook and Princeton, merges map output files on the node that wrote them, after maps finish, with a similar best-effort cutoff.
+
+Remote shuffle services go one step further and disaggregate the shuffle from the compute nodes entirely. Map tasks push partition data to a separate cluster of shuffle workers, which aggregate it by partition and store or replicate it, and reducers read their partition from those workers. Apache Celeborn and Apache Uniffle are open-source examples; Google Cloud Dataflow's shuffle service and Facebook's Cosco are managed or in-house ones. The benefit is that compute nodes become stateless with respect to shuffle data, so executors can be preempted, autoscaled, or run on Kubernetes without local disks, and a lost compute node loses no map output. The cost is an extra network hop for every byte and a new stateful service whose capacity and failure handling become the shuffle's.
+
+| Strategy | Map output | Reducer reads | File and block count | When to prefer |
+|---|---|---|---|---|
+| Hash shuffle (early Spark, bypass path) | One file per partition per map | Whole small files | `M * R` files | Few partitions, no aggregation, small data |
+| Sort-based pull (Hadoop, Spark default) | One sorted file plus index per map | One segment per map | `M` files, `M * R` segments | Default for moderate `M * R`; SSD or NVMe local disks |
+| Node-local merge (Riffle) | Per-map files merged per node | One segment per merged file | About `N * R` segments | Spinning disks, large `M`, compute nodes that are not preempted |
+| Push-based merge (Magnet) | Chunks pushed to merger nodes | Merged file per partition, fallback blocks | About `R` merged files plus stragglers | Large shuffles with tiny blocks, Spark on YARN |
+| Remote shuffle service | Pushed to dedicated shuffle cluster | Partition files from service | `R` files, replicated | Kubernetes, preemptible or diskless compute, very large shuffles |
+
+The table's last column follows from where the `M * R` factor is paid. Pull-based shuffles pay it as random reads at read time; node-local and push-based merges pay part of it as an extra write pass at map time to turn it into sequential reads; a remote service pays it as network transfer to a component built to absorb it. None removes the all-to-all exchange itself. The same exchange appears in Exoshuffle, which implemented shuffle as a library on the Ray distributed futures system and set the 2022 CloudSort record at 0.97 US dollars per terabyte of 100 TB sorted, using a push-based shuffle that pipelines map, merge, and reduce.
+
+### Parameters That Decide Shuffle Behavior
+
+| Parameter | Default | Effect | Guidance |
+|---|---|---|---|
+| `mapreduce.task.io.sort.mb` | 100 | Map-side sort buffer, MB | Size so a typical map's output fits one spill; must be below 2,048 and within the task heap |
+| `mapreduce.task.io.sort.factor` | 10 | Streams merged per pass, map and reduce side | Raise to 50 to 100 on jobs with many spills to remove merge passes |
+| `mapreduce.reduce.shuffle.parallelcopies` | 5 | Concurrent fetches per reducer | Raise for very large `M`; bounded by shuffle-server load |
+| `mapreduce.reduce.shuffle.input.buffer.percent` | 0.70 | Heap share for fetched segments | Lower only if `reduce` itself needs heap |
+| `spark.sql.shuffle.partitions` | 200 | Reduce partitions for SQL joins and aggregations | Set from data size, or let adaptive execution coalesce |
+| `spark.reducer.maxSizeInFlight` | 48m | Fetch buffer per reduce task | Raise for few large blocks; it is a fixed per-task memory cost |
+| `spark.reducer.maxBlocksInFlightPerAddress` | unlimited | Blocks requested from one host at once | Cap it when shuffle servers fail under fan-in |
+| `spark.shuffle.io.maxRetries`, `spark.shuffle.io.retryWait` | 3, 5s | Fetch retries before a fetch failure | Raising them rides out GC pauses but delays detection of dead hosts |
+
+```shell
+# Spark settings that change the shape of a large shuffle (values illustrative)
+spark-submit \
+  --conf spark.sql.adaptive.enabled=true \
+  --conf spark.sql.adaptive.coalescePartitions.enabled=true \
+  --conf spark.sql.adaptive.advisoryPartitionSizeInBytes=256m \
+  --conf spark.sql.shuffle.partitions=4000 \
+  --conf spark.shuffle.service.enabled=true \
+  --conf spark.reducer.maxBlocksInFlightPerAddress=256 \
+  --conf spark.shuffle.push.enabled=true \
+  job.py
+# spark.shuffle.push.enabled=true also needs the server side on YARN:
+# spark.shuffle.push.server.mergedShuffleFileManagerImpl=
+#   org.apache.spark.network.shuffle.RemoteBlockPushResolver
+```
+
+The combination in the snippet sets a deliberately high initial partition count and lets adaptive query execution (AQE, enabled by default since Spark 3.2) coalesce adjacent small partitions toward the advisory size after measuring the real map output. That keeps reducers balanced without forcing small blocks on every shuffle, but coalescing combines reducers, not segments: 4,000 map-side partitions still produce `M * 4,000` segments, which is why the push settings appear alongside it.
+
+:::caution[spark.sql.shuffle.partitions = 200 is a constant, not a heuristic]
+Spark SQL shuffles into 200 partitions unless told otherwise, whether the shuffle is 2 GB or 20 TB. At 20 TB each reducer receives 100 GB and spills repeatedly or runs out of memory; at a few megabytes, 200 tasks each process a few kilobytes and scheduling overhead dominates. With AQE on, the setting is the upper bound for coalescing, so it should be set high enough for the largest shuffle in the job, not left at the default.
+:::
+
+## Failure Modes of the Shuffle
+
+The shuffle is the only phase in which every task depends on every other, so it is where partial failures spread. Each failure below has a distinct signature.
+
+### The Unsplittable Heavy Key
+
+Trigger: one key, often null, an empty string, or a default value, holds a large fraction of the records. Because the partition function is monotone, every record with that key goes to one range, and sampling cannot help: Spark's `RangePartitioner` explicitly skips duplicate candidate bounds, so a key that the sample says should span five ranges produces one range holding all of it, and the sort may end up with fewer partitions than requested. Symptoms: one reducer runs far longer than the rest, possibly spilling for hours or failing with out-of-memory errors, while the others finish. Detection: per-task shuffle read bytes and records, maximum against median, in the Spark UI's stage summary or Hadoop's per-task counters; and fewer output files than requested.
+
+Mitigation differs between sorting and grouping. For a global sort, a heavy key can be split without breaking correctness, because the order of records with equal keys is not defined: append a tie-breaker such as a hash of the record or a random suffix to the sort key, so `(k, 0)` through `(k, 999)` become distinct keys that the sampler can place in different ranges, and the output remains sorted by `k`. For grouping, splitting a key requires a two-stage aggregation, the salting technique analyzed in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/). Spark's AQE splits skewed join partitions automatically when a partition exceeds both five times the median and 256 MB by default, but that applies to joins, not to `ORDER BY`.
+
+### Spill Cascades
+
+Trigger: map output or reducer input that is a large multiple of the memory available to sort or merge it, typically after data growth on a job whose memory settings were tuned years earlier. Symptoms: tasks run several times slower than their input size suggests, local disks show sustained write traffic, and run time grows faster than input size because merge passes are added in steps. Detection: Hadoop's `SPILLED_RECORDS` counter against `MAP_OUTPUT_RECORDS` plus `REDUCE_INPUT_RECORDS` (a ratio of 1 means one write per record; 3 means three); Spark's "Spill (Memory)" and "Spill (Disk)" task metrics. Mitigation: larger sort buffers and merge factors, smaller splits, more reduce partitions, or a combiner that reduces map output; each removed pass removes a full read and write of the data.
+
+### Block-Count Collapse
+
+Trigger: growth of `M`, `R`, or both, until the average segment is a few kilobytes; common after splitting input into more files, raising the partition count to fix skew or memory, or moving to spinning disks. Symptoms: the reduce copy phase dominates, throughput graphs are low while disks are saturated with small reads, and shuffle servers show high request rates and CPU. Detection: shuffle bytes divided by `M * R`; fetch wait time per task; read operations per second on shuffle disks. Mitigation: fewer, larger splits; fewer partitions combined with AQE coalescing; push-based or node-local merging; a remote shuffle service. The worked example above sizes this failure.
+
+### Fetch Failures and Stage Recomputation
+
+Trigger: a host serving map output dies, its disk fails, its shuffle server is overloaded by fan-in, or an executor holding its own shuffle files is lost. In Spark, a reducer that cannot fetch a block after `spark.shuffle.io.maxRetries` attempts throws a `FetchFailedException`. That is not a task failure in the ordinary sense: the scheduler marks the map output on that host as lost, fails the reduce stage attempt, and resubmits the parent map stage to recompute only the missing map partitions, then retries the reduce stage.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver (DAG scheduler)
+    participant E3 as Executor 3 (holds map output)
+    participant R as Reduce tasks
+    participant X as Other executors
+    Note over D,X: Map stage complete, reduce stage running
+    E3--xR: Executor 3 lost, no external shuffle service
+    R->>E3: Fetch block, connection refused
+    loop Up to maxRetries, retryWait apart
+        R->>E3: Retry fetch
+    end
+    R->>D: FetchFailedException for map outputs on executor 3
+    rect rgb(70, 40, 40)
+    Note over D,R: Reduce stage attempt failed, running reducers wasted
+    D->>D: Unregister lost map outputs, resubmit parent stage
+    end
+    D->>X: Re-run missing map partitions only
+    X->>D: New map output locations
+    D->>R: Retry reduce stage attempt 2
+```
+*A Spark fetch failure after losing an executor that served its own shuffle files. Timings depend on retry settings; the stage is aborted after spark.stage.maxConsecutiveAttempts, 4 by default.*
+
+Steps 3 to 5 are the detection delay: with the defaults, at least three retries five seconds apart, 15 seconds or more, per reducer, before the driver learns anything. Step 6 is the expensive part, because a reduce stage attempt that fails discards work in progress, and on a shuffle that spans many hosts a single bad host can fail several attempts in a row; four consecutive failures abort the stage and the job. Symptoms: stage retries in the UI, `FetchFailed` in task failure reasons, the same map stage appearing several times in the job's history. Detection: count of fetch failures per host; a host appearing in most of them identifies the culprit, and excluding it (Spark's executor exclusion settings) prevents repeat attempts from scheduling there. Mitigation: an external shuffle service or push-based shuffle so executor loss does not lose output, graceful decommissioning that migrates shuffle blocks off nodes being removed, and caps on in-flight requests per host so that the fan-in of thousands of reducers does not itself overload a shuffle server into timeouts. When the trigger is overload rather than death, retries add load to the overloaded server, the dynamic described in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/).
+
+:::danger[A non-deterministic partitioner turns a retry into data loss]
+Stage recomputation re-runs only the lost map tasks and assumes they produce the same partition assignment as before. If assignment depends on record order, as a round-robin `repartition(n)` does when its input comes from a previous shuffle whose order varies between runs, a re-run map sends different records to each reducer. Reducers that already consumed the old output keep it, reducers that re-fetch get the new one, and records are silently duplicated or dropped with no task reporting an error. Spark fixed this for `repartition` in SPARK-23207 by sorting rows locally before round-robin assignment (`spark.sql.execution.sortBeforeRepartition`, on by default), but any custom partitioner that uses randomness, wall-clock time, or input order has the same flaw.
+:::
+
+### Local Disk Exhaustion and Corruption
+
+Trigger: shuffle and spill files fill the local directories (`spark.local.dir`, YARN local directories), often because a skewed reducer spills far more than average onto one node, or because shuffle files of finished stages are retained for reuse. On Kubernetes, the same growth exceeds the pod's ephemeral storage limit and the kubelet evicts the pod, which then shows up as executor loss and fetch failures. Symptoms: "No space left on device" in task logs, evicted pods, and fetch failures that follow disk exhaustion by minutes. Detection: per-node local disk usage during the shuffle, not just at rest. Mitigation: provision local disk for the largest shuffle plus spill, balance reducers, and clean up shuffle data of finished jobs.
+
+Corruption is rarer and worse. A bad memory module, a faulty disk, or a codec bug can flip bits in a shuffle block after it was written. Spark detects corruption in fetched blocks during decompression (`spark.shuffle.detectCorrupt`, on by default) and retries the fetch, and since 3.2 it writes per-partition checksums with the map output (`spark.shuffle.checksum.enabled`, default true, Adler-32 by default) so that it can diagnose whether corruption happened on disk or in transit. Uncompressed shuffle data, or a corruption that still decompresses cleanly, passes unnoticed, which is one reason to keep shuffle compression enabled.
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Unsplittable heavy key | One reducer runs for hours, fewer output files | Max vs. median shuffle read per task | Tie-breaker suffix for sorts, salting for grouping |
+| Spill cascade | Run time grows faster than input | Spilled records vs. output records, spill metrics | Bigger buffers and merge factor, more partitions, combiner |
+| Block-count collapse | Copy phase dominates, disks busy at low MB/s | Bytes per block, fetch wait time | Fewer splits, coalescing, push or remote shuffle |
+| Fetch failure | Stage retries, map stage re-run | `FetchFailed` counts per host | External or push shuffle, host exclusion, in-flight caps |
+| Disk exhaustion | Evictions, "No space left on device" | Local disk usage during shuffle | Size local disks, balance reducers |
+| Silent corruption | Wrong output or decompression errors | Checksum mismatches, corrupt-block retries | Compression and checksums on, replace bad hardware |
+
+## When a Global Sort Is Worth Its Cost
+
+Pay for a total order when the consumer of the output needs ordered files. Building sorted storage files for bulk load into a range-partitioned store, such as HFiles for HBase, requires each output file to cover a contiguous key range aligned with the store's regions, which is a range-partitioned sort. A merge join between two datasets sorted and range-partitioned the same way can run without another shuffle; a table clustered by its most common filter column lets later queries skip whole files using min and max statistics; and a sorted output can be binary-searched or served directly as a lookup index. In each case the sort is done once and its cost amortized over many reads.
+
+Do not sort to group. An aggregation, a distinct count, or an equi-join needs records with equal keys together, not records in order; a hash partition and an in-memory hash table or a partition-only sort, as Spark does, avoid both the sampling pass and the comparison sort. Do not sort to find the largest few: an `ORDER BY ... LIMIT 100` should be executed as a top-k on each partition followed by a merge of the per-partition winners, which moves `100 * M` records instead of all of them, and optimizers do this when the limit is visible to them. Do not sort to compute percentiles: a mergeable quantile sketch computed per partition and merged gives approximate quantiles in one pass with no shuffle of the data. And do not distribute a sort that fits on one machine: a single node with fast local storage sorts tens of gigabytes faster than a cluster can schedule a two-stage job.
+
+When the shuffle is unavoidable, choose its shape before tuning it. Prefer layouts that avoid it altogether, colocating datasets on the join or grouping key as described in [Colocated Joins](/distributed-systems/en/data-management/data-partitioning/colocated-joins/); choose `R` from the target bytes per reducer, then check `D / (M * R)` against the storage the shuffle will run on; switch to merged, push-based, or remote shuffle when that average falls into the tens of kilobytes; and treat the heaviest key, not the average, as the unit that sets the job's duration. How engines keep shuffle output across stages and recover it after failures is covered in [Checkpointing and Fault Tolerance](/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/), and slow reducers that are slow for reasons other than skew in [Straggler Tasks: Speculative Execution](/distributed-systems/en/data-processing/batch-processing/straggler-speculative-execution/).
+
+## Further Reading
+
+- Jeffrey Dean and Sanjay Ghemawat, *MapReduce: Simplified Data Processing on Large Clusters*, OSDI, 2004.
+- Owen O'Malley, *TeraByte Sort on Apache Hadoop*, Sort Benchmark report, Yahoo, 2008.
+- Reynold S. Xin, Parviz Deyhim, Ali Ghodsi, Xiangrui Meng, and Matei Zaharia, *GraySort on Apache Spark by Databricks*, Sort Benchmark report, 2014.
+- Haoyu Zhang, Brian Cho, Ergin Seyfe, Avery Ching, and Michael J. Freedman, *Riffle: Optimized Shuffle Service for Large-Scale Data Analytics*, EuroSys, 2018.
+- Min Shen, Ye Zhou, and Chandni Singh, *Magnet: Push-based Shuffle Service for Large-scale Data Processing*, PVLDB 13(12), 2020.
+- Donald E. Knuth, *The Art of Computer Programming, Volume 3: Sorting and Searching*, 2nd ed., Addison-Wesley, 1998, section 5.4 (external sorting).
