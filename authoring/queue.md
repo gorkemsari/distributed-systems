@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 95 / 346 done.
+Progress: 96 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -105,7 +105,7 @@ Progress: 95 / 346 done.
 | 093 | done | part-overview | - | `data-management` | Data Management & Consistency | 2026-12-10, 1996 words |
 | 094 | done | topic | deep | `data-processing/batch-processing/mapreduce` | The MapReduce Paradigm: Functional Roots, Map, Shuffle, Reduce | 2026-12-11, 5275 words |
 | 095 | done | topic | deep | `data-processing/batch-processing/distributed-sort` | Distributed Sort: The Challenge of the Shuffle Phase | 2026-12-13, 5965 words |
-| 096 | todo | topic | - | `data-processing/batch-processing/hadoop-to-spark` | From Hadoop to Apache Spark: In-Memory Processing, RDDs, and DataFrames |  |
+| 096 | done | topic | deep | `data-processing/batch-processing/hadoop-to-spark` | From Hadoop to Apache Spark: In-Memory Processing, RDDs, and DataFrames | 2026-12-14, 6661 words |
 | 097 | todo | topic | - | `data-processing/batch-processing/checkpointing-fault-tolerance` | Checkpointing and Fault Tolerance |  |
 | 098 | todo | topic | - | `data-processing/batch-processing/straggler-speculative-execution` | Straggler Tasks: Speculative Execution |  |
 | 099 | todo | chapter-overview | - | `data-processing/batch-processing` | Batch Processing |  |

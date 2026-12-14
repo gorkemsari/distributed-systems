@@ -1,5 +1,351 @@
 ---
-title: "From Hadoop to Apache Spark: Disk vs. In-Memory Processing"
-sidebar:
-  order: 3
+title: "From Hadoop to Apache Spark: In-Memory Processing, RDDs, and DataFrames"
+description: "How Spark replaced per-job disk materialization with lineage-tracked RDDs, cached partitions, and a schema-aware optimizer, and what each layer costs."
+lastUpdated: 2026-12-14
 ---
+
+Apache Spark is a cluster execution engine that keeps the MapReduce programming model's partitioned, deterministic operators and replaces its execution strategy. Hadoop MapReduce runs every map/reduce pair as a separate job that reads its input from the Hadoop Distributed File System (HDFS), materializes intermediate data on local disk, and writes its output back to HDFS with three-way replication. Spark runs a whole program, possibly hundreds of operators and many jobs, inside one long-lived application whose executors can hold intermediate datasets in memory across jobs. The abstraction that makes this safe is the Resilient Distributed Dataset (RDD): an immutable, partitioned collection that remembers the deterministic operations that produced it, so a lost partition can be recomputed instead of having been replicated in advance.
+
+The problem Spark was built to solve is narrow and concrete. Iterative algorithms (logistic regression, k-means, PageRank, graph algorithms) and interactive analysis scan the same working set repeatedly. On Hadoop every pass is a new job that pays for job startup, a full read from HDFS, and re-parsing of text into objects, and every pass writes its result back with replication. The work per pass is often a second of arithmetic; the overhead around it is tens of seconds. Spark's first paper framed the target as workloads that reuse a working set across parallel operations, and its NSDI 2012 paper reported logistic regression running 20 to 25 times faster than Hadoop on 100 machines and interactive queries over 1 TB answering in 5 to 7 seconds instead of the roughly 170 seconds a disk scan took.
+
+The core trade-off is durability of intermediate data against speed and memory. Hadoop pays for durability on every job boundary and gets cheap, local recovery in return. Spark pays nothing for durability between operators and instead pays, on failure, to recompute what was lost from the last durable input, which can be a long chain of work; it also turns cluster memory into the critical resource, so a job sized wrong spills, evicts, or gets its executors killed. The second trade-off, introduced with DataFrames, is expressiveness against optimizability: arbitrary functions over objects are opaque to the engine, while relational operators over a known schema let an optimizer reorder, prune, and compile the computation.
+
+## Why Hadoop MapReduce Stalled on Iterative and Interactive Work
+
+The [MapReduce paradigm](/distributed-systems/en/data-processing/batch-processing/mapreduce/) page describes Hadoop's execution in detail; three properties of it explain why Spark exists. First, the job is the only unit the engine schedules, and each job is isolated: a new ApplicationMaster, new task containers, each a fresh Java Virtual Machine (JVM), and no memory shared with the previous job. Second, the only channel between jobs is the replicated file system, so a pipeline of `k` jobs writes `k` full intermediate datasets, each three times. Third, the engine sees one map function and one reduce function per job and nothing beyond it, so it cannot fuse operators across jobs, skip unused columns, or decide that the next job could reuse the previous job's partitioning.
+
+For a single pass over a petabyte none of this matters much: the scan dominates and the per-job overhead is amortized. For an algorithm that makes 30 passes over 200 GB, the overhead is the job. The RDD paper broke down where Hadoop's time went in its iterative benchmarks: at least 25 seconds of job overhead per iteration, about 2 seconds of HDFS overhead, 7 seconds of text parsing, and 3 seconds converting binary records into Java objects. Research systems such as HaLoop and Twister patched specific cases (loop-aware scheduling, caching invariant data between iterations), but each served one pattern. Spark's answer was general: let the programmer name an intermediate dataset, say that it should be kept, and let the engine decide how to rebuild it if it disappears.
+
+```mermaid
+flowchart LR
+  subgraph H["Hadoop MapReduce: one job per pass"]
+    H0[("HDFS input")] --> J1["Job 1: read, parse, map, reduce"]
+    J1 --> W1[("HDFS output, 3 replicas")]
+    W1 --> J2["Job 2: read, parse, map, reduce"]
+    J2 --> W2[("HDFS output, 3 replicas")]
+    W2 --> J3["Job N"]
+  end
+  subgraph S["Spark: one application, many jobs"]
+    S0[("HDFS input")] --> P["read, parse, cache"]
+    P --> M[("Cached partitions in executor memory")]
+    M --> I1["Pass 1"]
+    M --> I2["Pass 2"]
+    M --> I3["Pass N"]
+  end
+```
+
+*The same iterative algorithm on both engines. Hadoop crosses the replicated file system between every pass; Spark reads and parses once and serves later passes from executor memory.*
+
+The asymmetry in the diagram is where the time goes. On the Hadoop side, every arrow into a job is a full HDFS scan plus parsing, and every arrow out of a job is a replicated write; neither is required by the algorithm, only by the fact that jobs cannot share memory. On the Spark side, only the first arrow touches HDFS. The cached node is also the weak point: it lives in executor heaps that can be evicted, garbage-collected, or killed, and when that happens the arrows from it are replaced by a recomputation of the read-and-parse step for the lost partitions. Everything that follows on this page is about making that weak point either cheap to rebuild or unlikely to break.
+
+## Resilient Distributed Datasets: Partitions, Lineage, and Laziness
+
+An RDD is a read-only collection of records split into partitions, where each partition is processed by one task. It can only be created in two ways: from data in stable storage (a file, a table) or by applying a deterministic, coarse-grained transformation such as `map`, `filter`, `join`, or `reduceByKey` to other RDDs. Coarse-grained means the same function is applied to every record of a partition; an RDD offers no operation that updates one record in place. That restriction is what makes RDDs cheap to make fault tolerant. A system that allows fine-grained writes, such as a distributed shared memory or a key-value store, must either replicate every write or log every update, because any record may have been changed by an arbitrary sequence of writes. An RDD's contents are fully determined by its parents and the function applied to them, so the record of how to compute it, its lineage, is a few kilobytes no matter how large the data is; the RDD paper reported lineage graphs under 10 KB for all of its applications.
+
+Transformations are lazy. Calling `map` on an RDD returns a new RDD object on the driver, the process that runs the user's program, and computes nothing. Computation starts only when an action, such as `count`, `collect`, `reduce`, or a write to storage, asks for a result. Laziness gives the scheduler the whole chain of transformations at once, which is what allows it to pipeline consecutive operators within a task and to decide where shuffles must happen. It also means errors surface late: a parsing bug in a `map` written at line 10 throws when an action at line 200 runs, and the stack trace points into a task on an executor.
+
+### The Five-Part Interface Behind Every RDD
+
+Internally every RDD, whatever its type, is described by the same five pieces of information, and the scheduler needs nothing else. The first is the list of partitions. The second is the list of dependencies on parent RDDs. The third is a function that computes one partition given an iterator over its parents' data. The fourth, optional, is a partitioner that says how keys map to partitions, for example by hash or by range. The fifth, also optional, is a list of preferred locations for each partition, such as the HDFS hosts that store a block or the executor that has the partition cached.
+
+This interface is why Spark could grow a large API without changing its core. An RDD read from HDFS reports one partition per input split and the block's replica hosts as preferred locations. A `map` RDD has the same partitions as its parent and a one-to-one dependency. A `join` RDD reports a partitioner and either a shuffle dependency or, if both inputs already share that partitioner, a one-to-one dependency on each. The scheduler reasons only about partitions, dependencies, and locations, so a new operator is a new subclass that answers five questions, and the DataFrame engine described later compiles its physical plans down to RDDs of binary rows.
+
+### Narrow and Wide Dependencies Draw the Stage Boundaries
+
+The dependency type is the most consequential property in the interface. A dependency is narrow when each partition of the parent is used by at most one partition of the child: `map`, `filter`, `union`, and a join of two inputs that already share a partitioner are narrow. A dependency is wide when one parent partition feeds many child partitions: `groupByKey`, `reduceByKey` on data not already partitioned by key, and a join of differently partitioned inputs are wide, and each requires a shuffle.
+
+The distinction matters twice. For execution, a chain of narrow dependencies can be pipelined inside a single task: the task reads one input partition, runs every function in the chain record by record, and never materializes the intermediate RDDs. A wide dependency cannot be pipelined, because a child partition needs output from every parent partition, so the engine must finish the parent side, write its output into shuffle files, and only then start the child side. For recovery, losing a partition behind narrow dependencies costs recomputing one parent partition per level; losing a partition behind a wide dependency may require recomputing every parent partition that contributed to it, unless their shuffle output survived.
+
+```mermaid
+flowchart LR
+  subgraph S1["Stage 1: ShuffleMapStage"]
+    A["events = textFile(events)"] --> B["parsed = map(parse)"]
+    B --> C["valid = filter(ok)"]
+  end
+  subgraph S2["Stage 2: ShuffleMapStage"]
+    E["users = textFile(users)"] --> F["byUser = map(keyBy userId)"]
+  end
+  subgraph S3["Stage 3: ResultStage"]
+    D["counts = reduceByKey(sum), hash partitioner P"] --> G["joined = join(byUser), partitioner P"]
+    G --> H["report = mapValues(format)"]
+  end
+  C -->|"wide: shuffle"| D
+  F -->|"wide: shuffle"| G
+```
+
+*Lineage of a small program cut into stages. Narrow dependencies stay inside a stage and are pipelined in one task; each wide dependency ends a stage with shuffle files. The join is narrow on its left input because `counts` already has the join's partitioner.*
+
+Reading the diagram from right to left is how the scheduler sees it. The action is called on `report`; the scheduler walks back through narrow dependencies (`mapValues`, then the left side of `join`, which is narrow because `reduceByKey` already hash-partitioned `counts` with the same partitioner and partition count the join uses) and stops at each wide dependency. Everything reachable through narrow edges forms one stage. Stage 3 therefore contains the reduce side of `reduceByKey`, the join, and the formatting in one pipelined task per partition, and it depends on two parent stages that produce shuffle output. The non-obvious lesson is in the join: had `counts` been produced with a different partition count, the join would have needed a third shuffle. Reusing a partitioner across operators, deliberately with `partitionBy` and persisting the result, is the RDD-level form of the placement discussed in [Colocated Joins](/distributed-systems/en/data-management/data-partitioning/colocated-joins/). How the shuffle files themselves are written, merged, and fetched is the subject of [Distributed Sort](/distributed-systems/en/data-processing/batch-processing/distributed-sort/).
+
+### What Lineage Guarantees, and What It Does Not
+
+The guarantee is the one MapReduce gives, extended to arbitrary chains: if every transformation is a deterministic function of its input partitions and the source data does not change, any partition can be recomputed at any time and will equal the original. Recovery is therefore a planning problem rather than a protocol. When an executor is lost, the driver marks the partitions it held as missing; the next action that needs them walks the lineage back to the nearest available ancestor, either a cached partition, a surviving shuffle output, or the source data, and recomputes forward. No other task coordinates or rolls back, because no other partition was derived from a value that could have been different.
+
+The correctness argument has two premises, and production failures come from violating either. The first is determinism. A transformation that reads the clock, samples without a fixed seed, depends on the order in which shuffle blocks arrive, or calls an external service can produce a different partition on recomputation, and any downstream partition computed from the first version is now inconsistent with one computed from the second. The second premise is immutable sources. If the input files are overwritten between the original computation and a recomputation, lineage faithfully computes a partition from the new data and mixes it with partitions derived from the old. Neither violation raises an error.
+
+Lineage explicitly does not bound recovery time. A partition at the end of a 200-step iterative computation with a shuffle in every step depends, transitively, on everything, and losing it late in the job can trigger recomputation of a large fraction of the job. Truncating lineage by writing an RDD to reliable storage, and choosing when that is worth the write, is covered in [Checkpointing and Fault Tolerance](/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/).
+
+:::danger[Recomputation of non-deterministic stages can silently duplicate or drop records]
+If a stage's output depends on something other than its input partitions, such as `repartition` distributing records round-robin in arrival order, a random number, or the current time, then recomputing a lost partition produces different records than the first attempt, and downstream partitions already built from the first attempt no longer match. Spark detects some cases (it sorts before round-robin repartitioning by default and reruns whole stages it marks as indeterminate), but it cannot see non-determinism inside user functions. The same re-execution applies updates made to accumulators inside transformations more than once; Spark guarantees once-only accumulator updates only inside actions. Make transformations deterministic, seed random generators from the partition index, and never use accumulators from transformations as business counts.
+:::
+
+## From Action to Tasks: Scheduling and In-Memory Storage
+
+A Spark application is one driver plus a set of executors. The driver holds the SparkContext, the lineage graphs, the schedulers, and the metadata about where every cached block and shuffle output lives. Executors are long-lived JVM processes, each with a fixed number of task slots (cores), a block manager that stores cached partitions and serves shuffle files, and the memory regions described below. An executor runs many tasks over its lifetime, as threads, which is the structural difference from Hadoop's container-per-task model: task launch costs milliseconds instead of a JVM start, and data cached by one task is visible to later tasks in the same process without serialization.
+
+### The DAG Scheduler and the Task Scheduler
+
+An action submits a job. The DAG scheduler, which runs on the driver, builds the stages by the procedure in the previous diagram, determines which parent stages already have their output available (a shuffle computed by an earlier job in the same application is reused, which is how a second action over the same lineage can skip work), and submits each runnable stage as a task set with one task per partition that still needs computing. The task scheduler places tasks on executors, preferring each partition's preferred locations through delay scheduling: it waits up to `spark.locality.wait` (3 seconds by default) for a slot at the best locality level, which steps through `PROCESS_LOCAL` (the partition is cached in that executor), `NODE_LOCAL`, `RACK_LOCAL`, and `ANY`, before accepting a worse one.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User code (driver)
+  participant DS as DAGScheduler
+  participant TS as TaskScheduler
+  participant E1 as Executor 1
+  participant E2 as Executor 2
+  U->>DS: action on final RDD submits a job
+  DS->>DS: walk lineage, cut at shuffle deps, reuse finished stages
+  DS->>TS: TaskSet for Stage 1, one task per missing partition
+  TS->>E1: launch tasks where partitions are cached or local
+  TS->>E2: launch remaining tasks after locality wait
+  E1-->>TS: map status: shuffle output sizes per reducer
+  E2-->>TS: map status
+  TS-->>DS: Stage 1 complete
+  DS->>TS: TaskSet for Stage 2 (result stage)
+  TS->>E1: launch result tasks
+  E1->>E2: fetch shuffle blocks for its partitions
+  E1-->>TS: task results
+  TS-->>DS: job finished
+  DS-->>U: return value of the action
+```
+
+*One job with two stages. The driver plans and tracks every partition; executors only run tasks, store blocks, and serve shuffle data to each other.*
+
+The sequence shows how central the driver is. In steps 6 and 7 each map task reports the size of its output for every reduce partition; the driver keeps this map-output table for the whole job and hands it to reducers so they know whom to fetch from in step 11. Stage 2 cannot start until step 8, which is the stage barrier: Spark keeps MapReduce's barrier at every wide dependency and removes it everywhere else. If an executor dies after step 7 and before step 11 completes, its shuffle output is gone, the fetch in step 11 fails, and the DAG scheduler resubmits the missing tasks of Stage 1 before retrying Stage 2; the mechanics of that loop belong to the distributed sort and checkpointing pages. If the driver dies at any step, the application dies with it, along with every cached partition, because the cached data is useless without the driver's metadata about it.
+
+### Executor Memory: The Unified Region and Storage Levels
+
+Since Spark 1.6 an executor's heap is divided by the unified memory manager. A fixed 300 MiB is reserved for the system. Of the remainder, a fraction `spark.memory.fraction` (0.6 by default) is the unified region shared by execution memory (buffers for shuffles, sorts, joins, and aggregations) and storage memory (cached partitions and broadcast variables). The other 40% is user memory for the objects user code creates and for Spark's internal metadata. Inside the unified region, `spark.memory.storageFraction` (0.5 by default) marks a part of storage that execution cannot evict.
+
+```mermaid
+block-beta
+  columns 4
+  OV["memoryOverhead: max(384 MiB, 10 percent of heap), off-heap"]:4
+  RS["Reserved 300 MiB"] US["User memory: 40 percent of (heap - 300 MiB)"] ST["Storage below storageFraction: never evicted"] EX["Execution, plus storage above the line: borrowed both ways"]
+```
+
+*Memory of one executor container. The JVM heap is the bottom row; the container limit also includes the off-heap overhead on top. Only the last two cells form the unified region.*
+
+The boundary between storage and execution moves. When neither side is using its memory, the other may borrow it. When execution needs memory that storage has borrowed, it evicts cached blocks, least recently used first, until storage is back down to the protected fraction. Storage can never evict execution, because execution memory holds the state of running sort and hash operators that cannot be dropped and recomputed partway. The asymmetry has a direct consequence: a job with heavy shuffles and joins will silently push its cache down to the protected fraction, and cached partitions above it disappear mid-job. The top row is the other half of the sizing problem. The cluster manager limits the whole container, not just the heap, and the default overhead of 10% of executor memory (at least 384 MiB) covers JVM internals, thread stacks, network buffers, and, for PySpark, the Python worker processes. A container that exceeds it is killed by the cluster manager, regardless of how much heap is free.
+
+What happens to an evicted partition depends on the storage level it was persisted with. `MEMORY_ONLY`, the default for `RDD.cache()`, stores deserialized Java objects; an evicted or never-stored partition is recomputed from lineage the next time it is needed. `MEMORY_AND_DISK`, the default for `Dataset.cache()` and `CACHE TABLE`, writes partitions that do not fit to the executor's local disk. The `_SER` variants of the RDD storage levels store serialized bytes, trading CPU on every access for a smaller footprint, and the `_2` variants replicate each partition to a second executor, trading memory for faster recovery. `DISK_ONLY` uses memory not at all. The choice is a statement about which is cheaper to redo: recomputing a partition from lineage, or reading it back from local disk.
+
+### Worked Example: Ten Passes of Logistic Regression
+
+Assume a gradient-descent job that makes 10 passes over 200 GB of text-encoded feature vectors on HDFS. The cluster has 20 nodes with 16 cores and 64 GB of RAM each. All throughput figures below are illustrative assumptions chosen to be plausible for commodity hardware, not measurements: an aggregate HDFS read rate of 1 GB/s per node, text parsing into doubles at 50 MB/s per core, and in-memory gradient computation at 2 GB/s per core.
+
+On Hadoop each pass is a job. Reading 200 GB at 20 GB/s takes 10 seconds. Parsing 200 GB on 320 cores at 50 MB/s each, 16 GB/s in aggregate, takes 12.5 seconds. Assume 20 seconds of job startup, scheduling, and commit, below the 25 seconds the RDD paper measured, and about one second of gradient arithmetic. A pass costs about 43 seconds, and 10 passes cost about 430 seconds.
+
+On Spark, run two executors per node, each with a 24 GiB heap and 8 cores. Each container requests 24 GiB plus an overhead of 2.4 GiB (10% of 24 GiB), so the two containers use 52.8 GiB of the node's 64 GB and leave room for the operating system and the HDFS DataNode. Each executor's unified region is `(24,576 - 300) * 0.6`, about 14,566 MiB or 14.2 GiB, of which 7.1 GiB is protected storage. Forty executors give 569 GiB of unified memory and 284 GiB of protected storage. If the parsed records are stored as one primitive `double[]` per record, 200 GB of text with roughly 10 characters per number becomes about 20 billion doubles, 160 GB of raw values plus per-record object headers, about 161 GiB in total. It fits inside the protected storage with room to spare.
+
+The first pass pays the read and parse once, 10 + 12.5 seconds, plus about 2 seconds of computing and inserting blocks into the cache: about 24.5 seconds. Every later pass scans 161 GiB from memory on 320 cores, about 0.5 GiB per core, which takes about 0.3 seconds at 2 GB/s, plus about a second of task launch and of aggregating the gradient vectors back to the driver: about 1.5 seconds. Ten passes take 24.5 + 9 * 1.5, about 38 seconds, roughly 11 times faster than the Hadoop chain.
+
+Now store the same data carelessly, as a tuple of boxed `java.lang.Double` objects per record. A boxed double is a 16-byte object header plus 8 bytes of value, padded to 24 bytes, plus an 8-byte reference to it, so each number costs about 32 bytes instead of 8, and the cached dataset grows to roughly 640 GiB. That is within the 2 to 5 times expansion that Spark's tuning guide warns Java objects can cause, and it exceeds the entire unified region before execution memory takes its share. Assume 40% of the partitions cannot be held. With `MEMORY_ONLY`, every pass recomputes those partitions from HDFS: 40% of the read and parse, `0.4 * 22.5`, adds 9 seconds to every pass. Ten passes take 24.5 + 9 * 10.5, about 119 seconds: still 3.6 times better than Hadoop, but three times worse than the version that fits, and nothing in the job fails or warns.
+
+```mermaid
+xychart-beta
+  title "Illustrative seconds per pass, 200 GB text, 20 nodes"
+  x-axis "Pass" [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  y-axis "Seconds" 0 --> 50
+  line [43, 43, 43, 43, 43, 43, 43, 43, 43, 43]
+  line [24.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5]
+  line [24.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5]
+```
+
+*Top line: Hadoop, one job per pass. Middle line: Spark with 40% of partitions not fitting in memory and recomputed every pass. Bottom line: Spark with the whole working set cached. Computed from the assumptions above.*
+
+The chart makes two points the totals hide. Spark's advantage is entirely in passes 2 through 10; a single-pass job would see only the gap between 43 and 24.5 seconds, which is the saved job overhead, not caching. And the middle line is flat, not rising: graceful degradation means every pass quietly pays for the part that did not fit, so the only signal is a pass time that never drops to the expected level. The representation of the data, primitive arrays versus boxed objects, moved the job between the bottom and the middle line. Spark's later APIs exist largely to take that decision away from the programmer.
+
+## DataFrames and Datasets: Giving the Engine the Schema
+
+An RDD of objects is opaque. The engine knows partitions and dependencies, but not what fields a record has, which of them a function reads, or what a filter predicate tests. It cannot push a filter below a join, read only two columns of a hundred-column Parquet file, choose a join strategy from table sizes, or store records more compactly than the JVM objects the user allocated. DataFrames, introduced in Spark 1.3 and described in the Spark SQL paper (SIGMOD 2015), are distributed collections of rows with a known schema, manipulated through relational operators (`select`, `where`, `groupBy`, `join`) or SQL. Each call builds a logical plan instead of running a function, and the plan is a tree the engine can inspect and rewrite.
+
+The contrast is easiest to see on the same computation written both ways.
+
+```python
+# RDD: the engine sees two opaque Python lambdas
+totals = (events.map(lambda e: (e["country"], e["amount"]))
+                .filter(lambda kv: kv[1] > 0)
+                .reduceByKey(lambda a, b: a + b))
+
+# DataFrame: the engine sees column references and a predicate it can analyze
+totals = (events_df.where(col("amount") > 0)
+                   .groupBy("country")
+                   .agg(sum("amount")))
+```
+
+The RDD version must read every field of every record from storage, deserialize each record into a Python dictionary, ship it from the JVM to a Python worker process, and run the lambdas there. The DataFrame version runs entirely inside the JVM: the optimizer sees that only `country` and `amount` are needed and asks a columnar source for those two columns, pushes `amount > 0` into the scan so row groups whose statistics exclude it are skipped, and plans a partial aggregation before the shuffle. Column pruning and statistics-based skipping are mechanisms of the file format, covered in [Columnar Storage](/distributed-systems/en/data-management/storage-engines/columnar-storage/); the point here is that only a plan the engine can read can use them.
+
+### Catalyst: From Unresolved Plan to Physical Plan
+
+Catalyst is Spark SQL's optimizer, a library of trees and rules written in Scala. A query moves through four phases, and each phase is a set of rule batches applied until the plan stops changing.
+
+```mermaid
+flowchart TD
+  Q["SQL text or DataFrame calls"] --> UL["Unresolved logical plan"]
+  UL -->|"Analyzer: resolve names and types via catalog"| AL["Analyzed logical plan"]
+  AL -->|"Optimizer: rule batches run to fixpoint"| OL["Optimized logical plan"]
+  OL -->|"Planner: strategies, join selection"| PP["Physical plan"]
+  PP -->|"Whole-stage code generation"| CG["Generated Java per pipeline"]
+  CG --> EX["Execution as RDDs of binary rows"]
+  EX -->|"AQE: statistics at shuffle boundaries"| OL
+  L["RDD lambdas and opaque UDFs"] -.->|"enter as black boxes"| PP
+```
+
+*The Catalyst pipeline. Adaptive query execution feeds runtime statistics from completed shuffle stages back into optimization; user functions enter the plan as black boxes the optimizer cannot look inside.*
+
+The analyzer turns names into references: it looks up tables and columns in the catalog, resolves types, and fails a query that names a missing column before any task runs, which an RDD program would discover only when a task executed. The optimizer applies rules such as predicate pushdown, constant folding, projection pruning, and the rewriting of subqueries into joins; it is rule-based by default, and its cost-based extensions (`spark.sql.cbo.enabled`, false by default) need table and column statistics to be collected first. The planner picks physical operators, most importantly the join algorithm: broadcast hash join when one side is estimated below `spark.sql.autoBroadcastJoinThreshold` (10 MB by default), otherwise sort-merge join, with the size reasoning behind that threshold covered in [Colocated Joins](/distributed-systems/en/data-management/data-partitioning/colocated-joins/). The dotted edge is the cost of escaping the relational API: a user-defined function (UDF) or a typed lambda enters the plan as a node whose inputs and outputs are known but whose logic is not, so filters cannot be pushed through it and the columns it touches cannot be pruned.
+
+Adaptive query execution (AQE), on by default since Spark 3.2, closes the loop. Static plans are built on estimates, and estimates after several joins and filters are often off by orders of magnitude. With AQE, every shuffle is a natural checkpoint: when a shuffle stage finishes, the engine knows the exact size of every output partition and re-optimizes the rest of the plan. It can switch a sort-merge join to a broadcast join when one side turned out small, coalesce many tiny shuffle partitions into fewer reasonable ones, and split skewed partitions of a join, a remedy whose limits are discussed in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/).
+
+### Tungsten: Binary Rows and Whole-Stage Code Generation
+
+The physical layer underneath DataFrames, built under the name Project Tungsten, removes the JVM object model from the data path. Rows are stored in Spark's own compact binary format: fixed-width fields inline, variable-length fields in a region after them, and a null bitmap, laid out in memory pages Spark manages itself and can place on or off the heap. A row of ten integers is one contiguous byte range instead of ten boxed objects, which is the representation problem from the worked example solved by the engine instead of by programmer discipline. Sorting and hashing operate directly on these bytes, and the cached form of a DataFrame is a compressed columnar layout, not a list of objects.
+
+Whole-stage code generation, the default since Spark 2.0, attacks interpretation overhead. A classic query engine executes a plan with the iterator model, where each operator calls `next()` on its child for every row, paying a virtual call and materializing a row object at each operator boundary. Spark instead fuses a pipeline of operators between shuffle boundaries, for example scan, filter, project, and partial aggregate, into one generated Java method containing a single loop, compiles it at run time, and keeps intermediate values in local variables, which the JIT compiler can place in CPU registers. The technique follows Neumann's work on compiling query plans for HyPer (VLDB 2011). Fused operators appear in the output of `EXPLAIN` with an asterisk and a codegen stage ID, such as `*(2) HashAggregate`.
+
+Code generation has limits that become operational problems. It is skipped for plans with very wide rows (more than `spark.sql.codegen.maxFields`, 100 fields by default), and a generated method whose bytecode exceeds `spark.sql.codegen.hugeMethodLimit` (65,535 bytes, the JVM maximum) makes Spark fall back to the interpreted path for that subtree. Below that limit there is a quieter cliff: HotSpot does not JIT-compile methods larger than 8,000 bytes of bytecode, so a very large generated method can run interpreted by the JVM even though Spark considers it compiled.
+
+### Datasets, Encoders, and the Type-Safety Trade
+
+A Dataset, added in Spark 1.6 and unified with DataFrame in Spark 2.0, is a typed view of the same plan: in Scala and Java, `Dataset[T]` holds values of a class `T`, and a DataFrame is simply `Dataset[Row]`. An encoder maps `T` to and from the binary row format, so a `Dataset[Order]` is stored in Tungsten's layout while the code still sees `Order` objects with compile-time field checks. The trade appears when typed operations are used. `ds.filter(o => o.amount > 0)` is a Scala lambda, opaque to Catalyst like any UDF, so the engine must deserialize each row into an `Order`, call the lambda, and lose predicate pushdown; `ds.filter(col("amount") > 0)` keeps the optimization and gives up the compile-time check. Python and R have no typed Datasets because the languages have no compile-time types for the engine to use, so in PySpark the choice is between DataFrames and RDDs.
+
+:::note[RDDs, DataFrames, and Datasets on one engine]
+All three APIs execute as RDDs: a DataFrame's physical plan ends in an RDD of binary rows, and the DAG scheduler, stages, shuffles, and lineage-based recovery described above apply to it unchanged. What differs is how much of the computation the engine can see before it runs. This page is the canonical home for the comparison that older versions of the handbook covered on a separate RDD, DataFrame, and Dataset page.
+:::
+
+## Production Trade-offs and Configuration
+
+Choosing among Hadoop MapReduce, the Spark APIs, and neighboring engines is a choice of where to spend durability, memory, and optimizer visibility.
+
+| Engine or API | Intermediate data | Optimization | Recovery from lost work | When to prefer |
+|---|---|---|---|---|
+| Hadoop MapReduce | Local disk in a job; replicated HDFS between jobs | None across jobs; combiner within a job | Re-run individual tasks from durable inputs | Single-pass jobs on existing Hadoop clusters where isolation and predictable memory matter more than latency |
+| Spark RDD API | Cached partitions, shuffle files on local disk | Pipelining of narrow dependencies only | Recompute from lineage; optional checkpoints | Custom partitioning, non-tabular data, algorithms that need direct control over partitions |
+| Spark DataFrame and SQL | Binary rows, columnar cache, shuffle files | Catalyst rules, codegen, AQE | Same lineage mechanism, on generated RDDs | Default for structured data, ETL, joins, aggregations |
+| Spark typed Dataset | Same as DataFrame, encoded objects | As DataFrame, except through typed lambdas | Same | JVM teams that want compile-time types on domain objects and accept per-lambda deserialization |
+| Apache Tez (Hive on Tez) | DAG of tasks, local disk between vertices | Hive's optimizer | Re-run tasks | Hive workloads on YARN where a Spark migration is not justified |
+
+The table hides the sizing work that decides whether a Spark job behaves like the bottom line of the chart or the middle one. The parameters below are those that change behavior most often; defaults are from current Spark documentation and source, and versions matter, because several defaults changed across major releases.
+
+| Parameter | Default | Effect | Tuning guidance |
+|---|---|---|---|
+| `spark.executor.memory`, `spark.executor.cores` | 1g, 1 on YARN | Heap and task slots per executor | Moderate heaps, often 8-64 GiB, with a few cores each; very large heaps lengthen GC pauses |
+| `spark.executor.memoryOverhead` | 10% of executor memory, min 384 MiB | Off-heap allowance inside the container | Raise for PySpark, Arrow, large shuffles, or native libraries |
+| `spark.memory.fraction`, `spark.memory.storageFraction` | 0.6, 0.5 | Size of unified region and its protected storage | Lower the first if user objects cause OOM; raise the second only for cache-heavy, shuffle-light jobs |
+| `spark.serializer` | Java serialization | Shuffle and serialized-cache encoding for RDDs | Use Kryo for RDD workloads; DataFrames use their own encoders |
+| `spark.sql.adaptive.enabled` | true since 3.2 | Runtime re-optimization at shuffle boundaries | Leave on; tune advisory partition size instead of fixed partition counts |
+| `spark.sql.ansi.enabled` | true since 4.0 | Errors instead of nulls on invalid casts and overflow | Expect jobs that silently produced nulls on 3.x to fail on 4.x |
+| `spark.driver.maxResultSize` | 1g | Limit on results sent to the driver | Raise only with driver memory; prefer writing results to storage |
+| `spark.locality.wait` | 3s | Delay before accepting worse locality | Lower when locality rarely matters, such as object storage input |
+
+A submission that sizes executors explicitly, as in the worked example, looks like the following; the values are illustrative and follow the arithmetic above rather than any universal recommendation.
+
+```shell
+spark-submit \
+  --conf spark.executor.instances=40 \
+  --conf spark.executor.cores=8 \
+  --conf spark.executor.memory=24g \
+  --conf spark.executor.memoryOverhead=2457m \
+  --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
+  --conf spark.sql.adaptive.enabled=true \
+  --conf spark.driver.memory=8g \
+  train.py
+# container per executor = 24g heap + 2.4g overhead = 26.4g; two per 64 GB node
+# unified region per executor = (24576m - 300m) * 0.6 = ~14.2g
+```
+
+:::tip[Read the plan before tuning the cluster]
+`EXPLAIN FORMATTED` on a DataFrame shows whether filters reached the scan (`PushedFilters`), which columns are read (`ReadSchema`), which join strategy was chosen, and which operators are inside whole-stage codegen (the `*(n)` markers). A missing pushed filter or a `BatchEvalPython` node often explains a slow job faster than any executor metric, and fixing it costs nothing in hardware.
+:::
+
+The newer client architecture, Spark Connect (3.4 and later), separates the application client from the driver over gRPC, so a notebook or service submits unresolved plans and receives results without running a driver in its own process. It changes where the driver runs and how client failures affect it, not the execution model described here. Vendor engines that replace Tungsten's generated Java with native vectorized execution, such as Databricks' Photon and the open-source Apache Gluten (with Velox) and Apache DataFusion Comet projects, keep Catalyst's plans and swap the physical operators; they are evidence that the plan-level abstraction outlived its original execution layer.
+
+## Failure Modes in Production
+
+Spark fails differently from Hadoop because its state is spread over memory that can disappear: executor heaps, executor processes, and the driver. Each failure below has a distinct trigger and a distinct signal.
+
+### Silent Cache Eviction and Recompute Loops
+
+Trigger: a persisted dataset larger than the storage memory left after execution takes its share, or a shuffle-heavy stage evicting borrowed storage. Symptoms: pass times stay high in an iterative job, input stages reappear in the Spark UI for jobs that should read only from cache, and HDFS or object-store read traffic recurs every iteration. Detection: the Storage tab shows "Fraction Cached" below 100% and the size in memory versus on disk for each persisted RDD or DataFrame; task metrics show input bytes read from storage on stages that should be cache-local, and locality levels fall from `PROCESS_LOCAL` to `NODE_LOCAL` or `ANY`. Mitigation: use `MEMORY_AND_DISK` instead of `MEMORY_ONLY` when recomputation is more expensive than a local disk read, cache a DataFrame rather than an RDD of objects to get the compressed columnar form, persist only after the filter and projection that shrink the data, and `unpersist` datasets no longer needed. Recovery is automatic; the cost is time, not correctness.
+
+:::caution[cache() is lazy, partial, and never an error]
+`cache()` and `persist()` only mark a dataset; nothing is stored until an action computes it, and partitions that do not fit are dropped or spilled without warning. A common mistake is to cache a dataset, run a `count()` to materialize it, and then filter it in a way that would have shrunk it tenfold before caching. Another is to cache inside a loop without unpersisting the previous iteration's version, so every iteration's dataset competes for the same storage until the oldest are evicted and recomputed.
+:::
+
+### Executors Killed for Exceeding the Container Limit
+
+Trigger: off-heap memory, the part the JVM heap limit does not govern, grows past `spark.executor.memoryOverhead`. Typical sources are PySpark worker processes holding large batches, Arrow buffers for pandas UDFs, Netty network buffers during large shuffles, and native libraries. Symptoms: executors disappear with no `OutOfMemoryError` in their logs, followed by fetch failures and stage retries. Detection: on YARN, the driver log carries the NodeManager's container-killed diagnostic naming the memory limit; on Kubernetes the pod's last state is `OOMKilled` with exit code 137; the Executors tab shows rising failed-task counts and dead executors with no heap pressure before death.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant NM as NodeManager
+  participant E3 as Executor 3
+  participant D as Driver (DAGScheduler)
+  participant E7 as Executor 7
+  Note over E3: Python workers and network buffers grow off-heap
+  NM->>E3: kill container: memory above limit
+  NM-->>D: container exit with memory-limit diagnostic
+  D->>D: remove E3, forget its cached blocks and map outputs
+  E7->>E3: fetch shuffle block for Stage 4
+  E7-->>D: FetchFailed: map output on E3 unreachable
+  rect rgb(255, 235, 235)
+  D->>D: abort Stage 4 attempt, resubmit lost Stage 3 tasks
+  D->>E7: rerun Stage 3 tasks for E3 partitions from lineage
+  Note over D,E7: cached partitions from E3 rebuilt on next access
+  end
+  D->>E7: resubmit Stage 4
+```
+
+*Timeline of an executor killed by the cluster manager for exceeding its memory limit. The loss of the process takes its cached partitions and, without an external shuffle service, its shuffle output with it.*
+
+The shaded region is the cost of the failure, and its size depends on what E3 held. If E3 had written shuffle output for many map partitions of Stage 3, all of them must be recomputed (step 7 and 8), and if those depended on cached partitions also held by E3, the recomputation walks further back to the source. An external shuffle service keeps map outputs on the node alive after the executor dies, which turns steps 5 through 8 into a successful fetch, but it does not protect cached partitions, and it does not help if the node itself is lost. The danger is repetition: if the off-heap growth is a property of the workload, the resubmitted tasks grow memory again on another executor, and the job moves from one kill to the next until `spark.stage.maxConsecutiveAttempts` aborts it. Mitigation is to raise the overhead, reduce per-task off-heap pressure (smaller Arrow batches, fewer concurrent tasks per executor), or move Python logic into built-in functions.
+
+### The Driver as Bottleneck and Single Point of Failure
+
+Trigger: results or metadata flow to the driver faster than it can hold them. `collect()` on a large dataset, `toPandas()`, broadcasting a table the driver must first build in its own memory, or a job with hundreds of thousands of tasks whose status and map-output tables fill the driver heap. Symptoms: driver `OutOfMemoryError`, or a job aborted because the total size of serialized results exceeds `spark.driver.maxResultSize`, or a UI that becomes unresponsive as the scheduler slows. Detection: driver GC time and heap in its metrics, the abort message naming `maxResultSize`, task counts per stage in the UI. Mitigation: write results to storage instead of collecting them, reduce task counts with larger partitions or AQE coalescing, and size the driver for the number of tasks and partitions, not just for results. Recovery has no partial form: when the driver dies, the application, its cached data, and its shuffle metadata are gone; a cluster manager can restart the driver (for example via YARN application attempts), but the restarted driver starts the application from the beginning, so jobs must be idempotent at the level of their output, and long pipelines need checkpoints to durable storage.
+
+### Lineage and Plan Growth in Loops
+
+Trigger: a loop that derives each iteration's dataset from the previous one without truncation, such as iterative graph algorithms on RDDs, or DataFrame code that calls `withColumn` hundreds of times or unions results across loop iterations. Symptoms: each iteration takes longer to plan than the last, the driver spends time in analysis and optimization with executors idle, and very long RDD lineages fail with a `StackOverflowError` when the task's closure or the dependency graph is serialized recursively. Detection: the gap between job submission and the first task launch in the UI, driver CPU while executors are idle, and the depth of `toDebugString` or the size of the `EXPLAIN` output growing with iteration count. Mitigation: build many columns in one `select` instead of a chain of `withColumn` calls, and cut lineage every few iterations with `checkpoint()` or `localCheckpoint()`, whose durability trade-off is analyzed in [Checkpointing and Fault Tolerance](/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/).
+
+### Opaque Functions and Lost Optimization
+
+Trigger: logic expressed as Python UDFs, typed Dataset lambdas, or RDD operations in the middle of a DataFrame pipeline. Symptoms: a job that reads far more data than its filters suggest, high Python worker CPU, and serialization dominating task time. Detection: in `EXPLAIN`, `BatchEvalPython` or `ArrowEvalPython` nodes, filters applied after the scan rather than listed under `PushedFilters`, and operators missing the `*(n)` codegen marker; in task metrics, input bytes far above the size of the columns the query needs. Mitigation: replace UDFs with built-in functions where one exists, apply filters and projections before a UDF so it sees fewer rows and columns, use Arrow-based pandas UDFs when Python is unavoidable, and keep typed lambdas out of the hot path of large scans. For long-tail slowness caused by a few slow tasks rather than slow operators, see [Straggler Tasks](/distributed-systems/en/data-processing/batch-processing/straggler-speculative-execution/).
+
+| Failure | First symptom | Detection signal | Mitigation |
+|---|---|---|---|
+| Silent cache eviction | Pass time never drops | Storage tab fraction cached, input bytes on cached stages | `MEMORY_AND_DISK`, columnar cache, shrink before caching |
+| Container memory kill | Executors vanish without OOM | Container-killed diagnostic, `OOMKilled` 137 | Raise overhead, reduce off-heap per task |
+| Driver overload | Driver OOM or `maxResultSize` abort | Driver heap and GC, task counts | Write to storage, fewer and larger tasks |
+| Lineage or plan growth | Planning time grows per iteration | Submit-to-first-task gap, `StackOverflowError` | Single `select`, periodic checkpoint |
+| Opaque functions | Too much data read, Python CPU | `BatchEvalPython`, missing `PushedFilters` | Built-in functions, filter before UDF |
+
+## When Spark Is the Right Engine, and When It Is Not
+
+Use Spark when a computation has several stages or reuses a working set: multi-step ETL, joins and aggregations over large tables, iterative algorithms whose working set fits in the cluster's memory, and interactive exploration over data that a single node cannot hold. Use the DataFrame or SQL API by default, because almost every optimization Spark has added since 2015 applies only to plans the engine can read. Drop to RDDs only for what DataFrames cannot express: custom partitioners that downstream operators must respect, records without a meaningful schema, and algorithms that need direct control over partitions.
+
+Keep Hadoop MapReduce, or do not migrate away from it urgently, when the workload is a stable set of single-pass jobs that already meet their deadlines on a Hadoop cluster: caching buys nothing on one pass, and the migration's risk is real. Prefer a single machine when the data fits on one: a 50 GB dataset is processed faster by a well-written program or an embedded analytical database on one large node than by a cluster that spends seconds per stage on scheduling and shuffle. Prefer an MPP (massively parallel processing) warehouse or a lakehouse SQL engine when the workload is ad hoc SQL from many concurrent users with second-level latency targets; Spark's per-application drivers and stage-at-a-time scheduling are a poor fit for high query concurrency. Do not use Spark's batch engine for event-at-a-time processing with low latency: Spark's Structured Streaming runs on the same engine in micro-batches, while record-at-a-time stateful streaming is the design point of [Apache Flink](/distributed-systems/en/data-processing/stream-processing/apache-flink/); the distinction between the two kinds of input is set out in [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/).
+
+Do not use in-memory caching as a substitute for durable intermediate storage when recomputation is expensive or unsafe. If a dataset took an hour of shuffles to build, if its sources may change, or if any upstream step is non-deterministic, write it to reliable storage, because lineage is a recovery mechanism only under its two premises. Machine-learning training and serving pipelines built on Spark are covered in the companion [AI Systems Architecture Handbook](https://gorkemsari.github.io/ai-systems-architecture/en/).
+
+## Further Reading
+
+- Matei Zaharia, Mosharaf Chowdhury, Michael J. Franklin, Scott Shenker, Ion Stoica, *Spark: Cluster Computing with Working Sets*, HotCloud, 2010.
+- Matei Zaharia, Mosharaf Chowdhury, Tathagata Das, Ankur Dave, Justin Ma, Murphy McCauley, Michael J. Franklin, Scott Shenker, Ion Stoica, *Resilient Distributed Datasets: A Fault-Tolerant Abstraction for In-Memory Cluster Computing*, NSDI, 2012.
+- Michael Armbrust, Reynold S. Xin, Cheng Lian, Yin Huai, Davies Liu, Joseph K. Bradley, Xiangrui Meng, Tomer Kaftan, Michael J. Franklin, Ali Ghodsi, Matei Zaharia, *Spark SQL: Relational Data Processing in Spark*, SIGMOD, 2015.
+- Thomas Neumann, *Efficiently Compiling Efficient Query Plans for Modern Hardware*, VLDB, 2011.
+- Apache Spark project, *Tuning Spark* and *RDD Programming Guide*, Apache Spark documentation, https://spark.apache.org/docs/latest/

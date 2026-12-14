@@ -1,6 +1,351 @@
 ---
-title: "Hadoop'tan Apache Spark'a: Disk ve Bellek İçi İşleme"
-description: ""
-sidebar:
-  order: 3
+title: "Hadoop'tan Apache Spark'a: Bellek İçi İşleme, RDD'ler ve DataFrame'ler"
+description: "Spark'ın iş başına disk kalıcılaştırmasını lineage izli RDD'ler, önbellekteki partition'lar ve şemayı gören bir optimizer ile nasıl değiştirdiği ve bedelleri."
+lastUpdated: 2026-12-14
 ---
+
+Apache Spark, MapReduce programlama modelinin partition'lanmış, deterministik operatörlerini koruyup yürütme stratejisini değiştiren bir cluster yürütme motorudur. Hadoop MapReduce her map/reduce çiftini ayrı bir iş olarak çalıştırır: iş girdisini Hadoop Distributed File System'den (HDFS) okur, ara veriyi yerel diskte kalıcı hâle getirir ve çıktısını üç kopyalı replikasyonla yeniden HDFS'e yazar. Spark ise bütün bir programı, yani belki yüzlerce operatörü ve birçok işi, executor'ları ara veri kümelerini işler arasında bellekte tutabilen tek bir uzun ömürlü uygulama içinde çalıştırır. Bunu güvenli kılan soyutlama Resilient Distributed Dataset'tir (RDD, dayanıklı dağıtık veri kümesi): kendisini üreten deterministik işlemleri hatırlayan, değiştirilemez (immutable), partition'lanmış bir koleksiyon. Böylece kaybolan bir partition önceden replike edilmiş olmak yerine yeniden hesaplanabilir.
+
+Spark'ın çözmek için yapıldığı problem dar ve somuttur. İteratif algoritmalar (lojistik regresyon, k-means, PageRank, graf algoritmaları) ve etkileşimli analiz aynı çalışma kümesini (working set) tekrar tekrar tarar. Hadoop'ta her geçiş yeni bir iştir: iş başlatma maliyetini, HDFS'ten tam bir okumayı ve metnin yeniden nesnelere ayrıştırılmasını öder, sonucunu da replikasyonla geri yazar. Geçiş başına iş çoğu zaman bir saniyelik aritmetiktir; etrafındaki ek yük ise onlarca saniyedir. Spark'ın ilk makalesi hedefi, bir çalışma kümesini paralel işlemler arasında yeniden kullanan iş yükleri olarak tanımladı; NSDI 2012 makalesi ise 100 makinede lojistik regresyonun Hadoop'tan 20 ila 25 kat hızlı çalıştığını ve 1 TB üzerindeki etkileşimli sorguların, disk taramasının aldığı yaklaşık 170 saniye yerine 5 ila 7 saniyede cevaplandığını raporladı.
+
+Asıl denge, ara verinin dayanıklılığı ile hız ve bellek arasındadır. Hadoop dayanıklılığın bedelini her iş sınırında öder ve karşılığında ucuz, yerel bir kurtarma elde eder. Spark operatörler arasında dayanıklılık için hiçbir şey ödemez; bunun yerine bir hata anında, kaybolanı son dayanıklı girdiden yeniden hesaplamanın bedelini öder ve bu uzun bir iş zinciri olabilir. Ayrıca cluster belleğini kritik kaynak hâline getirir; yanlış boyutlandırılmış bir iş diske taşar (spill), önbellekten veri düşürür ya da executor'ları öldürülür. DataFrame'lerle gelen ikinci denge, ifade gücü ile optimize edilebilirlik arasındadır: nesneler üzerindeki keyfî fonksiyonlar motor için opaktır; bilinen bir şema üzerindeki ilişkisel operatörler ise bir optimizer'ın hesaplamayı yeniden sıralamasına, budamasına ve derlemesine izin verir.
+
+## Hadoop MapReduce İteratif ve Etkileşimli İşlerde Neden Tıkandı
+
+Hadoop'un yürütme biçimi [MapReduce paradigması](/distributed-systems/tr/data-processing/batch-processing/mapreduce/) sayfasında ayrıntılı olarak anlatılır; Spark'ın neden var olduğunu onun üç özelliği açıklar. Birincisi, motorun zamanladığı tek birim iştir ve her iş yalıtılmıştır: yeni bir ApplicationMaster, her biri taze bir Java Virtual Machine (JVM) olan yeni görev container'ları ve önceki işle paylaşılan hiçbir bellek. İkincisi, işler arasındaki tek kanal replike edilen dosya sistemidir; dolayısıyla `k` işten oluşan bir pipeline `k` tam ara veri kümesi yazar ve her birini üç kez. Üçüncüsü, motor iş başına bir map ve bir reduce fonksiyonu görür, ötesini görmez; bu yüzden operatörleri işler arasında birleştiremez (fuse edemez), kullanılmayan kolonları atlayamaz ya da bir sonraki işin önceki işin partition'lamasını yeniden kullanabileceğine karar veremez.
+
+Bir petabayt üzerinde tek bir geçiş için bunların hiçbiri pek önemli değildir: tarama baskındır ve iş başına ek yük amorti edilir. 200 GB üzerinde 30 geçiş yapan bir algoritma için ise ek yük işin kendisidir. RDD makalesi, iteratif kıyaslamalarında Hadoop'un zamanının nereye gittiğini ayrıştırdı: iterasyon başına en az 25 saniyelik iş ek yükü, yaklaşık 2 saniyelik HDFS ek yükü, 7 saniyelik metin ayrıştırma ve ikili kayıtları Java nesnelerine çevirmek için 3 saniye. HaLoop ve Twister gibi araştırma sistemleri belirli durumları yamaladı (döngüyü bilen zamanlama, değişmeyen verinin iterasyonlar arasında önbelleğe alınması), ancak her biri tek bir kalıba hizmet ediyordu. Spark'ın cevabı geneldi: programcı bir ara veri kümesine isim versin, saklanması gerektiğini söylesin, motor da kaybolursa onu nasıl yeniden kuracağına karar versin.
+
+```mermaid
+flowchart LR
+  subgraph H["Hadoop MapReduce: one job per pass"]
+    H0[("HDFS input")] --> J1["Job 1: read, parse, map, reduce"]
+    J1 --> W1[("HDFS output, 3 replicas")]
+    W1 --> J2["Job 2: read, parse, map, reduce"]
+    J2 --> W2[("HDFS output, 3 replicas")]
+    W2 --> J3["Job N"]
+  end
+  subgraph S["Spark: one application, many jobs"]
+    S0[("HDFS input")] --> P["read, parse, cache"]
+    P --> M[("Cached partitions in executor memory")]
+    M --> I1["Pass 1"]
+    M --> I2["Pass 2"]
+    M --> I3["Pass N"]
+  end
+```
+
+*Aynı iteratif algoritma iki motorda. Hadoop her geçiş arasında replike dosya sisteminden geçer; Spark bir kez okuyup ayrıştırır ve sonraki geçişleri executor belleğinden besler.*
+
+Diyagramdaki asimetri, zamanın nereye gittiğini gösterir. Hadoop tarafında bir işe giren her ok, tam bir HDFS taraması artı ayrıştırmadır; bir işten çıkan her ok ise replike bir yazmadır. Bunların hiçbirini algoritma gerektirmez; yalnızca işlerin bellek paylaşamaması gerektirir. Spark tarafında yalnızca ilk ok HDFS'e dokunur. Önbellek düğümü aynı zamanda zayıf noktadır: çıkarılabilen (evict edilebilen), çöp toplamaya (GC) takılan ya da öldürülebilen executor heap'lerinde yaşar ve bu olduğunda ondan çıkan okların yerini, kaybolan partition'lar için okuma ve ayrıştırma adımının yeniden hesaplanması alır. Bu sayfada bundan sonra anlatılan her şey, bu zayıf noktanın ya ucuza yeniden kurulmasıyla ya da bozulma ihtimalinin düşürülmesiyle ilgilidir.
+
+## Resilient Distributed Dataset'ler: Partition'lar, Lineage ve Tembellik
+
+RDD, partition'lara bölünmüş, salt okunur bir kayıt koleksiyonudur ve her partition'ı bir görev (task) işler. Yalnızca iki şekilde oluşturulabilir: kalıcı depolamadaki veriden (bir dosya, bir tablo) ya da başka RDD'lere `map`, `filter`, `join` veya `reduceByKey` gibi deterministik ve kaba taneli (coarse-grained) bir dönüşüm uygulayarak. Kaba taneli, aynı fonksiyonun bir partition'ın her kaydına uygulanması demektir; RDD tek bir kaydı yerinde güncelleyen hiçbir işlem sunmaz. RDD'leri ucuza hataya dayanıklı kılan bu kısıttır. Dağıtık paylaşımlı bellek ya da anahtar-değer deposu gibi ince taneli yazmalara izin veren bir sistem, her yazmayı replike etmek ya da her güncellemeyi loglamak zorundadır, çünkü herhangi bir kayıt keyfî bir yazma dizisiyle değişmiş olabilir. Bir RDD'nin içeriği ise ebeveynleri ve onlara uygulanan fonksiyon tarafından tamamen belirlenir; dolayısıyla onu nasıl hesaplayacağının kaydı, yani lineage'ı (soy kaydı), veri ne kadar büyük olursa olsun birkaç kilobayttır. RDD makalesi, bütün uygulamalarında lineage graflarının 10 KB'ın altında kaldığını raporladı.
+
+Dönüşümler tembeldir (lazy). Bir RDD üzerinde `map` çağırmak, kullanıcı programını çalıştıran process olan driver'da yeni bir RDD nesnesi döndürür ve hiçbir şey hesaplamaz. Hesaplama ancak `count`, `collect`, `reduce` ya da depolamaya yazma gibi bir aksiyon (action) bir sonuç istediğinde başlar. Tembellik, zamanlayıcıya dönüşüm zincirinin tamamını bir kerede verir; ardışık operatörleri bir görev içinde pipeline'lamasını ve shuffle'ların nerede gerekli olduğuna karar vermesini sağlayan budur. Bunun bir sonucu da hataların geç ortaya çıkmasıdır: 10. satırda yazılmış bir `map` içindeki ayrıştırma hatası, 200. satırdaki bir aksiyon çalıştığında fırlar ve stack trace bir executor üzerindeki bir görevin içini gösterir.
+
+### Her RDD'nin Arkasındaki Beş Parçalı Arayüz
+
+Tipi ne olursa olsun her RDD içeride aynı beş bilgiyle tanımlanır ve zamanlayıcının başka hiçbir şeye ihtiyacı yoktur. Birincisi partition listesidir. İkincisi ebeveyn RDD'lere olan bağımlılıkların listesidir. Üçüncüsü, ebeveynlerinin verisi üzerinde bir iterator verildiğinde tek bir partition'ı hesaplayan fonksiyondur. Dördüncüsü, isteğe bağlı olarak, anahtarların partition'lara nasıl eşlendiğini söyleyen bir partitioner'dır; örneğin hash'e ya da aralığa göre. Beşincisi, yine isteğe bağlı olarak, her partition için tercih edilen konumların listesidir; bir bloğu saklayan HDFS host'ları ya da partition'ı önbelleğinde tutan executor gibi.
+
+Spark'ın çekirdeğini değiştirmeden büyük bir API geliştirebilmesinin nedeni bu arayüzdür. HDFS'ten okunan bir RDD, girdi bölmesi (split) başına bir partition ve tercih edilen konum olarak bloğun replika host'larını bildirir. Bir `map` RDD'si ebeveyniyle aynı partition'lara ve bire bir bağımlılığa sahiptir. Bir `join` RDD'si bir partitioner bildirir ve her girdisine ya bir shuffle bağımlılığı ya da, iki girdi o partitioner'ı zaten paylaşıyorsa, bire bir bir bağımlılık kurar. Zamanlayıcı yalnızca partition'lar, bağımlılıklar ve konumlar hakkında akıl yürütür; dolayısıyla yeni bir operatör, beş soruyu cevaplayan yeni bir alt sınıftır. İleride anlatılan DataFrame motoru da fiziksel planlarını ikili satırlardan oluşan RDD'lere derler.
+
+### Dar ve Geniş Bağımlılıklar Aşama Sınırlarını Çizer
+
+Bağımlılık tipi, arayüzdeki en belirleyici özelliktir. Ebeveynin her partition'ı çocuğun en fazla bir partition'ı tarafından kullanılıyorsa bağımlılık dardır (narrow): `map`, `filter`, `union` ve zaten aynı partitioner'ı paylaşan iki girdinin join'i dar bağımlılıktır. Bir ebeveyn partition'ı birçok çocuk partition'ı besliyorsa bağımlılık geniştir (wide): `groupByKey`, anahtara göre partition'lanmamış veri üzerinde `reduceByKey` ve farklı partition'lanmış girdilerin join'i geniştir ve her biri bir shuffle gerektirir.
+
+Ayrım iki kez önem taşır. Yürütme açısından, dar bağımlılıklardan oluşan bir zincir tek bir görev içinde pipeline'lanabilir: görev bir girdi partition'ını okur, zincirdeki her fonksiyonu kayıt kayıt çalıştırır ve ara RDD'leri hiçbir zaman kalıcı hâle getirmez. Geniş bir bağımlılık pipeline'lanamaz, çünkü bir çocuk partition'ı her ebeveyn partition'ının çıktısına ihtiyaç duyar; bu yüzden motor ebeveyn tarafını bitirmeli, çıktısını shuffle dosyalarına yazmalı ve ancak ondan sonra çocuk tarafını başlatmalıdır. Kurtarma açısından, dar bağımlılıkların arkasındaki bir partition'ı kaybetmenin maliyeti her seviyede bir ebeveyn partition'ının yeniden hesaplanmasıdır; geniş bir bağımlılığın arkasındaki bir partition'ı kaybetmek ise, shuffle çıktıları hayatta kalmadıysa, ona katkıda bulunan her ebeveyn partition'ının yeniden hesaplanmasını gerektirebilir.
+
+```mermaid
+flowchart LR
+  subgraph S1["Stage 1: ShuffleMapStage"]
+    A["events = textFile(events)"] --> B["parsed = map(parse)"]
+    B --> C["valid = filter(ok)"]
+  end
+  subgraph S2["Stage 2: ShuffleMapStage"]
+    E["users = textFile(users)"] --> F["byUser = map(keyBy userId)"]
+  end
+  subgraph S3["Stage 3: ResultStage"]
+    D["counts = reduceByKey(sum), hash partitioner P"] --> G["joined = join(byUser), partitioner P"]
+    G --> H["report = mapValues(format)"]
+  end
+  C -->|"wide: shuffle"| D
+  F -->|"wide: shuffle"| G
+```
+
+*Küçük bir programın aşamalara bölünmüş lineage'ı. Dar bağımlılıklar bir aşamanın içinde kalır ve tek bir görevde pipeline'lanır; her geniş bağımlılık bir aşamayı shuffle dosyalarıyla bitirir. Join sol girdisinde dardır, çünkü `counts` join'in partitioner'ına zaten sahiptir.*
+
+Diyagramı sağdan sola okumak, zamanlayıcının onu nasıl gördüğüdür. Aksiyon `report` üzerinde çağrılır; zamanlayıcı dar bağımlılıklar boyunca geriye yürür (`mapValues`, ardından join'in sol tarafı; bu taraf dardır, çünkü `reduceByKey`, `counts`'u join'in kullandığı partitioner ve partition sayısıyla zaten hash'e göre partition'lamıştır) ve her geniş bağımlılıkta durur. Dar kenarlarla erişilebilen her şey tek bir aşama (stage) oluşturur. Dolayısıyla Stage 3, `reduceByKey`'in reduce tarafını, join'i ve biçimlendirmeyi partition başına tek bir pipeline'lanmış görevde içerir ve shuffle çıktısı üreten iki ebeveyn aşamaya bağlıdır. Sezgisel olmayan ders join'dedir: `counts` farklı bir partition sayısıyla üretilmiş olsaydı, join üçüncü bir shuffle'a ihtiyaç duyardı. Bir partitioner'ı operatörler arasında yeniden kullanmak, yani bilinçli olarak `partitionBy` uygulayıp sonucu saklamak, [Colocated Join'ler](/distributed-systems/tr/data-management/data-partitioning/colocated-joins/) sayfasında ele alınan yerleşimin RDD seviyesindeki biçimidir. Shuffle dosyalarının kendilerinin nasıl yazıldığı, birleştirildiği ve çekildiği ise [Dağıtık Sıralama](/distributed-systems/tr/data-processing/batch-processing/distributed-sort/) sayfasının konusudur.
+
+### Lineage Neyi Garanti Eder, Neyi Etmez
+
+Garanti, MapReduce'un verdiği garantinin keyfî zincirlere genişletilmiş hâlidir: her dönüşüm girdi partition'larının deterministik bir fonksiyonuysa ve kaynak veri değişmiyorsa, herhangi bir partition herhangi bir anda yeniden hesaplanabilir ve orijinaline eşit olur. Dolayısıyla kurtarma bir protokol değil, bir planlama problemidir. Bir executor kaybolduğunda driver onun tuttuğu partition'ları eksik olarak işaretler; onlara ihtiyaç duyan bir sonraki aksiyon, lineage boyunca en yakın erişilebilir ataya, yani önbellekteki bir partition'a, hayatta kalmış bir shuffle çıktısına ya da kaynak veriye kadar geri yürür ve ileriye doğru yeniden hesaplar. Başka hiçbir görev koordinasyon yapmaz ya da geri sarmaz, çünkü başka hiçbir partition farklı olabilecek bir değerden türetilmemiştir.
+
+Doğruluk argümanının iki öncülü vardır ve production'daki hatalar bunlardan birinin ihlalinden doğar. Birincisi determinizmdir. Saati okuyan, sabit bir tohum (seed) olmadan örnekleme yapan, shuffle bloklarının varış sırasına bağlı olan ya da harici bir servisi çağıran bir dönüşüm, yeniden hesaplamada farklı bir partition üretebilir ve ilk versiyondan hesaplanmış her aşağı akış (downstream) partition'ı artık ikinci versiyondan hesaplanmış olanla tutarsızdır. İkinci öncül değişmeyen kaynaklardır. Girdi dosyaları ilk hesaplama ile bir yeniden hesaplama arasında üzerine yazılırsa, lineage yeni veriden sadakatle bir partition hesaplar ve onu eski veriden türetilmiş partition'larla karıştırır. Bu ihlallerin hiçbiri hata fırlatmaz.
+
+Lineage açıkça kurtarma süresine bir sınır koymaz. Her adımında bir shuffle bulunan 200 adımlık iteratif bir hesaplamanın sonundaki bir partition, geçişli olarak her şeye bağlıdır ve onu işin sonlarında kaybetmek, işin büyük bir kısmının yeniden hesaplanmasını tetikleyebilir. Bir RDD'yi güvenilir depolamaya yazarak lineage'ı kesmek ve bu yazmanın ne zaman değdiğine karar vermek [Checkpointing ve Hata Toleransı](/distributed-systems/tr/data-processing/batch-processing/checkpointing-fault-tolerance/) sayfasında ele alınır.
+
+:::danger[Deterministik olmayan aşamaların yeniden hesaplanması kayıtları sessizce çoğaltabilir ya da düşürebilir]
+Bir aşamanın çıktısı girdi partition'larından başka bir şeye bağlıysa, örneğin kayıtları varış sırasına göre round-robin dağıtan `repartition`'a, rastgele bir sayıya ya da o anki zamana, kaybolan bir partition'ın yeniden hesaplanması ilk denemeden farklı kayıtlar üretir ve ilk denemeden zaten kurulmuş aşağı akış partition'ları artık uyuşmaz. Spark bazı durumları yakalar (round-robin repartition'dan önce varsayılan olarak sıralama yapar ve belirsiz (indeterminate) olarak işaretlediği aşamaları bütünüyle yeniden çalıştırır), ancak kullanıcı fonksiyonlarının içindeki determinizm eksikliğini göremez. Aynı yeniden yürütme, dönüşümler içinde accumulator'lara yapılan güncellemeleri de birden fazla kez uygular; Spark, accumulator güncellemelerinin yalnızca bir kez uygulanmasını sadece aksiyonların içinde garanti eder. Dönüşümleri deterministik yapın, rastgele üreteçlere partition indeksinden tohum verin ve dönüşümlerden gelen accumulator'ları asla iş sayımı olarak kullanmayın.
+:::
+
+## Aksiyondan Görevlere: Zamanlama ve Bellek İçi Depolama
+
+Bir Spark uygulaması bir driver ve bir executor kümesinden oluşur. Driver; SparkContext'i, lineage graflarını, zamanlayıcıları ve önbellekteki her bloğun ve her shuffle çıktısının nerede yaşadığına dair metadata'yı tutar. Executor'lar uzun ömürlü JVM process'leridir; her birinin sabit sayıda görev yuvası (çekirdek), önbellekteki partition'ları saklayan ve shuffle dosyalarını sunan bir block manager'ı ve aşağıda anlatılan bellek bölgeleri vardır. Bir executor ömrü boyunca birçok görevi thread olarak çalıştırır; Hadoop'un görev başına container modelinden yapısal fark budur: görev başlatma bir JVM açılışı yerine milisaniyeler tutar ve bir görevin önbelleğe aldığı veri, aynı process'teki sonraki görevlere serileştirme olmadan görünür.
+
+### DAG Scheduler ve Task Scheduler
+
+Bir aksiyon bir iş (job) gönderir. Driver üzerinde çalışan DAG scheduler, aşamaları önceki diyagramdaki yöntemle kurar, hangi ebeveyn aşamaların çıktısının zaten hazır olduğunu belirler (aynı uygulamada daha önceki bir işin hesapladığı bir shuffle yeniden kullanılır; aynı lineage üzerindeki ikinci bir aksiyonun iş atlayabilmesi bu sayededir) ve çalıştırılabilir her aşamayı, hâlâ hesaplanması gereken her partition için bir görev içeren bir görev kümesi (task set) olarak gönderir. Task scheduler görevleri executor'lara yerleştirir ve gecikmeli zamanlama (delay scheduling) ile her partition'ın tercih edilen konumlarını kayırır: daha kötü bir konumu kabul etmeden önce en iyi yerellik (locality) seviyesinde bir yuva için `spark.locality.wait` kadar (varsayılan 3 saniye) bekler. Seviyeler sırasıyla `PROCESS_LOCAL` (partition o executor'ın önbelleğinde), `NODE_LOCAL`, `RACK_LOCAL` ve `ANY`'dir.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User code (driver)
+  participant DS as DAGScheduler
+  participant TS as TaskScheduler
+  participant E1 as Executor 1
+  participant E2 as Executor 2
+  U->>DS: action on final RDD submits a job
+  DS->>DS: walk lineage, cut at shuffle deps, reuse finished stages
+  DS->>TS: TaskSet for Stage 1, one task per missing partition
+  TS->>E1: launch tasks where partitions are cached or local
+  TS->>E2: launch remaining tasks after locality wait
+  E1-->>TS: map status: shuffle output sizes per reducer
+  E2-->>TS: map status
+  TS-->>DS: Stage 1 complete
+  DS->>TS: TaskSet for Stage 2 (result stage)
+  TS->>E1: launch result tasks
+  E1->>E2: fetch shuffle blocks for its partitions
+  E1-->>TS: task results
+  TS-->>DS: job finished
+  DS-->>U: return value of the action
+```
+
+*İki aşamalı tek bir iş. Driver her partition'ı planlar ve izler; executor'lar yalnızca görev çalıştırır, blok saklar ve birbirlerine shuffle verisi sunar.*
+
+Sıra diyagramı driver'ın ne kadar merkezî olduğunu gösterir. 6. ve 7. adımlarda her map görevi, her reduce partition'ı için çıktısının boyutunu bildirir; driver bu map çıktı tablosunu bütün iş boyunca tutar ve reducer'lara verir ki 11. adımda kimden veri çekeceklerini bilsinler. Stage 2, aşama bariyeri olan 8. adıma kadar başlayamaz: Spark, MapReduce'un bariyerini her geniş bağımlılıkta korur, diğer her yerde kaldırır. Bir executor 7. adımdan sonra ve 11. adım tamamlanmadan ölürse shuffle çıktısı kaybolur, 11. adımdaki çekme başarısız olur ve DAG scheduler, Stage 2'yi yeniden denemeden önce Stage 1'in eksik görevlerini yeniden gönderir; bu döngünün mekaniği dağıtık sıralama ve checkpointing sayfalarına aittir. Driver herhangi bir adımda ölürse uygulama da onunla birlikte ölür ve önbellekteki her partition da gider, çünkü önbellekteki veri, driver'ın ona dair metadata'sı olmadan işe yaramaz.
+
+### Executor Belleği: Birleşik Bölge ve Depolama Seviyeleri
+
+Spark 1.6'dan beri bir executor'ın heap'ini birleşik bellek yöneticisi (unified memory manager) böler. Sistem için sabit 300 MiB ayrılır. Kalanın `spark.memory.fraction` kadarlık bir kısmı (varsayılan 0,6), yürütme belleği (shuffle, sıralama, join ve agregasyon tamponları) ile depolama belleğinin (önbellekteki partition'lar ve broadcast değişkenleri) paylaştığı birleşik bölgedir. Geri kalan %40, kullanıcı kodunun oluşturduğu nesneler ve Spark'ın iç metadata'sı için kullanıcı belleğidir. Birleşik bölgenin içinde `spark.memory.storageFraction` (varsayılan 0,5), depolamanın yürütme tarafından çıkarılamayacak bir kısmını işaretler.
+
+```mermaid
+block-beta
+  columns 4
+  OV["memoryOverhead: max(384 MiB, 10 percent of heap), off-heap"]:4
+  RS["Reserved 300 MiB"] US["User memory: 40 percent of (heap - 300 MiB)"] ST["Storage below storageFraction: never evicted"] EX["Execution, plus storage above the line: borrowed both ways"]
+```
+
+*Bir executor container'ının belleği. Alt satır JVM heap'idir; container sınırı en üstteki off-heap ek yükü de kapsar. Birleşik bölgeyi yalnızca son iki hücre oluşturur.*
+
+Depolama ile yürütme arasındaki sınır hareketlidir. Taraflardan biri belleğini kullanmıyorsa diğeri onu ödünç alabilir. Yürütme, depolamanın ödünç aldığı belleğe ihtiyaç duyduğunda, depolama korunan kısma inene kadar önbellekteki blokları en az yakın zamanda kullanılandan başlayarak (LRU) çıkarır. Depolama ise yürütmeyi asla çıkaramaz, çünkü yürütme belleği, yarıda bırakılıp yeniden hesaplanamayan, çalışmakta olan sıralama ve hash operatörlerinin durumunu tutar. Bu asimetrinin doğrudan bir sonucu vardır: yoğun shuffle ve join içeren bir iş, önbelleğini sessizce korunan kısma kadar iter ve bu kısmın üzerindeki önbellek partition'ları iş ortasında kaybolur. En üst satır, boyutlandırma probleminin diğer yarısıdır. Cluster yöneticisi yalnızca heap'i değil bütün container'ı sınırlar ve executor belleğinin %10'u (en az 384 MiB) olan varsayılan ek yük; JVM iç yapılarını, thread stack'lerini, ağ tamponlarını ve PySpark için Python worker process'lerini karşılar. Bunu aşan bir container, heap'te ne kadar boş yer olursa olsun cluster yöneticisi tarafından öldürülür.
+
+Çıkarılan bir partition'a ne olacağı, saklandığı depolama seviyesine (storage level) bağlıdır. `RDD.cache()` için varsayılan olan `MEMORY_ONLY`, serileştirilmemiş Java nesneleri saklar; çıkarılmış ya da hiç saklanmamış bir partition, bir sonraki ihtiyaçta lineage'dan yeniden hesaplanır. `Dataset.cache()` ve `CACHE TABLE` için varsayılan olan `MEMORY_AND_DISK`, sığmayan partition'ları executor'ın yerel diskine yazar. RDD depolama seviyelerinin `_SER` varyantları serileştirilmiş baytlar saklar; her erişimde CPU harcayıp daha küçük bir bellek ayak izi elde eder. `_2` varyantları ise her partition'ı ikinci bir executor'a replike eder; daha hızlı kurtarma için bellek harcar. `DISK_ONLY` hiç bellek kullanmaz. Seçim, hangisini yeniden yapmanın daha ucuz olduğuna dair bir beyandır: bir partition'ı lineage'dan yeniden hesaplamak mı, yoksa yerel diskten geri okumak mı.
+
+### Örnek Hesap: On Geçişlik Lojistik Regresyon
+
+HDFS üzerinde metin olarak kodlanmış 200 GB özellik vektörü üzerinde 10 geçiş yapan bir gradyan inişi (gradient descent) işi varsayalım. Cluster'da her biri 16 çekirdekli ve 64 GB RAM'li 20 düğüm var. Aşağıdaki tüm throughput değerleri, sıradan donanım için makul olacak şekilde seçilmiş temsilî varsayımlardır, ölçüm değildir: düğüm başına 1 GB/s toplam HDFS okuma hızı, çekirdek başına 50 MB/s ile metnin double'lara ayrıştırılması ve çekirdek başına 2 GB/s ile bellek içi gradyan hesabı.
+
+Hadoop'ta her geçiş bir iştir. 200 GB'ı 20 GB/s ile okumak 10 saniye sürer. 200 GB'ı her biri 50 MB/s hızındaki 320 çekirdekte, yani toplamda 16 GB/s ile ayrıştırmak 12,5 saniye sürer. RDD makalesinin ölçtüğü 25 saniyenin altında kalan 20 saniyelik iş başlatma, zamanlama ve commit süresi ile yaklaşık bir saniyelik gradyan aritmetiği varsayalım. Bir geçiş yaklaşık 43 saniye, 10 geçiş yaklaşık 430 saniye tutar.
+
+Spark'ta düğüm başına, her biri 24 GiB heap'li ve 8 çekirdekli iki executor çalıştıralım. Her container 24 GiB artı 2,4 GiB ek yük (24 GiB'ın %10'u) ister; dolayısıyla iki container düğümün 64 GB'ının 52,8 GiB'ını kullanır ve işletim sistemine ve HDFS DataNode'una yer bırakır. Her executor'ın birleşik bölgesi `(24,576 - 300) * 0.6`, yani yaklaşık 14.566 MiB ya da 14,2 GiB'tır ve bunun 7,1 GiB'ı korunan depolamadır. Kırk executor 569 GiB birleşik bellek ve 284 GiB korunan depolama verir. Ayrıştırılmış kayıtlar kayıt başına tek bir ilkel `double[]` olarak saklanırsa, sayı başına kabaca 10 karakter içeren 200 GB metin yaklaşık 20 milyar double'a, yani 160 GB ham değer artı kayıt başına nesne başlıklarına, toplamda yaklaşık 161 GiB'a dönüşür. Bu, korunan depolamaya rahatça sığar.
+
+İlk geçiş okuma ve ayrıştırmayı bir kez öder, 10 + 12,5 saniye, artı hesaplama ve blokları önbelleğe yerleştirme için yaklaşık 2 saniye: toplam yaklaşık 24,5 saniye. Sonraki her geçiş 161 GiB'ı 320 çekirdekte bellekten tarar; çekirdek başına yaklaşık 0,5 GiB, 2 GB/s ile yaklaşık 0,3 saniye sürer. Buna görev başlatma ve gradyan vektörlerini driver'a geri toplama için yaklaşık bir saniye eklenir: yaklaşık 1,5 saniye. On geçiş 24,5 + 9 × 1,5, yani yaklaşık 38 saniye sürer; Hadoop zincirinden kabaca 11 kat hızlı.
+
+Şimdi aynı veriyi özensizce, kayıt başına kutulanmış (boxed) `java.lang.Double` nesnelerinden oluşan bir tuple olarak saklayalım. Kutulanmış bir double, 16 baytlık nesne başlığı artı 8 baytlık değerdir, 24 bayta hizalanır; buna ona işaret eden 8 baytlık bir referans eklenir. Böylece her sayı 8 yerine yaklaşık 32 bayt tutar ve önbellekteki veri kümesi kabaca 640 GiB'a büyür. Bu, Spark'ın tuning kılavuzunun Java nesnelerinin yol açabileceği konusunda uyardığı 2 ila 5 katlık büyüme aralığındadır ve yürütme payını almadan önce bile bütün birleşik bölgeyi aşar. Partition'ların %40'ının tutulamadığını varsayalım. `MEMORY_ONLY` ile her geçiş bu partition'ları HDFS'ten yeniden hesaplar: okuma ve ayrıştırmanın %40'ı, `0.4 * 22.5`, her geçişe 9 saniye ekler. On geçiş 24,5 + 9 × 10,5, yaklaşık 119 saniye sürer: Hadoop'tan hâlâ 3,6 kat iyi, ama sığan versiyondan üç kat kötü; üstelik işte hiçbir şey başarısız olmaz ve hiçbir uyarı çıkmaz.
+
+```mermaid
+xychart-beta
+  title "Illustrative seconds per pass, 200 GB text, 20 nodes"
+  x-axis "Pass" [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  y-axis "Seconds" 0 --> 50
+  line [43, 43, 43, 43, 43, 43, 43, 43, 43, 43]
+  line [24.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5, 10.5]
+  line [24.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5]
+```
+
+*Üst çizgi: Hadoop, geçiş başına bir iş. Orta çizgi: partition'ların %40'ı belleğe sığmayan ve her geçişte yeniden hesaplanan Spark. Alt çizgi: çalışma kümesinin tamamı önbellekte olan Spark. Yukarıdaki varsayımlardan hesaplanmıştır.*
+
+Grafik, toplamların gizlediği iki noktayı görünür kılar. Spark'ın avantajı tamamen 2. ile 10. geçişler arasındadır; tek geçişlik bir iş yalnızca 43 ile 24,5 saniye arasındaki farkı görür ve bu fark önbellekten değil, tasarruf edilen iş ek yükünden gelir. Ayrıca orta çizgi yükselmez, düzdür: zarif bozulma (graceful degradation), her geçişin sığmayan kısmın bedelini sessizce ödemesi demektir; dolayısıyla tek sinyal, beklenen seviyeye hiç inmeyen bir geçiş süresidir. İşi alt çizgiden orta çizgiye taşıyan şey verinin temsiliydi: ilkel diziler ya da kutulanmış nesneler. Spark'ın sonraki API'ları büyük ölçüde bu kararı programcının elinden almak için vardır.
+
+## DataFrame'ler ve Dataset'ler: Şemayı Motora Vermek
+
+Nesnelerden oluşan bir RDD opaktır. Motor partition'ları ve bağımlılıkları bilir, ama bir kaydın hangi alanlara sahip olduğunu, bir fonksiyonun bunlardan hangilerini okuduğunu ya da bir filtre koşulunun neyi test ettiğini bilmez. Bir filtreyi join'in altına itemez, yüz kolonlu bir Parquet dosyasının yalnızca iki kolonunu okuyamaz, tablo boyutlarına göre bir join stratejisi seçemez ve kayıtları kullanıcının ayırdığı JVM nesnelerinden daha kompakt saklayamaz. Spark 1.3'te tanıtılan ve Spark SQL makalesinde (SIGMOD 2015) anlatılan DataFrame'ler, şeması bilinen satırlardan oluşan dağıtık koleksiyonlardır ve ilişkisel operatörlerle (`select`, `where`, `groupBy`, `join`) ya da SQL ile işlenir. Her çağrı bir fonksiyon çalıştırmak yerine mantıksal bir plan kurar ve plan, motorun inceleyip yeniden yazabileceği bir ağaçtır.
+
+Karşıtlık, aynı hesaplama iki şekilde yazıldığında en kolay görülür.
+
+```python
+# RDD: the engine sees two opaque Python lambdas
+totals = (events.map(lambda e: (e["country"], e["amount"]))
+                .filter(lambda kv: kv[1] > 0)
+                .reduceByKey(lambda a, b: a + b))
+
+# DataFrame: the engine sees column references and a predicate it can analyze
+totals = (events_df.where(col("amount") > 0)
+                   .groupBy("country")
+                   .agg(sum("amount")))
+```
+
+RDD versiyonu her kaydın her alanını depolamadan okumak, her kaydı bir Python sözlüğüne serileştirmeden çözmek, onu JVM'den bir Python worker process'ine göndermek ve lambda'ları orada çalıştırmak zorundadır. DataFrame versiyonu tamamen JVM içinde çalışır: optimizer yalnızca `country` ve `amount`'un gerektiğini görür ve kolonlu bir kaynaktan yalnızca bu iki kolonu ister, `amount > 0`'ı taramanın içine iterek istatistikleri bu koşulu dışlayan row group'ların atlanmasını sağlar ve shuffle'dan önce kısmi bir agregasyon planlar. Kolon budama ve istatistiğe dayalı atlama dosya formatının mekanizmalarıdır ve [Kolonlu Depolama](/distributed-systems/tr/data-management/storage-engines/columnar-storage/) sayfasında anlatılır; buradaki nokta, bunları yalnızca motorun okuyabildiği bir planın kullanabilmesidir.
+
+### Catalyst: Çözümlenmemiş Plandan Fiziksel Plana
+
+Catalyst, Spark SQL'in optimizer'ıdır; Scala ile yazılmış bir ağaç ve kural kütüphanesidir. Bir sorgu dört aşamadan geçer ve her aşama, plan değişmeyi bırakana kadar uygulanan kural gruplarından oluşur.
+
+```mermaid
+flowchart TD
+  Q["SQL text or DataFrame calls"] --> UL["Unresolved logical plan"]
+  UL -->|"Analyzer: resolve names and types via catalog"| AL["Analyzed logical plan"]
+  AL -->|"Optimizer: rule batches run to fixpoint"| OL["Optimized logical plan"]
+  OL -->|"Planner: strategies, join selection"| PP["Physical plan"]
+  PP -->|"Whole-stage code generation"| CG["Generated Java per pipeline"]
+  CG --> EX["Execution as RDDs of binary rows"]
+  EX -->|"AQE: statistics at shuffle boundaries"| OL
+  L["RDD lambdas and opaque UDFs"] -.->|"enter as black boxes"| PP
+```
+
+*Catalyst pipeline'ı. Adaptive query execution, tamamlanan shuffle aşamalarından gelen çalışma zamanı istatistiklerini optimizasyona geri besler; kullanıcı fonksiyonları plana, optimizer'ın içini göremediği kara kutular olarak girer.*
+
+Analyzer isimleri referanslara çevirir: katalogda tabloları ve kolonları arar, tipleri çözümler ve olmayan bir kolonu adlandıran sorguyu daha hiçbir görev çalışmadan reddeder; bir RDD programı bunu ancak bir görev çalıştığında fark ederdi. Optimizer; predicate pushdown, sabit katlama (constant folding), projeksiyon budama ve alt sorguların join'lere yeniden yazılması gibi kurallar uygular. Varsayılan olarak kural tabanlıdır; maliyet tabanlı uzantıları (`spark.sql.cbo.enabled`, varsayılan false) önce tablo ve kolon istatistiklerinin toplanmasını gerektirir. Planner fiziksel operatörleri seçer; en önemlisi join algoritmasıdır: bir tarafın `spark.sql.autoBroadcastJoinThreshold`'un (varsayılan 10 MB) altında olduğu tahmin ediliyorsa broadcast hash join, aksi hâlde sort-merge join. Bu eşiğin arkasındaki boyut akıl yürütmesi [Colocated Join'ler](/distributed-systems/tr/data-management/data-partitioning/colocated-joins/) sayfasında ele alınır. Kesikli kenar, ilişkisel API'dan kaçmanın bedelidir: kullanıcı tanımlı bir fonksiyon (UDF) ya da tipli bir lambda, plana girdileri ve çıktıları bilinen ama mantığı bilinmeyen bir düğüm olarak girer; dolayısıyla filtreler onun içinden geçirilemez ve dokunduğu kolonlar budanamaz.
+
+Spark 3.2'den beri varsayılan olarak açık olan adaptive query execution (AQE, uyarlanabilir sorgu yürütme) döngüyü kapatır. Statik planlar tahminlere dayanır ve birkaç join ile filtreden sonraki tahminler çoğu zaman büyüklük mertebeleri kadar yanlıştır. AQE ile her shuffle doğal bir kontrol noktasıdır: bir shuffle aşaması bittiğinde motor her çıktı partition'ının tam boyutunu bilir ve planın geri kalanını yeniden optimize eder. Bir tarafın küçük çıktığı ortaya çıkarsa sort-merge join'i broadcast join'e çevirebilir, çok sayıda küçük shuffle partition'ını daha az sayıda makul partition'da birleştirebilir ve bir join'in çarpık (skewed) partition'larını bölebilir; bu çarenin sınırları [Skew ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasında tartışılır.
+
+### Tungsten: İkili Satırlar ve Whole-Stage Kod Üretimi
+
+DataFrame'lerin altındaki fiziksel katman, Project Tungsten adıyla geliştirildi ve JVM nesne modelini veri yolundan çıkarır. Satırlar Spark'ın kendi kompakt ikili formatında saklanır: sabit genişlikli alanlar satır içinde, değişken uzunluklu alanlar onlardan sonraki bir bölgede ve bir null bitmap'i; hepsi Spark'ın kendisinin yönettiği, heap içine ya da dışına yerleştirebildiği bellek sayfalarında. On tam sayıdan oluşan bir satır, on kutulanmış nesne yerine tek bir bitişik bayt aralığıdır; örnek hesaptaki temsil problemi programcının disiplini yerine motor tarafından çözülmüş olur. Sıralama ve hash'leme doğrudan bu baytlar üzerinde çalışır ve bir DataFrame'in önbellekteki biçimi bir nesne listesi değil, sıkıştırılmış kolonlu bir düzendir.
+
+Spark 2.0'dan beri varsayılan olan whole-stage kod üretimi (code generation), yorumlama ek yüküne saldırır. Klasik bir sorgu motoru planı iterator modeliyle yürütür: her operatör her satır için çocuğunun `next()` metodunu çağırır ve her operatör sınırında bir sanal çağrı ile bir satır nesnesinin oluşturulması bedelini öder. Spark ise shuffle sınırları arasındaki bir operatör pipeline'ını, örneğin tarama, filtre, projeksiyon ve kısmi agregasyonu, tek bir döngü içeren tek bir üretilmiş Java metodunda birleştirir, çalışma zamanında derler ve ara değerleri JIT derleyicisinin CPU register'larına yerleştirebileceği yerel değişkenlerde tutar. Teknik, Neumann'ın HyPer için sorgu planlarını derleme üzerine çalışmasını (VLDB 2011) izler. Birleştirilmiş operatörler `EXPLAIN` çıktısında bir yıldız ve bir codegen aşama kimliğiyle görünür, örneğin `*(2) HashAggregate`.
+
+Kod üretiminin operasyonel probleme dönüşen sınırları vardır. Çok geniş satırlara sahip planlarda (varsayılan 100 alan olan `spark.sql.codegen.maxFields`'ten fazlası) atlanır ve bytecode'u `spark.sql.codegen.hugeMethodLimit`'i (65.535 bayt, JVM üst sınırı) aşan bir üretilmiş metot, Spark'ın o alt ağaç için yorumlanan yola geri dönmesine yol açar. Bu sınırın altında daha sessiz bir uçurum vardır: HotSpot, 8.000 bayttan büyük bytecode'a sahip metotları JIT ile derlemez; dolayısıyla çok büyük bir üretilmiş metot, Spark onu derlenmiş saysa bile JVM tarafından yorumlanarak çalıştırılabilir.
+
+### Dataset'ler, Encoder'lar ve Tip Güvenliği Takası
+
+Spark 1.6'da eklenen ve Spark 2.0'da DataFrame ile birleştirilen Dataset, aynı planın tipli bir görünümüdür: Scala ve Java'da `Dataset[T]`, `T` sınıfından değerler tutar ve bir DataFrame basitçe `Dataset[Row]`'dur. Bir encoder, `T`'yi ikili satır formatına ve geri eşler; böylece bir `Dataset[Order]` Tungsten düzeninde saklanırken kod, derleme zamanında alan kontrolü yapılan `Order` nesnelerini görmeye devam eder. Takas, tipli işlemler kullanıldığında ortaya çıkar. `ds.filter(o => o.amount > 0)` bir Scala lambda'sıdır ve her UDF gibi Catalyst için opaktır; dolayısıyla motor her satırı bir `Order`'a çözmek, lambda'yı çağırmak ve predicate pushdown'dan vazgeçmek zorundadır. `ds.filter(col("amount") > 0)` ise optimizasyonu korur ve derleme zamanı kontrolünden vazgeçer. Python ve R'da tipli Dataset yoktur, çünkü bu dillerin motorun kullanabileceği derleme zamanı tipleri yoktur; dolayısıyla PySpark'ta seçim DataFrame'ler ile RDD'ler arasındadır.
+
+:::note[Tek motor üzerinde RDD'ler, DataFrame'ler ve Dataset'ler]
+Üç API'ın tamamı RDD olarak yürütülür: bir DataFrame'in fiziksel planı ikili satırlardan oluşan bir RDD ile biter ve yukarıda anlatılan DAG scheduler, aşamalar, shuffle'lar ve lineage tabanlı kurtarma ona aynen uygulanır. Değişen, motorun hesaplamanın ne kadarını çalıştırmadan önce görebildiğidir. Bu sayfa, el kitabının eski sürümlerinde ayrı bir RDD, DataFrame ve Dataset sayfasında ele alınan karşılaştırmanın kanonik yeridir.
+:::
+
+## Production Dengeleri ve Konfigürasyon
+
+Hadoop MapReduce, Spark API'ları ve komşu motorlar arasında seçim yapmak; dayanıklılığın, belleğin ve optimizer görünürlüğünün nereye harcanacağına dair bir seçimdir.
+
+| Motor ya da API | Ara veri | Optimizasyon | Kaybolan işten kurtarma | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Hadoop MapReduce | İş içinde yerel disk; işler arasında replike HDFS | İşler arasında yok; iş içinde combiner | Tek tek görevleri dayanıklı girdilerden yeniden çalıştırma | İzolasyonun ve öngörülebilir belleğin gecikmeden önemli olduğu, mevcut Hadoop cluster'larındaki tek geçişli işler |
+| Spark RDD API | Önbellekteki partition'lar, yerel diskte shuffle dosyaları | Yalnızca dar bağımlılıkların pipeline'lanması | Lineage'dan yeniden hesaplama; isteğe bağlı checkpoint'ler | Özel partition'lama, tablo biçiminde olmayan veri, partition'lar üzerinde doğrudan kontrol isteyen algoritmalar |
+| Spark DataFrame ve SQL | İkili satırlar, kolonlu önbellek, shuffle dosyaları | Catalyst kuralları, codegen, AQE | Aynı lineage mekanizması, üretilmiş RDD'ler üzerinde | Yapılandırılmış veri, ETL, join'ler ve agregasyonlar için varsayılan |
+| Spark tipli Dataset | DataFrame ile aynı, encode edilmiş nesneler | DataFrame gibi, tipli lambda'lar hariç | Aynı | Domain nesnelerinde derleme zamanı tipleri isteyen ve lambda başına çözme maliyetini kabul eden JVM ekipleri |
+| Apache Tez (Hive on Tez) | Görevlerden oluşan DAG, düğümler arasında yerel disk | Hive'ın optimizer'ı | Görevleri yeniden çalıştırma | Spark'a geçişin gerekçelendirilemediği, YARN üzerindeki Hive iş yükleri |
+
+Tablo, bir Spark işinin grafikteki alt çizgi gibi mi yoksa orta çizgi gibi mi davranacağına karar veren boyutlandırma işini gizler. Aşağıdaki parametreler davranışı en sık değiştirenlerdir; varsayılanlar güncel Spark dokümantasyonundan ve kaynak kodundan alınmıştır. Sürümler önemlidir, çünkü birkaç varsayılan ana sürümler arasında değişti.
+
+| Parametre | Varsayılan | Etki | Ayar önerisi |
+|---|---|---|---|
+| `spark.executor.memory`, `spark.executor.cores` | YARN'da 1g, 1 | Executor başına heap ve görev yuvası | Birkaç çekirdekli, ılımlı heap'ler, çoğunlukla 8-64 GiB; çok büyük heap'ler GC duraklamalarını uzatır |
+| `spark.executor.memoryOverhead` | Executor belleğinin %10'u, en az 384 MiB | Container içindeki off-heap pay | PySpark, Arrow, büyük shuffle'lar ya da native kütüphaneler için artırın |
+| `spark.memory.fraction`, `spark.memory.storageFraction` | 0,6, 0,5 | Birleşik bölgenin ve korunan depolamasının boyutu | Kullanıcı nesneleri OOM'a yol açıyorsa ilkini düşürün; ikincisini yalnızca önbelleği yoğun, shuffle'ı hafif işlerde artırın |
+| `spark.serializer` | Java serileştirmesi | RDD'ler için shuffle ve serileştirilmiş önbellek kodlaması | RDD iş yüklerinde Kryo kullanın; DataFrame'ler kendi encoder'larını kullanır |
+| `spark.sql.adaptive.enabled` | 3.2'den beri true | Shuffle sınırlarında çalışma zamanında yeniden optimizasyon | Açık bırakın; sabit partition sayıları yerine önerilen partition boyutunu ayarlayın |
+| `spark.sql.ansi.enabled` | 4.0'dan beri true | Geçersiz cast ve taşmada null yerine hata | 3.x'te sessizce null üreten işlerin 4.x'te başarısız olmasını bekleyin |
+| `spark.driver.maxResultSize` | 1g | Driver'a gönderilen sonuçların sınırı | Yalnızca driver belleğiyle birlikte artırın; sonuçları depolamaya yazmayı tercih edin |
+| `spark.locality.wait` | 3s | Daha kötü yerelliği kabul etmeden önceki gecikme | Nesne deposu girdisi gibi yerelliğin nadiren önemli olduğu durumlarda düşürün |
+
+Örnek hesaptaki gibi executor'ları açıkça boyutlandıran bir gönderim aşağıdaki gibi görünür; değerler temsilîdir ve evrensel bir öneriyi değil, yukarıdaki aritmetiği izler.
+
+```shell
+spark-submit \
+  --conf spark.executor.instances=40 \
+  --conf spark.executor.cores=8 \
+  --conf spark.executor.memory=24g \
+  --conf spark.executor.memoryOverhead=2457m \
+  --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
+  --conf spark.sql.adaptive.enabled=true \
+  --conf spark.driver.memory=8g \
+  train.py
+# container per executor = 24g heap + 2.4g overhead = 26.4g; two per 64 GB node
+# unified region per executor = (24576m - 300m) * 0.6 = ~14.2g
+```
+
+:::tip[Cluster'ı ayarlamadan önce planı okuyun]
+Bir DataFrame üzerinde `EXPLAIN FORMATTED`; filtrelerin taramaya ulaşıp ulaşmadığını (`PushedFilters`), hangi kolonların okunduğunu (`ReadSchema`), hangi join stratejisinin seçildiğini ve hangi operatörlerin whole-stage codegen içinde olduğunu (`*(n)` işaretleri) gösterir. Eksik bir pushed filter ya da bir `BatchEvalPython` düğümü, yavaş bir işi çoğu zaman herhangi bir executor metriğinden daha hızlı açıklar ve onu düzeltmek hiçbir donanım maliyeti getirmez.
+:::
+
+Daha yeni istemci mimarisi Spark Connect (3.4 ve sonrası), uygulama istemcisini gRPC üzerinden driver'dan ayırır; böylece bir notebook ya da servis, kendi process'inde bir driver çalıştırmadan çözümlenmemiş planlar gönderir ve sonuç alır. Bu, driver'ın nerede çalıştığını ve istemci hatalarının onu nasıl etkilediğini değiştirir; burada anlatılan yürütme modelini değiştirmez. Tungsten'in üretilmiş Java kodunu native vektörel yürütmeyle değiştiren motorlar, örneğin Databricks'in Photon'u ve açık kaynak Apache Gluten (Velox ile) ve Apache DataFusion Comet projeleri, Catalyst'in planlarını korur ve fiziksel operatörleri değiştirir; bunlar, plan seviyesindeki soyutlamanın kendi orijinal yürütme katmanından daha uzun ömürlü olduğunun kanıtıdır.
+
+## Production'daki Hata Modları
+
+Spark, Hadoop'tan farklı şekillerde başarısız olur, çünkü durumu kaybolabilen belleğe dağılmıştır: executor heap'leri, executor process'leri ve driver. Aşağıdaki her hatanın ayrı bir tetikleyicisi ve ayrı bir sinyali vardır.
+
+### Sessiz Önbellek Çıkarma ve Yeniden Hesaplama Döngüleri
+
+Tetikleyici: yürütme payını aldıktan sonra kalan depolama belleğinden büyük, saklanmış (persist edilmiş) bir veri kümesi ya da ödünç alınmış depolamayı çıkaran yoğun shuffle'lı bir aşama. Belirtiler: iteratif bir işte geçiş süreleri yüksek kalır, yalnızca önbellekten okuması gereken işler için Spark UI'da girdi aşamaları yeniden görünür ve HDFS ya da nesne deposu okuma trafiği her iterasyonda tekrarlanır. Tespit: Storage sekmesi, saklanmış her RDD ya da DataFrame için %100'ün altındaki "Fraction Cached" değerini ve bellekteki ile diskteki boyutu gösterir; görev metrikleri, önbellek-yerel olması gereken aşamalarda depolamadan okunan girdi baytlarını gösterir ve yerellik seviyeleri `PROCESS_LOCAL`'dan `NODE_LOCAL`'a ya da `ANY`'ye düşer. Hafifletme: yeniden hesaplama yerel disk okumasından pahalıysa `MEMORY_ONLY` yerine `MEMORY_AND_DISK` kullanın, sıkıştırılmış kolonlu biçimi elde etmek için nesnelerden oluşan bir RDD yerine bir DataFrame'i önbelleğe alın, veriyi küçülten filtre ve projeksiyondan sonra persist edin ve artık gerekmeyen veri kümelerini `unpersist` edin. Kurtarma otomatiktir; bedel doğruluk değil, zamandır.
+
+:::caution[cache() tembeldir, kısmidir ve asla hata vermez]
+`cache()` ve `persist()` yalnızca bir veri kümesini işaretler; bir aksiyon onu hesaplayana kadar hiçbir şey saklanmaz ve sığmayan partition'lar uyarı olmadan düşürülür ya da diske taşınır. Yaygın bir hata, bir veri kümesini önbelleğe alıp onu kalıcı hâle getirmek için `count()` çalıştırmak ve ardından onu, önbelleğe almadan önce uygulansa on kat küçültecek bir şekilde filtrelemektir. Bir diğeri, önceki iterasyonun versiyonunu unpersist etmeden bir döngü içinde önbelleğe almaktır; böylece her iterasyonun veri kümesi, en eskiler çıkarılıp yeniden hesaplanana kadar aynı depolama için yarışır.
+:::
+
+### Container Sınırını Aştığı İçin Öldürülen Executor'lar
+
+Tetikleyici: JVM heap sınırının yönetmediği kısım olan off-heap bellek `spark.executor.memoryOverhead`'i aşacak kadar büyür. Tipik kaynaklar; büyük batch'ler tutan PySpark worker process'leri, pandas UDF'leri için Arrow tamponları, büyük shuffle'lar sırasında Netty ağ tamponları ve native kütüphanelerdir. Belirtiler: executor'lar loglarında hiçbir `OutOfMemoryError` olmadan kaybolur, ardından fetch hataları ve aşama yeniden denemeleri gelir. Tespit: YARN'da driver logu, NodeManager'ın bellek sınırını adlandıran container-killed teşhisini taşır; Kubernetes'te pod'un son durumu 137 çıkış koduyla `OOMKilled`'dır; Executors sekmesi, ölümden önce heap baskısı olmayan ölü executor'ları ve artan başarısız görev sayılarını gösterir.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant NM as NodeManager
+  participant E3 as Executor 3
+  participant D as Driver (DAGScheduler)
+  participant E7 as Executor 7
+  Note over E3: Python workers and network buffers grow off-heap
+  NM->>E3: kill container: memory above limit
+  NM-->>D: container exit with memory-limit diagnostic
+  D->>D: remove E3, forget its cached blocks and map outputs
+  E7->>E3: fetch shuffle block for Stage 4
+  E7-->>D: FetchFailed: map output on E3 unreachable
+  rect rgb(255, 235, 235)
+  D->>D: abort Stage 4 attempt, resubmit lost Stage 3 tasks
+  D->>E7: rerun Stage 3 tasks for E3 partitions from lineage
+  Note over D,E7: cached partitions from E3 rebuilt on next access
+  end
+  D->>E7: resubmit Stage 4
+```
+
+*Bellek sınırını aştığı için cluster yöneticisi tarafından öldürülen bir executor'ın zaman çizelgesi. Process'in kaybı, önbellekteki partition'larını ve harici bir shuffle servisi yoksa shuffle çıktısını da beraberinde götürür.*
+
+Gölgeli bölge hatanın bedelidir ve büyüklüğü E3'ün ne tuttuğuna bağlıdır. E3, Stage 3'ün birçok map partition'ı için shuffle çıktısı yazmışsa hepsi yeniden hesaplanmalıdır (7. ve 8. adımlar) ve bunlar da E3'ün tuttuğu önbellek partition'larına bağlıysa, yeniden hesaplama kaynağa kadar daha da geriye yürür. Harici bir shuffle servisi, executor öldükten sonra düğümdeki map çıktılarını canlı tutar ve 5. ile 8. adımlar arasını başarılı bir çekmeye çevirir; ancak önbellekteki partition'ları korumaz ve düğümün kendisi kaybolursa yardımcı olmaz. Asıl tehlike tekrardır: off-heap büyüme iş yükünün bir özelliğiyse, yeniden gönderilen görevler belleği başka bir executor'da yeniden büyütür ve iş, `spark.stage.maxConsecutiveAttempts` onu iptal edene kadar bir öldürmeden diğerine geçer. Hafifletme; ek yükü artırmak, görev başına off-heap baskıyı azaltmak (daha küçük Arrow batch'leri, executor başına daha az eşzamanlı görev) ya da Python mantığını yerleşik fonksiyonlara taşımaktır.
+
+### Darboğaz ve Tekil Hata Noktası Olarak Driver
+
+Tetikleyici: sonuçların ya da metadata'nın driver'a, onun tutabileceğinden hızlı akması. Büyük bir veri kümesi üzerinde `collect()`, `toPandas()`, driver'ın önce kendi belleğinde kurması gereken bir tabloyu broadcast etmek ya da görev durumları ve map çıktı tabloları driver heap'ini dolduran yüz binlerce görevli bir iş. Belirtiler: driver'da `OutOfMemoryError`, serileştirilmiş sonuçların toplam boyutu `spark.driver.maxResultSize`'ı aştığı için iptal edilen bir iş ya da zamanlayıcı yavaşladıkça yanıt vermez hâle gelen bir UI. Tespit: driver metriklerinde GC süresi ve heap, `maxResultSize`'ı adlandıran iptal mesajı, UI'da aşama başına görev sayıları. Hafifletme: sonuçları toplamak yerine depolamaya yazın, daha büyük partition'larla ya da AQE birleştirmesiyle görev sayılarını azaltın ve driver'ı yalnızca sonuçlara göre değil, görev ve partition sayısına göre boyutlandırın. Kurtarmanın kısmi bir biçimi yoktur: driver öldüğünde uygulama, önbellekteki verisi ve shuffle metadata'sı gider. Bir cluster yöneticisi driver'ı yeniden başlatabilir (örneğin YARN uygulama denemeleriyle), ama yeniden başlatılan driver uygulamayı baştan başlatır; dolayısıyla işler çıktıları seviyesinde idempotent olmalı ve uzun pipeline'lar dayanıklı depolamaya checkpoint almalıdır.
+
+### Döngülerde Lineage ve Plan Büyümesi
+
+Tetikleyici: her iterasyonun veri kümesini öncekinden, kesme yapmadan türeten bir döngü; örneğin RDD'ler üzerindeki iteratif graf algoritmaları ya da `withColumn`'u yüzlerce kez çağıran veya sonuçları döngü iterasyonları boyunca union'layan DataFrame kodu. Belirtiler: her iterasyonun planlanması bir öncekinden uzun sürer, driver executor'lar boştayken analiz ve optimizasyonda zaman harcar ve çok uzun RDD lineage'ları, görevin closure'ı ya da bağımlılık grafı özyinelemeli olarak serileştirilirken `StackOverflowError` ile başarısız olur. Tespit: UI'da iş gönderimi ile ilk görev başlatma arasındaki boşluk, executor'lar boştayken driver CPU'su ve `toDebugString` derinliğinin ya da `EXPLAIN` çıktısının boyutunun iterasyon sayısıyla büyümesi. Hafifletme: bir `withColumn` zinciri yerine birçok kolonu tek bir `select` içinde kurun ve lineage'ı birkaç iterasyonda bir `checkpoint()` ya da `localCheckpoint()` ile kesin; bunların dayanıklılık dengesi [Checkpointing ve Hata Toleransı](/distributed-systems/tr/data-processing/batch-processing/checkpointing-fault-tolerance/) sayfasında incelenir.
+
+### Opak Fonksiyonlar ve Kaybolan Optimizasyon
+
+Tetikleyici: Python UDF'leri, tipli Dataset lambda'ları ya da bir DataFrame pipeline'ının ortasındaki RDD işlemleri olarak ifade edilen mantık. Belirtiler: filtrelerinin düşündürdüğünden çok daha fazla veri okuyan bir iş, yüksek Python worker CPU'su ve görev süresine hâkim olan serileştirme. Tespit: `EXPLAIN` içinde `BatchEvalPython` ya da `ArrowEvalPython` düğümleri, `PushedFilters` altında listelenmek yerine taramadan sonra uygulanan filtreler ve `*(n)` codegen işareti olmayan operatörler; görev metriklerinde, sorgunun ihtiyaç duyduğu kolonların boyutunun çok üzerinde girdi baytları. Hafifletme: yerleşik bir karşılığı olan UDF'leri yerleşik fonksiyonlarla değiştirin, bir UDF daha az satır ve kolon görsün diye filtreleri ve projeksiyonları ondan önce uygulayın, Python kaçınılmazsa Arrow tabanlı pandas UDF'leri kullanın ve tipli lambda'ları büyük taramaların sıcak yolundan uzak tutun. Yavaş operatörlerden değil birkaç yavaş görevden kaynaklanan uzun kuyruklu yavaşlık için [Yavaş Kalan Görevler](/distributed-systems/tr/data-processing/batch-processing/straggler-speculative-execution/) sayfasına bakın.
+
+| Hata | İlk belirti | Tespit sinyali | Hafifletme |
+|---|---|---|---|
+| Sessiz önbellek çıkarma | Geçiş süresi hiç düşmez | Storage sekmesinde önbellek oranı, önbellekli aşamalarda girdi baytları | `MEMORY_AND_DISK`, kolonlu önbellek, önbelleğe almadan önce küçültme |
+| Container bellek öldürmesi | Executor'lar OOM olmadan kaybolur | Container-killed teşhisi, `OOMKilled` 137 | Ek yükü artırma, görev başına off-heap'i azaltma |
+| Driver aşırı yükü | Driver OOM ya da `maxResultSize` iptali | Driver heap ve GC, görev sayıları | Depolamaya yazma, daha az ve daha büyük görev |
+| Lineage ya da plan büyümesi | Planlama süresi her iterasyonda artar | Gönderim ile ilk görev arasındaki boşluk, `StackOverflowError` | Tek `select`, periyodik checkpoint |
+| Opak fonksiyonlar | Fazla veri okunur, Python CPU'su yüksek | `BatchEvalPython`, eksik `PushedFilters` | Yerleşik fonksiyonlar, UDF'den önce filtreleme |
+
+## Spark Ne Zaman Doğru Motordur, Ne Zaman Değildir
+
+Bir hesaplamanın birkaç aşaması varsa ya da bir çalışma kümesini yeniden kullanıyorsa Spark'ı kullanın: çok adımlı ETL, büyük tablolar üzerinde join'ler ve agregasyonlar, çalışma kümesi cluster belleğine sığan iteratif algoritmalar ve tek bir düğümün tutamayacağı veri üzerinde etkileşimli keşif. Varsayılan olarak DataFrame ya da SQL API'ını kullanın, çünkü Spark'ın 2015'ten beri eklediği optimizasyonların neredeyse tamamı yalnızca motorun okuyabildiği planlara uygulanır. RDD'lere yalnızca DataFrame'lerin ifade edemediği şeyler için inin: aşağı akış operatörlerinin uyması gereken özel partitioner'lar, anlamlı bir şeması olmayan kayıtlar ve partition'lar üzerinde doğrudan kontrol gerektiren algoritmalar.
+
+İş yükü, bir Hadoop cluster'ında teslim tarihlerini zaten karşılayan, kararlı bir tek geçişli iş kümesiyse Hadoop MapReduce'u koruyun ya da ondan acele uzaklaşmayın: önbellek tek geçişte hiçbir şey kazandırmaz ve geçişin riski gerçektir. Veri tek bir makineye sığıyorsa tek makineyi tercih edin: 50 GB'lık bir veri kümesini iyi yazılmış bir program ya da tek bir büyük düğümdeki gömülü bir analitik veritabanı, aşama başına zamanlama ve shuffle için saniyeler harcayan bir cluster'dan daha hızlı işler. İş yükü, saniye seviyesinde gecikme hedefleri olan çok sayıda eşzamanlı kullanıcıdan gelen ad hoc SQL ise bir MPP (massively parallel processing, devasa paralel işleme) veri ambarını ya da bir lakehouse SQL motorunu tercih edin; Spark'ın uygulama başına driver'ları ve aşama aşama zamanlaması yüksek sorgu eşzamanlılığına pek uymaz. Düşük gecikmeli, olay olay işleme için Spark'ın batch motorunu kullanmayın: Spark'ın Structured Streaming'i aynı motor üzerinde mikro-batch'lerle çalışır; kayıt kayıt durumlu akış işleme ise [Apache Flink](/distributed-systems/tr/data-processing/stream-processing/apache-flink/)'in tasarım noktasıdır. İki girdi türü arasındaki ayrım [Sınırlı ve Sınırsız Veri](/distributed-systems/tr/data-processing/stream-processing/bounded-vs-unbounded/) sayfasında ortaya konur.
+
+Yeniden hesaplama pahalı ya da güvensiz olduğunda bellek içi önbelleği dayanıklı ara depolamanın yerine kullanmayın. Bir veri kümesini kurmak bir saatlik shuffle aldıysa, kaynakları değişebiliyorsa ya da yukarı akıştaki herhangi bir adım deterministik değilse onu güvenilir depolamaya yazın, çünkü lineage yalnızca iki öncülü altında bir kurtarma mekanizmasıdır. Spark üzerine kurulan makine öğrenmesi eğitim ve sunum pipeline'ları, yardımcı [AI Systems Architecture Handbook](https://gorkemsari.github.io/ai-systems-architecture/tr/) içinde ele alınır.
+
+## İleri Okuma
+
+- Matei Zaharia, Mosharaf Chowdhury, Michael J. Franklin, Scott Shenker, Ion Stoica, *Spark: Cluster Computing with Working Sets*, HotCloud, 2010.
+- Matei Zaharia, Mosharaf Chowdhury, Tathagata Das, Ankur Dave, Justin Ma, Murphy McCauley, Michael J. Franklin, Scott Shenker, Ion Stoica, *Resilient Distributed Datasets: A Fault-Tolerant Abstraction for In-Memory Cluster Computing*, NSDI, 2012.
+- Michael Armbrust, Reynold S. Xin, Cheng Lian, Yin Huai, Davies Liu, Joseph K. Bradley, Xiangrui Meng, Tomer Kaftan, Michael J. Franklin, Ali Ghodsi, Matei Zaharia, *Spark SQL: Relational Data Processing in Spark*, SIGMOD, 2015.
+- Thomas Neumann, *Efficiently Compiling Efficient Query Plans for Modern Hardware*, VLDB, 2011.
+- Apache Spark project, *Tuning Spark* and *RDD Programming Guide*, Apache Spark documentation, https://spark.apache.org/docs/latest/
