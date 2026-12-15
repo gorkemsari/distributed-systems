@@ -1,6 +1,307 @@
 ---
 title: Checkpointing ve Hata Toleransı
-description: ""
-sidebar:
-  order: 5
+description: Toplu işleme motorlarının checkpoint yazımını yeniden hesaplamaya karşı nasıl tarttığı, Spark'ın reliable ve local checkpoint'leri ve aralığın nasıl seçileceği.
+lastUpdated: 2026-12-15
 ---
+
+Bir toplu işleme (batch) motorunda checkpoint, ara bir veri kümesinin dayanıklı bir kopyasıdır ve kurtarmanın orijinal girdiden değil bu kopyadan başlamasını sağlar. Checkpoint yoksa kaybolan bir partition, hâlâ mevcut olan dayanıklı bir atadan yeniden kurulmak zorundadır: kaynak dosyalar, hayatta kalmış bir shuffle çıktısı ya da önbellekteki bir kopya. Kısa bir işte bu yeniden kurulum ucuzdur ve checkpoint almak israftır. Uzun ve iteratif bir işte ise en yakın dayanıklı ata saatlerce hesaplama geride kalmış olabilir ve çalışmanın sonlarında tek bir makinenin kaybı, çalışmanın kendisinden daha pahalıya mal olabilir.
+
+Asıl denge, sürekli ödemek ile hata anında ödemek arasındadır. Checkpoint, hata olsun olmasın her çalışmada veri kümesinin replike depolamaya tam bir yazımına mal olur; üstüne sonradan temizlenmesi gereken bir depolama yükü getirir. Yeniden hesaplama ise hata olana kadar hiçbir şeye mal olmaz, hata olduğunda da en yakın dayanıklı durumun ne kadar geride olduğuyla orantılı bir iş çıkarır. İkisi arasındaki doğru nokta ölçülebilir üç büyüklüğe bağlıdır: bir checkpoint'in maliyeti, tüm cluster genelinde hatalar arası ortalama süre ve tek bir hatanın motora yeniden yaptırdığı iş miktarı. Dengeyi bir yönde kaçırırsanız iş, zamanının üçte birini kimsenin okumadığı durumu yazmakla geçirir; diğer yönde kaçırırsanız iş hiç bitmez, çünkü her kurtarma iki hata arasındaki süreden uzun sürer.
+
+Toplu işlemede checkpointing, akış işlemedeki karşılığından belirleyici bir açıdan daha basittir. Bir batch aşaması, değişmeyen girdilerin deterministik bir fonksiyonudur; bu yüzden farklı anlarda yazılmış bir partition kümesi yine de birbiriyle tutarlıdır ve yolda (in-flight) olan mesajların koordineli bir anlık görüntüsüne ihtiyaç yoktur. Akış motorlarının böyle bir lüksü yoktur; onların tutarlı kesitleri [Dağıtık Anlık Görüntüler: Chandy-Lamport ve Tutarlı Kesitler](/distributed-systems/tr/foundations/time-and-ordering/distributed-snapshots/) sayfasının konusudur. Bu sayfa sınırlı (bounded) işler için kurtarma stratejilerini, Spark'ın reliable ve local checkpoint mekaniklerini, checkpoint aralığını seçmenin aritmetiğini ve checkpointing'in bizzat kendisinin getirdiği hataları ele alır. Her partition'ın nasıl türetildiğinin kaydı olan lineage, [Hadoop'tan Apache Spark'a](/distributed-systems/tr/data-processing/batch-processing/hadoop-to-spark/) sayfasında tanımlanır; burada yalnızca kullanılır.
+
+## Yeniden Başlat, Yeniden Hesapla, Geri Yükle: Kurtarma Yelpazesi
+
+Her batch motoru, bir worker öldüğünde aynı soruyu yanıtlar: kaybolan verinin hâlâ okunabilen en yakın kopyası nerededir ve o kopya ile hata noktası arasında ne kadar iş vardır? Yanıt, motoru dört konumlu bir yelpazenin bir yerine yerleştirir ve production motorlarının çoğu bu konumlardan birkaçını birleştirir.
+
+Bir uçta işin yeniden başlatılması vardır: hiçbir ara sonuç saklanmaz ve herhangi bir hata, işi girdisinden itibaren yeniden çalıştırır. Driver'ı ölen bir Spark uygulamasının başına gelen budur; çoğu massively parallel veritabanında bir node sorgunun ortasında çöktüğünde SQL sorgusunun başına gelen de budur. Hatasız durumda hiçbir maliyeti yoktur, hata anında ise her şeye mal olur; dolayısıyla yalnızca iş, hatalar arası süreye kıyasla kısa olduğunda kabul edilebilir.
+
+İkinci konum, materialize edilmiş ara sonuçlar üzerinde görevin yeniden yürütülmesidir; MapReduce stratejisi budur. Her map görevi çıktısını yerel diske, her iş de çıktısını replike dosya sistemine yazar; böylece bir hata en fazla çıktısı ölen makinede duran görevleri kaybettirir ve bir iş zinciri tamamlanmış bir işi asla yeniden çalıştırmaz. Hatasız durumdaki maliyet yüksektir, çünkü her aşama sınırı bir disk yazımı, her iş sınırı da üç kez replike edilen bir yazımdır; [MapReduce Paradigması](/distributed-systems/tr/data-processing/batch-processing/mapreduce/) sayfasının motorları ondan uzaklaştıran maliyet olarak tanımladığı da tam olarak budur.
+
+Üçüncü konum, Spark'ın varsayılanı olan lineage tabanlı yeniden hesaplamadır. Narrow aşamalar bellekte pipeline edilir ve shuffle dosyaları dışında hiçbir şey yazılmaz; bu dosyalar da executor'ların ya da harici bir shuffle servisinin yerel disklerinde yaşar. Kaybolan bir partition, lineage'ı boyunca hayatta kalan en yakın shuffle çıktısına, önbellekteki bloğa ya da kaynak dosyaya kadar geri yürünerek ve ileriye doğru yeniden hesaplanarak kurulur. Hatasız durumdaki maliyet, işin zaten ihtiyaç duyduğu shuffle dosyalarının ötesinde sıfıra yakındır; ancak kurtarma maliyeti, yeniden oynatılması gereken lineage'ın derinliğiyle birlikte büyür.
+
+En uçta açık bir checkpoint'ten geri yükleme vardır: motor seçilmiş bir veri kümesini replike depolamaya yazar ve onun nasıl hesaplandığını unutur. Kurtarma asla checkpoint'in gerisine gitmez; dolayısıyla maliyeti son checkpoint'ten bu yana yapılan işle sınırlıdır ve bedeli her checkpoint başına bir tam yazımdır.
+
+```mermaid
+flowchart TD
+    F["Partition P of stage k lost"] --> Q1{"Readable copy of P?"}
+    Q1 -->|"cached block on live executor"| C["Read cached copy"]
+    Q1 -->|"no"| Q2{"Parent shuffle output intact?"}
+    Q2 -->|"yes"| R1["Re-run one task of stage k"]
+    Q2 -->|"partly lost"| Q3{"Reliable checkpoint behind k?"}
+    Q3 -->|"yes, at stage j"| R2["Recompute lost tasks from j to k"]
+    Q3 -->|"no"| Q4{"Source data still the same?"}
+    Q4 -->|"yes"| R3["Recompute lost tasks from stage 1 to k"]
+    Q4 -->|"no"| X["Silent inconsistency or job failure"]
+```
+*Lineage tabanlı bir motorun kaybolan bir partition'ın en yakın dayanıklı atasını nasıl bulduğu. Ağaçta aşağı inilen her adım yeniden hesaplama ekler; reliable bir checkpoint kurtarmanın ne kadar aşağı inebileceğini sınırlar.*
+
+Soruların sırası maliyetin sırasıdır. Canlı bir executor'daki önbellek kopyası bir okumaya mal olur. Sağlam bir üst shuffle tek bir göreve mal olur. Bunun altındaki her şey bir aşama zincirine mal olur ve tehlikeli olan kısım da bu zincirdir: her iterasyonda bir shuffle bulunan iteratif bir işte, iterasyon `k - 1`'in reduce çıktısı biri onu önbelleğe almadıkça ya da checkpoint'lemedikçe hiçbir yerde saklanmaz, çünkü doğrudan iterasyon `k`'nın map tarafına pipeline edilmiştir. Dolayısıyla bir node'u kaybetmek, o node'un önceki tüm iterasyonların shuffle çıktısındaki payını kaybetmek demektir; iterasyon `k`'daki payını yeniden kurmak `k - 1`'deki payını yeniden kurmayı gerektirir, o da `k - 2`'yi ve bu böylece başa kadar gider. `N` node'luk bir cluster'da her seviye bir aşamanın yalnızca yaklaşık `1 / N`'ini yeniden hesaplar, ancak seviyeler birbiri ardına çalışır, çünkü her biri bir öncekine bağlıdır. En alttaki dal, kaynağın neden değişmez olması gerektiğinin nedenidir: lineage, kaynakta şu anda ne varsa ondan sadakatle yeniden hesaplar.
+
+### Motorun Zaten Tuttuğu Örtük Checkpoint'ler
+
+Spark'ta hiçbir checkpoint çağrısı olmadan da iki tür dayanıklı ara durum bulunur ve kurtarma ikisine de yaslanır. Birincisi shuffle dosyalarıdır. Uygulamanın ömrü boyunca kalırlar; ikinci bir aksiyon ilk aksiyonun ürettiği bir shuffle'ı yeniden kullandığında Spark arayüzünün aşamaları "skipped" olarak göstermesinin nedeni budur: motor tamamlanmış her shuffle'ı, onu tutan disk hayatta kaldığı sürece geçerli olan bir aşama sınırı checkpoint'i gibi ele alır. Harici bir shuffle servisiyle bir executor sürecini kaybetmek onun shuffle dosyalarını kaybettirmez; host'u kaybetmek kaybettirir. İkincisi, depolama seviyesi diski içeren persist edilmiş bir veri kümesidir; bellek baskısından sağ çıkar ama node kaybından çıkmaz. `MEMORY_AND_DISK_2` gibi replike bir seviye ise ağ üzerinden ikinci bir kopya pahasına tek bir node'un kaybından sağ çıkar.
+
+İkisi de dar anlamıyla checkpoint değildir, çünkü ikisi de lineage'ı kesmez. Shuffle dosyaları ya da önbellek blokları gittiğinde motor onların arkasındaki lineage'a geri düşer ve driver'ın tuttuğu plan her iterasyonla büyümeye devam eder. Hem node kaybından sağ çıkan hem de önceki lineage'ı anlamsız kılan tek mekanizma açık bir checkpoint'tir.
+
+### Bir Checkpoint Neyi Garanti Eder, Neyi Etmez
+
+Spark'ta reliable bir checkpoint üç şeyi garanti eder. Depolamanın kendisi sağlam kaldığı sürece, checkpoint'lenmiş veri kümesinin her partition'ı istenen sayıda executor kaybından sonra da replike depolamadan okunabilir. Aşağı akıştaki herhangi bir şeyin kurtarılması checkpoint'in yukarısındaki hiçbir şeyi yeniden hesaplamaz; bu da kurtarma derinliğini sınırlar. Ve checkpoint'ten sonraki her tüketici verinin aynı versiyonunu görür; bu, deterministik olmayan bir hesaplamayı o noktadan itibaren kararlı bir değere dönüştürür.
+
+Driver hatasından kurtarmayı garanti etmez. Okumaları checkpoint dosyalarına yönlendiren lineage işaretçisi driver'ın belleğinde yaşar ve checkpoint dizini her uygulama için yeni, rastgele bir alt dizindir; dolayısıyla yeniden başlatılan bir driver ne dosyaların varlığından haberdardır ne de onları yeniden bağlamak için public bir API'ye sahiptir. Çıktı yazımlarını tam olarak bir kez (exactly-once) yapmaz; bu, MapReduce sayfasında anlatılan çıktı commit protokolünün ve idempotent sink'lerin işidir. Ve checkpoint'lenen verinin, checkpoint'i tetikleyen aksiyonun kullandığı veriye eşit olduğunu garanti etmez; bu inceliği aşağıda ele alıyoruz.
+
+:::note["Checkpoint" denen beş ayrı şey]
+RDD ya da Dataset checkpoint'i tek bir Spark uygulaması içinde lineage'ı keser ve bu sayfanın konusudur. Structured Streaming `checkpointLocation`'ı, yeniden başlatılan bir sorgunun kaldığı yerden devam etmesini sağlayan offset ve commit log'larıyla operatör durumundan oluşan bir dizindir; senkron bir mikro-batch anlık görüntüsüdür ve [Dağıtık Anlık Görüntüler](/distributed-systems/tr/foundations/time-and-ordering/distributed-snapshots/) sayfasında incelenir. Flink checkpoint'i, bir akış veri akışının (dataflow) asenkron barrier anlık görüntüsüdür ve [Apache Flink](/distributed-systems/tr/data-processing/stream-processing/apache-flink/) sayfasında ele alınır. Bir veritabanı checkpoint'i, [write-ahead log](/distributed-systems/tr/data-management/storage-engines/write-ahead-log/)'un kısaltılabilmesi için kirli sayfaları diske boşaltır. Bir olay deposu (event store) anlık görüntüsü bir olay akışının yeniden oynatılmasını kısaltır ve [Anlık Görüntüler](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/snapshots/) sayfasında anlatılır. Ortak fikir yeniden oynatmayı sınırlamaktır; mekanizmalar ve hata modları ise farklıdır.
+:::
+
+## Spark Bir Checkpoint'i Nasıl Yazar ve Kullanır
+
+Spark, RDD'ler ve Dataset'ler üzerinde iki tür checkpoint sunar. Reliable checkpoint, partition'ları Hadoop uyumlu bir dosya sistemindeki bir dizine yazar ve yukarıdaki garantilerin anlattığı şey budur. Local checkpoint ise partition'ları executor'ların block manager'larında persist eder ve yine de lineage'ı keser; hata toleransını hız karşılığında takas eder. İkisi de driver üzerinde aynı yaşam döngüsünden geçer.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Unmarked
+    Unmarked --> Initialized: checkpoint() or localCheckpoint()
+    Initialized --> InProgress: first action on the RDD completes
+    InProgress --> Checkpointed: all partitions written, lineage dropped
+    InProgress --> InProgress: checkpoint job fails, action raises
+    Checkpointed --> ReadFromFiles: reliable, any later use
+    Checkpointed --> ReadFromBlocks: local, later use while executors live
+    ReadFromBlocks --> Unrecoverable: executor holding a block lost
+    Unrecoverable --> [*]: job fails, no lineage to fall back on
+```
+*Driver üzerinde tek bir RDD'nin checkpoint yaşam döngüsü. Initialized, InProgress ve Checkpointed, Spark'ın dahili CheckpointState değerlerine karşılık gelir; son üç durum, reliable ve local checkpoint'lerin lineage kesildikten sonra nasıl ayrıştığını gösterir.*
+
+İki geçiş özel dikkat ister. Initialized'dan InProgress'e geçiş `checkpoint()` çağrıldığında değil, RDD'yi kullanan ilk aksiyon bittikten sonra gerçekleşir; dolayısıyla işaretleme bir niyet beyanıdır ve o RDD üzerinde herhangi bir iş çalışmadan önce yapılmalıdır. Ve Unrecoverable durumundan yeniden hesaplamaya geri dönen bir geçiş yoktur: lineage bir kez atıldığında, verinin tek tanımı checkpoint'tir. Reliable bir checkpoint için bu, checkpoint dizinini girdi verisi kadar kritik hâle getirir. Local bir checkpoint için ise bir bloğu tutan tek bir executor'ın kaybı, işi `CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND` ile düşürür; bu hatanın mesajı ya executor'ın gittiğini ya da RDD'nin unpersist edildiğini açıkça söyler ve yerine `rdd.checkpoint()` kullanılmasını önerir. InProgress üzerindeki kendine dönen döngü implementasyonu yansıtır: yazma sırasındaki bir hata, onu tetikleyen aksiyondan fırlatılır ve RDD checkpoint'lenmiş olarak işaretlenmez.
+
+### Reliable Checkpoint Protokolü
+
+Reliable yol, onu tetikleyen aksiyonun hemen ardından çalışan ikinci bir iştir ve retry'lar ile spekülatif yürütme altında güvenli olmasını sağlayan partition başına bir yayımlama adımı içerir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User code
+    participant D as Driver
+    participant E as Executors
+    participant S as Replicated storage
+    U->>D: rdd.checkpoint(), then rdd.count()
+    D->>E: Job 1: tasks for count()
+    E-->>D: Partial counts
+    D-->>U: count() returns after checkpoint completes
+    Note over D: doCheckpoint() runs after job 1, before returning
+    D->>E: Job 2: write each partition
+    alt RDD persisted
+        E->>E: Read partition from block manager
+    else not persisted
+        E->>E: Recompute partition from lineage
+    end
+    E->>S: Write .part-i-attempt-a (temp file)
+    E->>S: Rename to part-i (first attempt wins)
+    E-->>D: Partition written
+    D->>S: Write partitioner file if RDD has one
+    D->>D: Verify partition count, drop parent references
+```
+*Reliable bir RDD checkpoint'i. Adım 4'teki dönüş okunabilirlik için erken çizilmiştir; pratikte `count()`, adım 5 ile 12 arası bitene kadar bloklanır.*
+
+Diyagram maliyet yapısını görünür kılar. Adım 5, aksiyon tamamlandıktan sonra zamanlanan ve RDD'nin partition'ları üzerinde koşan tam bir iştir; dolayısıyla checkpoint'lenen bir aksiyon en az bir iş fazlası zamanlama ve I/O maliyeti taşır. Maliyetin büyük kısmı adım 6 ve 7'deki dallanmada saklıdır: RDD persist edilmemişse Spark, yazabilmek için her partition'ı lineage'dan yeniden hesaplar; kaynak kodda tam da bu gereksiz hesaplama için SPARK-8582'ye işaret eden bir `TODO` bulunur. Dolayısıyla pahalı ve önbelleğe alınmamış bir RDD'nin checkpoint'i, o RDD'ye iki kez mal olur. Adım 8 ve 9 yayımlamayı gerçekler: her görev denemesi, deneme kimliğini taşıyan gizli bir geçici dosya yazar ve onu yerine rename eder. Nihai dosya zaten var olduğu için rename başarısız olursa, başka bir deneme önce bitirmiştir ve geç kalan deneme kendi geçici dosyasını siler. HDFS'te rename atomiktir; okuyucular asla yarı yazılmış bir partition görmez ve spekülatif kopyalar bitmiş bir partition'ın üzerine yazamaz. Rename'in kopyalama ve silme olarak gerçeklendiği object store'larda protokol yine partition başına tek bir dosya üretir, ancak her bayt iki kez yazılır.
+
+Adım 12'deki kesme korumalıdır. Spark, checkpoint dizini üzerinde yerine geçecek RDD'yi oluşturur, orijinalle aynı sayıda partition'a sahip olduğunu kontrol eder ve ancak ondan sonra orijinalin bağımlılıklarını kaldırıp üst RDD'lerin çöp toplanmasına izin verir. Kontrol başarısız olursa iş hata fırlatır ve orijinal lineage yerinde kalır.
+
+### Değişimin Neden Güvenli Olduğu
+
+Doğruluk argümanı üç parçadan oluşur. Birincisi, her an her partition en az bir yoldan kurtarılabilir. Adım 12'den önce orijinal lineage sağlamdır ve checkpoint dosyaları önemsizdir. Adım 12'den sonra her partition dosyası mevcuttur, çünkü değişim ancak tüm yazma görevleri başarılı olduktan ve partition sayısı eşleştikten sonra gerçekleşir. Bir partition'ın ikisinden de yoksun kaldığı bir pencere yoktur.
+
+İkincisi, okuyucular asla kısmi ya da çelişen dosyalar görmez. Önce geçici dosya, sonra rename şeklindeki yayımlama, her partition'a tam olarak bir görünür versiyon verir ve hangisi olacağına ilk başarılı rename karar verir. Bu, MapReduce reduce çıktısını güvenli kılan atomik rename argümanının partition başına uygulanmış hâlidir.
+
+Üçüncüsü, kesme sağlamdır çünkü checkpoint bir kaynağa dönüşür: aşağı akıştaki her şeyin deterministik bir fonksiyonu olduğu değişmez bir veri kümesine. Öncül lineage'ınkiyle aynıdır ve aynı biçimde çöker. Dosyalar kesmeden sonra bucket üzerindeki bir saklama politikası, bir temizlik betiği ya da geçici veri gibi görünen şeyi silen bir operatör yüzünden değişir ya da kaybolursa, motorun geri düşebileceği başka bir veri tanımı yoktur.
+
+Argüman, RDD'nin hangi değerlendirmesinin yazıldığı hakkında hiçbir şey söylemez. Deterministik bir RDD için bunun önemi yoktur, çünkü her değerlendirme aynı kayıtları verir. Deterministik olmayan bir RDD'de ise tetikleyici aksiyon bir değerlendirmeyi tüketmiş, checkpoint işi ise başka birini yazmış olabilir; çünkü yazma işi önbelleğe alınmamış partition'ları yeniden hesaplar ve retry edilen görevler farklı sonuçlar üretebilir. Spark API dokümantasyonu bunu doğrudan söyler: ilk aksiyondan sonra checkpoint'lenen veri, aksiyon sırasında kullanılan veriden farklı olabilir. Ancak bir kez yazıldıktan sonra sonraki her tüketici aynı dosyaları okur; dolayısıyla checkpoint bir determinizm bariyeri işlevi görür. Spark'ın zamanlayıcısı bunu tanır: reliable olarak checkpoint'lenmiş bir RDD, nasıl hesaplanmış olursa olsun çıktısını determinate olarak bildirir; bu da Hadoop'tan Spark'a sayfasında anlatılan indeterminate aşama işleyişinin onun yukarısındaki işleri yeniden çalıştırmasını durdurur.
+
+:::danger[Deterministik olmayan verinin lazy checkpoint'i zaten kullanılmış olandan ayrışır]
+Bir RDD rastgele örnekleme, round-robin repartition, o anki zaman ya da harici bir çağrı içeriyorsa ve önce persist edilmeden lazy biçimde checkpoint'lenirse, tetikleyici aksiyonun sonucu ile checkpoint'lenen veri farklı değerlendirmelerden gelir. Aksiyonun sonucunu bir tabloya yazan ve daha sonra checkpoint'i başka bir tabloya okuyan bir pipeline, aynı veri kümesinin kayıt kayıt birbirini tutmayan iki versiyonunu join edebilir ve hiçbir hata fırlatılmaz. RDD'yi işaretlemeden önce persist edin ya da varsayılanı `eager = true` olan `Dataset.checkpoint()`'i kullanın; bu, başka herhangi bir tüketici veriyi görmeden checkpoint'i tek bir değerlendirme olarak materialize eder.
+:::
+
+### Local Checkpoint'ler ve Dataset Checkpoint'leri
+
+Local checkpoint replike yazımı atlar. RDD'yi diski içermeye zorlanmış bir depolama seviyesiyle persist eder (varsayılan `MEMORY_AND_DISK`, ya da mevcut seviyeye disk eklenmiş hâli), böylece bloklar bellekten atılmaya karşı dayanır; ardından lineage'ı tıpkı reliable bir checkpoint gibi keser. Zamanlamayı ve plan analizini ucuz tutmak için birkaç iterasyonda bir lineage kesmesi gereken ve bir executor'ın kaybının bedeli olarak işin düşmesini kabul eden iş yükleri için tasarlanmıştır; Spark kaynak kodu, amaçlanan kullanım olarak GraphX tarzı iteratif graf işlemeyi anar. Spark kaynak kodu dynamic allocation ile uyumsuzluğu da açıkça belirtir: boştaki bir executor'ı kaldırmak onun önbellek bloklarını da kaldırır; local bir checkpoint için bu, tek kopyanın kaldırılması demektir. Spark, `spark.dynamicAllocation.cachedExecutorIdleTimeout` yapılandırılmışken local checkpointing dynamic allocation altında çalıştığında bir uyarı log'lar ve bu süreyi RDD'nin kullanılacağı süreden uzun tutmayı önerir.
+
+Dataset ve DataFrame'lerde `checkpoint()` ve `localCheckpoint()` varsayılan olarak eager'dır: veriyi materialize etmek için hemen bir iş çalıştırırlar, mantıksal planı checkpoint'lenmiş verinin bir taramasından ibaret olan yeni bir Dataset döndürürler ve böylece RDD lineage'ının yanında mantıksal planı da keserler. DataFrame kullanıcıları için asıl motivasyon çoğu zaman plan kesmedir; bir DataFrame'i sürekli bir öncekinden türeten iteratif bir döngü, Catalyst'in her aksiyonda yeniden analiz etmesi gereken bir plan büyütür; bu hata modu Hadoop'tan Spark'a sayfasında anlatılır. Döndürülen Dataset orijinalin yerine kullanılmalıdır; orijinal tam planını korur.
+
+## Checkpoint Aralığının Seçimi
+
+Her iterasyonda bir checkpoint, çalışmanın büyük kısmını yazmaya harcar; hiç checkpoint olmaması ise kurtarma maliyetini sınırsız bırakır. Aralık sorusunun klasik yanıtı, uzun simülasyonların tüm bellek durumlarını checkpoint'lediği ve herhangi bir hatadan sonra son checkpoint'ten yeniden başladığı yüksek başarımlı hesaplamadan (HPC) gelir.
+
+### Young Formülü ve Varsayımları
+
+`C` bir checkpoint'i yazma süresi, `M` de tüm sistemin hatalar arası ortalama süresi olsun ve hataların bir Poisson süreci olarak geldiğini, yani her hatanın bir aralık içinde rastgele, düzgün dağılmış bir noktaya düştüğünü varsayalım. Her `T` saniyelik işte bir checkpoint alınırsa, iş birimi başına ek yükün iki terimi olur. Checkpoint almak `C / T`'ye mal olur. Hatalar `1 / M` hızıyla gelir ve her biri ortalama yarım aralıklık işi, `T / 2`'yi çöpe atar. Faydalı işin saniyesi başına beklenen kayıp yaklaşık `C / T + T / (2M)`'dir. Türevini sıfıra eşitlemek John Young'ın 1974 sonucunu verir: `T_opt = sqrt(2 * C * M)`; bu noktada iki terim eşittir.
+
+Bu formülün üç özelliği batch motorlarına taşınır. Optimum her iki girdinin de karekökü ile büyür; dolayısıyla dört kat pahalılaşan bir checkpoint yalnızca iki kat seyrek alınmalıdır. Optimumdaki toplam kayıp `sqrt(2 * C / M)`'dir ve checkpoint'ler hatalar arası süreye göre pahalılaştıkça hızla büyür. Ve bağımsız hatalar için sistem MTBF'i (mean time between failures, hatalar arası ortalama süre) node başına MTBF'in node sayısına bölümüdür; her biri ortalama 200 saatte bir çöken 200 node'luk bir cluster saatte bir kez çöker. John Daly'nin 2006 iyileştirmesi, `C` artık `M`'ye göre küçük olmadığında önem kazanan yüksek mertebe terimleri ve yeniden başlatma süresini ekler; tipik batch cluster'ları için birinci mertebe formül büyüklük mertebesini belirlemeye yeter.
+
+Lineage tabanlı bir motorda bozulan varsayım yeniden iş (rework) terimidir. Tüm durumu yeniden başlatan bir sistem son checkpoint'ten bu yana her şeyi kaybeder. 200 node'dan birini kaybeden bir Spark işi ise her aşamanın yalnızca o node'a düşen payını kaybeder, ama bu payları seviye seviye yeniden kurmak zorundadır. `L`, zamanlama ve hata tespiti dahil bir seviyenin kayıp görevlerini yeniden hesaplama süresi olsun ve iş, süresi `T_i` olan her `c` iterasyonda bir checkpoint alsın; birim zaman başına kayıp `C / (c * T_i) + c * L / (2M)` olur. `c` üzerinden minimize etmek `c_opt = sqrt(2 * C * M / (T_i * L))` verir. `L = T_i` olduğunda, yani her seviye baştan tümüyle yeniden çalıştığında, bu Young formülüne indirgenir; her seviyenin yalnızca ince bir dilimi kaybolduğu için `L`, `T_i`'den çok küçük olduğunda checkpoint'ler çok daha seyrek alınabilir.
+
+### Uygulamalı Örnek: Spot Kapasitede 120 İterasyonluk Bir Graf İşi
+
+Örnek olarak, 200 node üzerinde her biri bir shuffle içeren 120 iterasyon koşan, iterasyon başına `T_i = 90` saniye süren ve toplamda üç saatlik hatasız iş yapan iteratif bir sıralama (ranking) işi varsayalım. Node'lar, node başına ortalama kesintiye kadar geçen sürenin 200 saat olduğu varsayılan spot kapasitedir; dolayısıyla cluster genelinde `M = 200 sa / 200 = 1 sa = 3.600` saniyedir. Bu bölümdeki tüm sayılar örnek amaçlıdır.
+
+Checkpoint'lenen veri kümesi 1,2 TB, yani node başına 6 GB'tır. Bunu üç replikayla HDFS'e yazmak, her node'un 6 GB'ı yerelde yazması, 12 GB'ı diğer iki node'a göndermesi ve başkalarından 12 GB alması demektir; node başına 18 GB disk yazımı. Node başına varsayılan 400 MB/s'lik sürekli yazma bant genişliğiyle bu 45 saniyedir; iş zamanlaması ve rename adımıyla birlikte `C = 60` saniye varsayalım ve veri kümesinin persist edildiğini, böylece yazma işinin onu yeniden hesaplamak yerine bellekten okuduğunu kabul edelim. Bir node kaybolduğunda bir seviyeyi kurtarmak, fetch hatasını tespit etmek, o seviyenin eksik map görevlerini zamanlamak ve bunların bir dalgasını çalıştırmak demektir; seviye başına `L = 30` saniye varsayalım.
+
+Checkpoint olmadan, iterasyon `k`'daki bir hata yaklaşık `k` ardışık kurtarma seviyesine yol açar. Hatalar çalışma boyunca düzgün dağılır; ortalama derinlik 60 seviye, yani hata başına `60 * 30 = 1.800` saniyelik kurtarmadır. Üç saatte yaklaşık üç hata beklenir; bu, bu ek süre içinde düşen ek hataları saymadan önce yaklaşık 90 dakika, yani %50 ek yük demektir. En kötüsü geç gelen hatalardır: iterasyon 110'daki bir hata tek başına 55 dakikaya mal olur.
+
+Checkpoint ile `c_opt = sqrt(2 * 60 * 3.600 / (90 * 30)) = sqrt(160)`, yaklaşık 12,6'dır; yani her 12 iterasyonda bir checkpoint. On checkpoint 600 saniyeye mal olur. Her hata artık en fazla 12, ortalama 6 seviye, yani 180 saniye yeniden hesaplar ve üç hata 540 saniyeye mal olur. Toplam ek yük yaklaşık 1.140 saniye, 19 dakikadır; üç saatlik çalışmanın kabaca %10,6'sı, checkpoint'siz durumdaki kabaca %50'ye karşı.
+
+```mermaid
+xychart-beta
+    title "Expected overhead vs. checkpoint spacing (illustrative model)"
+    x-axis "Checkpoint every c iterations" [1, 2, 4, 8, 12, 16, 24, 40, 60, 120]
+    y-axis "Expected overhead, percent of run" 0 --> 70
+    line [67.1, 34.2, 18.3, 11.7, 10.6, 10.8, 12.8, 18.3, 26.1, 50.6]
+```
+*`C = 60 s`, `T_i = 90 s`, `L = 30 s`, `M = 3.600 s` ile `100 * (C / (c * T_i) + c * L / (2M))` modelinden ek yük. Sağ uç, çalışma başına tek checkpoint, checkpoint'siz duruma yaklaşır.*
+
+Eğri solda dik, optimum civarında düz ve sağda doğrusal olarak yükselir. Her iterasyonda checkpoint almak çalışmanın %67'sini yazmaya harcar. Her 8 ile her 16 iterasyon arasındaki herhangi bir aralık minimumun yaklaşık bir puan yakınında kalır; dolayısıyla girdilerin kaba bir tahmini yeterlidir. Checkpoint'leri on kat fazla aralıklı, her 120 iterasyonda bir almak optimumun beş katına mal olur. Bu asimetrinin pratik bir sonucu vardır: emin olmadığınızda çok seyrek yerine biraz fazla sık tarafında hata yapın, çünkü eğrinin sağ tarafı ortalamanın gizlediği bir kuyruk riski de taşır. Bir kurtarma, bir sonraki hataya kadar beklenen süreden uzun sürerse hatalar kurtarma sırasında düşmeye başlar ve iş hiç bitemeyebilir.
+
+:::tip[L ve C'yi elinizdeki cluster üzerinde ölçün]
+`C`, checkpoint işinin süresidir ve Spark arayüzünde, onu tetikleyen aksiyonun hemen ardından gelen ayrı bir iş olarak görünür. `L`'yi görmek daha zordur: bir test çalışmasında işin sonlarına doğru bir executor host'unu öldürün ve ortaya çıkan yeniden gönderilmiş aşama zincirinin süresini ölçün; bunlar her biri yalnızca birkaç görev içeren tekrarlanan aşama kimlikleri olarak görünür. `L`'si görev süresinden çok fetch hatası tespitinin hâkim olduğu bir cluster, daha sık checkpoint'ten çok daha hızlı tespit ayarlarından fayda görür.
+:::
+
+## Kurtarma Stratejileri ve Motorlar Arasındaki Dengeler
+
+Stratejiler, herhangi bir hatadan önce neye mal oldukları, bir hatanın hangi kapsamı etkilediği ve hangi hatalardan sağ çıktıkları bakımından farklılaşır. Tablo, bunları uzun ve çok aşamalı bir iş için karşılaştırır.
+
+| Strateji | Hatasız durumdaki maliyet | Node kaybından sonra kurtarma kapsamı | Neden sağ çıkar | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| İşin yeniden başlatılması | Yok | Tüm iş | Hiçbir ara sonuç | Cluster MTBF'inden çok kısa işler; etkileşimli motorlardaki sorgular |
+| Her aşamayı materialize etmek (MapReduce) | Aşama başına disk yazımı, iş başına replike yazım | Mevcut aşamanın kayıp görevleri | Node kaybı, kurtarma destekleniyorsa koordinatörün yeniden başlaması | I/O'nun yeniden işe göre ucuz olduğu, güvenilmez donanım üzerindeki çok büyük tek geçişli işler |
+| Lineage artı shuffle dosyaları (Spark varsayılanı) | Yalnızca shuffle dosyaları | Kayıp görevler, kaybolan tüm seviyeler boyunca özyinelemeli | Executor kaybı (harici shuffle servisiyle); node kaybı yeniden hesaplamayla | Orta derinlikteki işler; SQL ve ETL iş yüklerinin çoğu |
+| Replike persist (`_2` seviyeleri) | Ağ üzerinden ikinci bir bellek ya da disk kopyası | Bir replika hayatta oldukça yok | Tek node kaybı | Tek uygulama içinde çok kez yeniden kullanılan veri kümeleri |
+| Local checkpoint | Disk destekli persist | Bir blok kaybolursa iş düşer | Yalnızca bellek baskısı | Dynamic allocation olmayan kararlı cluster'larda iteratif algoritmalarda lineage kesmek |
+| Reliable checkpoint | Checkpoint başına tam replike yazım | Son checkpoint'ten bu yanaki kayıp görevler | Herhangi bir executor ya da node kaybı | Derin lineage, iteratif işler, güvenilmez ya da kesilebilir (preemptible) kapasite |
+| Pipeline düzeyinde materialization | Adım başına tam tablo yazımı ve bir manifest | Son tamamlanan adımdan sonraki adımlar | Driver kaybı, uygulamanın yeniden başlaması, yeniden deploy | Driver hatasının ya da yeniden deploy'ların ilerlemeyi kaybettirmemesi gereken çok saatlik pipeline'lar |
+
+Son satır, motorun tek başına sağlayamadığı stratejidir. RDD checkpoint'leri driver'dan sağ çıkmadığı için, driver kaybından sağ çıkması gereken bir pipeline her büyük ara sonucu deterministik bir yoldaki bir tablo ya da dosya kümesi olarak yazar, tamamlanmayı bir manifest'e ya da orkestratörün görev durumuna kaydeder ve yeniden başladığında çıktısı zaten kaydedilmiş adımları atlar. Bu desen, her adımın çıktısı düzeyinde idempotent olmasına dayanır; bu özellik [Idempotency](/distributed-systems/tr/communication/api-gateway/idempotency/) sayfasında tartışılır: bir adımı yeniden çalıştırmak çıktısını değiştirmeli, asla ikinci bir kopya eklememelidir.
+
+Hadoop MapReduce ve Flink'in batch modu aynı yelpazenin farklı noktalarında durur. YARN tarafından yeniden başlatılan bir MapReduce ApplicationMaster'ı, çıktı committer'ı görev kurtarmayı desteklediği sürece, tamamlanmış görevleri yeniden çalıştırmak yerine önceki denemenin iş geçmişinden (job history) kurtarabilir; bunu varsayılanı true olan `yarn.app.mapreduce.am.job.recovery.enable` kontrol eder. Batch modundaki Flink, sonuçları TaskManager'larda tutulan blocking veri değişimleri kullanır ve region failover stratejisi yalnızca başarısız görevi içeren pipelined region'ı yeniden başlatır; buna sonucu artık mevcut olmayan üretici region'lar ve yeniden başlatılan bir region'ın tüm tüketici region'ları eklenir. Son kuralın var olma nedeni, deterministik olmayan işleme ya da partition'lamanın aksi hâlde uyuşmayan partition'lar üretebilmesidir. Yakın tarihli Flink sürümleri, JobMaster failover'ı sonrasında batch ilerlemesinin kurtarılmasını da ekler (`execution.batch.job-recovery.enabled`, varsayılan olarak kapalı ve adaptive batch scheduler ile sınırlı); bu özellik zamanlayıcı olaylarını harici depolamaya kaydeder ve tutulan ara sonuçları yeniden bağlar. Spark batch'te driver için bunun bir karşılığı yoktur.
+
+### Checkpoint Davranışını Belirleyen Spark Ayarları
+
+Aşağıdaki parametreler checkpoint'lerin nereye gideceğini, neye mal olacağını ve ne kadar yaşayacağını kontrol eder. Varsayılanlar güncel Spark kaynak kodundandır.
+
+| Ayar ya da çağrı | Varsayılan | Etki | Öneri |
+|---|---|---|---|
+| `SparkContext.setCheckpointDir` ya da `spark.checkpoint.dir` (Spark 4.0+) | Ayarlı değil | Reliable checkpoint'ler için zorunlu; Spark her uygulama için rastgele bir UUID alt dizini ekler | Replike bir dosya sistemi yolu kullanın; local modda değilken yol yerelse Spark uyarı verir |
+| `spark.checkpoint.compress` | `true` | Checkpoint dosyalarını yapılandırılmış codec ile sıkıştırır | Açık bırakın; checkpoint'ler yazma ağırlıklıdır ve CPU nadiren sınırdır |
+| `spark.cleaner.referenceTracking.cleanCheckpoints` | `false` | True olduğunda, RDD referansı çöp toplandığında checkpoint dosyalarını siler | Uzun ömürlü uygulamalarda açın ya da iş sonunda UUID dizinini silin |
+| `checkpoint()`'ten önce `persist()` | Yapılmaz | Bu olmadan checkpoint işi RDD'yi yeniden hesaplar | Pahalı bir RDD'yi işaretlemeden önce her zaman persist edin |
+| `Dataset.checkpoint(eager)` | `eager = true` | Hemen materialize eder ve mantıksal planı keser | Veri deterministik değilse ya da ek iş sorun değilse eager bırakın |
+| `spark.dynamicAllocation.cachedExecutorIdleTimeout` | Sonsuz | Önbellek bloğu tutan executor'lar boşta kaldıkları için kaldırılmaz | Local checkpoint'ler kullanılırken asla düşürmeyin |
+
+UUID alt dizini iki operasyonel sürprizi birden açıklar. Önceki bir çalışmanın checkpoint verisi bir sonraki çalışma için görünmezdir, dolayısıyla retry edilen bir uygulama sıfırdan hesaplar; ve her çalışmanın dosyaları bir şey onları silene kadar kalır, çünkü temizleyici varsayılan olarak kapalıdır. UUID dizini içinde checkpoint'lenen RDD'nin dizini `rdd-` ve ardından RDD kimliği olarak adlandırılır; partition dosyaları ise partition indeksine göre adlandırılır.
+
+İteratif bir RDD işinde checkpointing'in olağan biçimi, her `c` iterasyonda persist, işaretleme ve bir aksiyonu birleştirir ve yenisi yerine oturduğunda önceki checkpoint'in önbellekteki kopyasını serbest bırakır.
+
+```python
+sc.setCheckpointDir("hdfs:///checkpoints/ranking")  # replicated FS; a local path breaks in cluster mode
+EVERY = 12            # from the interval model, not a universal constant
+ranks, last_cp = initial_ranks, None
+
+for i in range(1, ITERATIONS + 1):
+    contribs = links.join(ranks).flatMap(spread)       # one shuffle per iteration
+    ranks = contribs.reduceByKey(add).mapValues(damp)
+    if i % EVERY == 0:
+        ranks.persist(StorageLevel.MEMORY_AND_DISK)    # else the checkpoint job recomputes it
+        ranks.checkpoint()                             # must be marked before its first action
+        ranks.count()                                  # action, then the checkpoint job runs
+        if last_cp is not None:
+            last_cp.unpersist()                        # earlier lineage no longer needed
+        last_cp = ranks
+```
+
+`count()` sonucu için orada değildir. Checkpoint'i bilinen bir iterasyonda zorlar, böylece plan ve lineage orada büyümeyi bırakır; o olmadan checkpoint, RDD'ye bir sonraki dokunan aksiyonda, belki de birçok iterasyon sonra gerçekleşirdi.
+
+:::caution[Uygun olan veri kümesini değil, kurtarmanın ihtiyaç duyduğunu checkpoint'leyin]
+İterasyon başına bir yakınsama metriği gibi küçük, türetilmiş bir veri kümesini checkpoint'lemek önemli hiçbir şeyi kesmez, çünkü bir sonraki iterasyonu besleyen büyük veri kümesi hâlâ tam lineage'ı taşır. Checkpoint, bir sonraki iterasyonun okuduğu veri kümesinde olmalıdır; iteratif algoritmalarda bu, iterasyonlar arasında taşınan durumdur ve genellikle döngüdeki en büyük veri kümesidir.
+:::
+
+## Checkpointing ve Yeniden Hesaplamanın Hata Modları
+
+Checkpointing bir hata modunu ortadan kaldırır ve kendine ait birkaçını getirir. Çoğu hata olarak değil yavaşlık olarak görünür; hata olarak görünenler ise uzun işlerin sonlarına doğru, en pahalı oldukları anda ortaya çıkma eğilimindedir.
+
+### Hataları Geride Bırakan Kurtarma Çağlayanları
+
+Tetikleyici: reliable checkpoint'i olmayan derin, iteratif bir iş, hata oranı işin uzunluğuna göre yüksek olan kapasitede, tipik olarak spot ya da kesilebilir (preemptible) instance'larda çalışır. Belirtiler: bir node kaybından sonra işin ilerleme sayacı durur ve aşama listesi, her biri bir avuç görev çalıştıran yeniden gönderilmiş aşamalarla dolar; bunlar onlarca dakika boyunca birbiri ardına koşar. Bu kurtarma sırasında ikinci bir kayıp düşerse kurtarma daha büyük bir derinlikte yeniden başlar.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver (DAG scheduler)
+    participant N as Node 17 (spot)
+    participant E as Other executors
+    participant S as Checkpoint storage
+    Note over D,E: Iteration 95 running, no reliable checkpoint
+    N--xD: Spot interruption, node lost
+    E->>D: FetchFailed for map outputs on node 17
+    D->>D: Unregister node 17 outputs for all earlier shuffles
+    rect rgb(70, 40, 40)
+    loop Levels 1 to 95, one after another
+        D->>E: Re-run lost map tasks of level j
+        E-->>D: Level j outputs restored
+    end
+    Note over D,E: About 95 levels of 30 s each, roughly 48 minutes
+    end
+    Note over D,S: Same failure with a checkpoint at iteration 84
+    D->>S: Read checkpointed partitions of iteration 84
+    D->>E: Re-run lost tasks of levels 85 to 95 only
+    E-->>D: Recovered in about 6 minutes
+```
+*Uygulamalı örnekteki iterasyon 95'te bir node kaybının, iterasyon 84'te reliable bir checkpoint olan ve olmayan durumlar için örnek zaman çizelgesi. Süreler, örnekteki kurtarma seviyesi başına 30 saniye varsayımını kullanır.*
+
+Çağlayanın nedeni adım 3'tür: node, işin o ana kadar çalıştırdığı her shuffle için map çıktısı tutuyordu ve bunların hepsinin kaydı bir anda silinir. Adım 4 ve 5 üzerindeki döngü ardışık çalışır, çünkü seviye `j`, seviye `j - 1`'e ihtiyaç duyar. Bir saatlik cluster MTBF'i ile 48 dakikalık bir kurtarma sırasında başka bir kesintinin düşme olasılığı ciddi ölçüdedir ve düştüğünde ikinci kayıp derinliği yeniden mevcut iterasyonun yakınına çeker. Adım 6 ile 8 sınırlı versiyonu gösterir. Tespit: Spark arayüzünde az görevli tekrarlanan aşama kimlikleri, tek bir host'ta kümelenen `FetchFailed` görev hata nedenleri ve bir kayıptan sonra iterasyon başına duvar saati ilerlemesinin çökmesi. Azaltma: aralık modeline göre yerleştirilmiş reliable checkpoint'ler, blokları kesinti bildirimi penceresi içinde taşıyan zarif devre dışı bırakma (graceful decommissioning) ve yalnızca executor kaybının çıktıların kaydını sildirmemesi için harici ya da uzak bir shuffle servisi. Zaten çağlayanın içindeki bir çalışma için kurtarma çoğu zaman checkpointing açık olarak yeniden başlatmaktır, çünkü her yeni kayıp çağlayanı uzatır. Kendi kurtarma süresiyle beslenen tekrarlanan hata, [Retry Fırtınaları ve Metastabil Hatalar](/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasında anlatılan dinamiğin bir biçimidir.
+
+### Persist Edilmemiş Checkpoint'lerden Çift Hesaplama
+
+Tetikleyici: hiç persist edilmemiş bir RDD üzerinde `checkpoint()` ya da hesaplaması pahalı veri üzerinde bir DataFrame `checkpoint(eager = false)`. Belirtiler: checkpoint'lenen her aksiyon beklenenin kabaca iki katı sürer ve arayüz, ilkinin hemen ardından aynı aşamaları içeren ikinci bir iş gösterir. Tespit: aksiyon işinin ve checkpoint işinin aşama listesini karşılaştırın; ikisinde de görev süresi sıfırdan büyük olan aynı aşamalar yeniden hesaplamayı doğrular. Azaltma: işaretlemeden önce persist edin ve belleği sabit tutmak için ardından önceki checkpoint'in önbellek kopyasını unpersist edin. Yukarıdaki danger kutusu, veri deterministik olmadığında aynı tetikleyicinin doğruluk tarafını ele alır.
+
+### Kaybolan Local Checkpoint Blokları
+
+Tetikleyici: local olarak checkpoint'lenmiş bir bloğu tutan executor bir çökme, node hatası, kesinti ya da dynamic allocation'ın ölçeği küçültmesi nedeniyle kaybolur. Belirtiler: iş yeniden hesaplamak yerine doğrudan, blok kimliğini adlandıran `CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND` ile düşer. Tespit: driver log'undaki bu hata sınıfı ve onunla ilişkili executor kaldırma olayları. Azaltma: executor'ların gelip gittiği her cluster'da reliable checkpoint kullanın, `cachedExecutorIdleTimeout`'u varsayılanında tutun ve local checkpointing'i yalnızca kararlı cluster'lar için bir performans aracı olarak ele alın. Kurtarma işin yeniden çalıştırılmasıdır, çünkü kaybolan bloğun arkasındaki lineage artık yoktur.
+
+### Yanlış Depolamadaki Checkpoint Dizini
+
+Tetikleyici: cluster üzerinde çalışırken yerel bir yola ayarlanmış checkpoint dizini ya da dayanıklılığı zayıf veya yaşam döngüsü kuralları agresif bir depolama. Belirtiler: yerel bir yolda Spark, checkpoint dizininin yerel dosya sisteminde olmaması gerektiğini log'lar, her executor partition dosyalarını kendi diskine yazar ve diğer executor'ların ya da driver'ın sonraki okumaları başarısız olur. Yaşam döngüsü politikası geçici bir önek altındaki nesneleri süresi dolunca silen bir object store bucket'ında ise uzun bir iş, altından silinmiş bir checkpoint'i okuduğunda saatler sonra düşer. Tespit: başlangıçtaki uyarı, checkpoint dizinindeki `rdd-` yollarını adlandıran dosya bulunamadı hataları ve iş hatalarıyla ilişkili object store silme olayları. Azaltma: replike bir dosya sistemi yolu ya da saklama süresi en uzun işi aşan bir object store yolu; yaşam döngüsü kurallarını UUID dizinlerine ancak sahibi olan uygulama bittikten sonra uygulayın.
+
+### Checkpoint Depolama Sızıntıları
+
+Tetikleyici: varsayılan olan, referans takibine dayalı temizliğin kapalı olması ve sık checkpoint alan ya da sık çalışan uygulamalar. Belirtiler: checkpoint kökü her uygulama çalışması için bir UUID diziniyle büyür, depolama kotasını tüketir ve HDFS'te her partition dosyası için name node nesnesi ekler. Tespit: checkpoint kökünün zaman içindeki boyutu ve dosya sayısı ile en eski UUID dizininin yaşı. Azaltma: uzun ömürlü uygulamalarda `spark.cleaner.referenceTracking.cleanCheckpoints`'i açın, uygulamanın checkpoint dizinini bir finally bloğunda ya da orkestratörün temizlik adımında silin ve partition'ları checkpoint'ler on binlerce küçük dosya üretmeyecek biçimde boyutlandırın.
+
+### Checkpoint'lere Rağmen Driver Kaybı
+
+Tetikleyici: checkpoint'leri özenle alan bir işin saatlerce ilerlemesinden sonra driver bir out-of-memory hatası, node kaybı ya da yeniden deploy nedeniyle ölür. Belirtiler: cluster yöneticisi uygulamayı yeniden başlatır ve uygulama, diskte hâlâ duran checkpoint dosyalarını yok sayarak baştan başlar. Tespit: cluster yöneticisinde ilk aşamaları işin ilk aşamaları olan ikinci bir uygulama denemesi. Azaltma: dengeler bölümünde anlatılan manifest'li pipeline düzeyinde materialization ve görev ve metadata yüküne göre boyutlandırılmış bir driver. Bu hata, Spark checkpoint'lerinin en yaygın yanlış anlaşılmasıdır: executor kaybına karşı korurlar, driver kaybına karşı değil.
+
+| Hata | Belirti | Tespit sinyali | Azaltma |
+|---|---|---|---|
+| Kurtarma çağlayanı | Node kaybından sonra uzun, yeniden gönderilmiş küçük aşama zincirleri | Tekrarlanan aşama kimlikleri, tek host'ta `FetchFailed` | Modellenen aralıkta reliable checkpoint, decommissioning, harici shuffle |
+| Çift hesaplama | Checkpoint'lenen aksiyonlar yaklaşık iki kat sürer | Aksiyon ve checkpoint işlerinde aynı aşamalar | İşaretlemeden önce persist |
+| Kaybolan local checkpoint | İş yeniden hesaplamak yerine düşer | Executor kaldırma ile birlikte `CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND` | Reliable checkpoint, boştaki executor'ların kaldırılmaması |
+| Yanlış depolama | İşin saatler sonrasında okuma hataları | Yerel yol uyarısı, eksik `rdd-` dosyaları | Replike yol, iş bitiminden sonra yaşam döngüsü kuralları |
+| Depolama sızıntısı | Büyüyen checkpoint kökü, name node baskısı | UUID dizin sayısı ve yaşı | Temizleyici açık, açık bir temizlik adımı |
+| Driver kaybı | Uygulama sıfırdan yeniden başlar | Aşama 1'den başlayan ikinci uygulama denemesi | Manifest'li pipeline düzeyinde materialization |
+
+## Ne Zaman Checkpoint Alınmalı, Ne Zaman Alınmamalı
+
+Lineage derinliği kurtarma maliyetini cluster'ın hatalar arası ortalama süresiyle karşılaştırılabilir hâle getirdiğinde reliable checkpoint kullanın; her iterasyonda shuffle olan iteratif algoritmalar, graf işleme ve ara sonuçlar üzerinden uzun join zincirleri bu durumdadır. İş cluster genelindeki ortalama kesinti süresinden uzun sürdüğü her durumda, kesilebilir kapasitede de kullanın; 200 spot node üzerinde bu süre günler değil dakikalar olabilir. Deterministik olmayan verinin birden çok kez tüketilmesi gerektiğinde ve her tüketicinin aynı versiyonu görmesi gerektiğinde eager olarak kullanın. Aralıkları gerçek cluster'da `C` ve `L`'yi ölçerek aralık modeline göre belirleyin ve sonucun birkaç iterasyonda bir ile birkaç düzine iterasyonda bir arasında çıkmasını bekleyin.
+
+Local checkpoint'leri yalnızca, iş sırasında executor'ların kaldırılmadığı cluster'larda iteratif işlerde lineage ve plan büyümesini kesmek için ve yalnızca kaybolan bir executor'ın işi düşürmesi kabul edilebilirse kullanın. Bir veri kümesi çok kez yeniden kullanılıyor ama lineage'ı kısaysa checkpoint yerine replike persist kullanın; replikasyon hızlı bellek içi okuma yolunu korur ve dosya sistemine yazmadan tek node kaybından sağ çıkar. İlerlemenin driver kaybından ya da yeniden deploy'lardan sağ çıkması gerektiğinde, hiçbir motor düzeyindeki checkpoint'in sağlamadığı pipeline düzeyinde materialization'ı kullanın.
+
+Toplam çalışma süresi cluster MTBF'ine göre küçük olan kısa işleri checkpoint'lemeyin; yeniden hesaplama neredeyse hiç gerçekleşmez ve yazım saf ek yüktür. İki aşamalı bir işte tek bir wide shuffle'ın çıktısını checkpoint'lemeyin, çünkü shuffle dosyaları zaten en ucuz dayanıklı atadır. Checkpoint'leri bir iş içindeki okumalar için önbellekleme mekanizması olarak kullanmayın; persist daha hızlıdır ve checkpoint replike bir yazım ekler. Dayanıklılığı ya da saklama süresi işin çalışma süresinin gerektirdiğinden zayıf olan bir depolamaya checkpoint almayın, çünkü kesmeden sonra checkpoint tek kopyadır. Ve bir checkpoint'in deterministik olmayan bir pipeline'ı doğru kılmasını beklemeyin: sonraki tüketiciler için tek bir versiyonu dondurur, ama daha önceki bir versiyonu tüketmiş olan her şey onu korur.
+
+Yavaş görevler, checkpointing'in ele almadığı ayrı bir zaman kaybı kaynağıdır ve [Yavaş Kalan Görevler: Spekülatif Yürütme](/distributed-systems/tr/data-processing/batch-processing/straggler-speculative-execution/) sayfasında ele alınır. İşin sonunda yazdığı her şeyin teslim garantileri sink'in bir özelliğidir ve [En Az Bir Kez, En Fazla Bir Kez ve Tam Olarak Bir Kez Semantiği](/distributed-systems/tr/communication/async-messaging/delivery-semantics/) sayfasında incelenir.
+
+## İleri Okuma
+
+- John W. Young, *A First Order Approximation to the Optimum Checkpoint Interval*, Communications of the ACM, 1974.
+- J. T. Daly, *A Higher Order Estimate of the Optimum Checkpoint Interval for Restart Dumps*, Future Generation Computer Systems, 2006.
+- E. N. Elnozahy, Lorenzo Alvisi, Yi-Min Wang ve David B. Johnson, *A Survey of Rollback-Recovery Protocols in Message-Passing Systems*, ACM Computing Surveys, 2002.
+- Matei Zaharia ve diğerleri, *Resilient Distributed Datasets: A Fault-Tolerant Abstraction for In-Memory Cluster Computing*, USENIX NSDI, 2012.
+- Apache Spark, *RDD Programming Guide* ve *Configuration*, spark.apache.org (güncel sürüm dokümantasyonu).
+- Apache Flink, *Task Failure Recovery* ve *Batch Jobs Progress Recovery from Job Master Failures*, nightlies.apache.org (güncel dokümantasyon).

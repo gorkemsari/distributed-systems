@@ -1,5 +1,307 @@
 ---
-title: "Checkpointing and Fault Tolerance"
-sidebar:
-  order: 5
+title: Checkpointing and Fault Tolerance
+description: How batch engines trade checkpoint writes against recomputation, how Spark reliable and local checkpoints work, and how to size the checkpoint interval.
+lastUpdated: 2026-12-15
 ---
+
+A checkpoint in a batch engine is a durable copy of an intermediate dataset that lets recovery start from that copy instead of from the original input. Without one, a lost partition must be rebuilt from whatever durable ancestor exists: the source files, a surviving shuffle output, or a cached copy. For a short job that rebuild is cheap and checkpointing is waste. For a long iterative job, the nearest durable ancestor can be hours of computation away, and a single machine loss late in the run can cost more than the run itself.
+
+The core trade-off is between paying continuously and paying on failure. A checkpoint costs a full write of the dataset to replicated storage on every run, failures or not, plus storage that must be cleaned up later. Recomputation costs nothing until a failure happens and then costs work proportional to how far back the nearest durable state is. The right point between them depends on three measurable quantities: the cost of one checkpoint, the mean time between failures across the whole cluster, and how much work a single failure forces the engine to redo. Get the balance wrong in one direction and the job spends a third of its time writing state nobody reads; get it wrong in the other and the job never finishes, because each recovery takes longer than the interval between failures.
+
+Batch checkpointing is simpler than its streaming counterpart in one decisive way. A batch stage is a deterministic function of immutable inputs, so a set of partitions written at different moments is still mutually consistent, and no coordinated snapshot of in-flight messages is needed. Streaming engines do not have that luxury; their consistent cuts are the subject of [Distributed Snapshots: Chandy-Lamport and Consistent Cuts](/distributed-systems/en/foundations/time-and-ordering/distributed-snapshots/). This page covers recovery strategies for bounded jobs, the mechanics of Spark's reliable and local checkpoints, the arithmetic for choosing a checkpoint interval, and the failures that checkpointing itself introduces. Lineage, the record of how each partition was derived, is defined in [From Hadoop to Apache Spark](/distributed-systems/en/data-processing/batch-processing/hadoop-to-spark/) and only used here.
+
+## Restart, Recompute, Restore: The Recovery Spectrum
+
+Every batch engine answers the same question when a worker dies: what is the nearest copy of the lost data that is still readable, and how much work lies between that copy and the point of failure? The answer places the engine somewhere on a spectrum with four positions, and most production engines combine several of them.
+
+At one end is job restart: nothing intermediate is kept, and any failure reruns the job from its input. This is what happens to a Spark application when its driver dies, and to a SQL query on most massively parallel databases when a node fails mid-query. It costs nothing in the failure-free case and everything on failure, so it is acceptable only when the job is short relative to the time between failures.
+
+Next is task re-execution over materialized intermediates, the MapReduce strategy. Every map task writes its output to local disk and every job writes its output to the replicated file system, so a failure loses at most the tasks whose output lived on the dead machine, and a chain of jobs never reruns a completed job. The failure-free cost is high, because every stage boundary is a disk write and every job boundary a triple-replicated write, which is exactly what [The MapReduce Paradigm](/distributed-systems/en/data-processing/batch-processing/mapreduce/) identifies as the cost that drove engines away from it.
+
+Third is lineage-based recomputation, the Spark default. Narrow stages are pipelined in memory and nothing is written except shuffle files, which live on local disks of the executors or of an external shuffle service. A lost partition is rebuilt by walking its lineage back to the nearest surviving shuffle output, cached block, or source file, and recomputing forward. The failure-free cost is close to zero beyond the shuffle files the job needed anyway, but recovery cost grows with the depth of the lineage that has to be replayed.
+
+At the far end is restore from an explicit checkpoint: the engine writes a chosen dataset to replicated storage and forgets how it was computed. Recovery never goes behind the checkpoint, so its cost is bounded by the work done since the last one, and the price is one full write per checkpoint.
+
+```mermaid
+flowchart TD
+    F["Partition P of stage k lost"] --> Q1{"Readable copy of P?"}
+    Q1 -->|"cached block on live executor"| C["Read cached copy"]
+    Q1 -->|"no"| Q2{"Parent shuffle output intact?"}
+    Q2 -->|"yes"| R1["Re-run one task of stage k"]
+    Q2 -->|"partly lost"| Q3{"Reliable checkpoint behind k?"}
+    Q3 -->|"yes, at stage j"| R2["Recompute lost tasks from j to k"]
+    Q3 -->|"no"| Q4{"Source data still the same?"}
+    Q4 -->|"yes"| R3["Recompute lost tasks from stage 1 to k"]
+    Q4 -->|"no"| X["Silent inconsistency or job failure"]
+```
+*How a lineage-based engine finds the nearest durable ancestor of a lost partition. Each step down the tree adds recomputation; a reliable checkpoint caps how far down recovery can go.*
+
+The order of the questions is the order of cost. A cached copy on a live executor costs a read. An intact parent shuffle costs one task. Anything below that costs a chain of stages, and the chain is the dangerous part: in an iterative job with a shuffle per iteration, the reduce output of iteration `k - 1` is not stored anywhere unless someone cached or checkpointed it, because it was pipelined straight into the map side of iteration `k`. Losing a node therefore loses that node's share of the shuffle output of every earlier iteration, and rebuilding its share of iteration `k` requires rebuilding its share of `k - 1`, which requires `k - 2`, and so on to the start. Each level recomputes only about `1 / N` of a stage on an `N`-node cluster, but the levels run one after another, because each depends on the one before. The bottom branch is the reason the source must be immutable: lineage recomputes faithfully from whatever the source contains now.
+
+### Implicit Checkpoints the Engine Already Keeps
+
+Two kinds of durable intermediate state exist in Spark without any checkpoint call, and recovery leans on both. Shuffle files are the first. They persist for the life of the application, which is why the Spark UI shows "skipped" stages when a second action reuses a shuffle the first action produced: the engine treats each completed shuffle as a stage-boundary checkpoint, valid as long as the disk that holds it survives. With an external shuffle service, losing an executor process does not lose its shuffle files; losing the host does. The second is a persisted dataset whose storage level includes disk, which survives memory pressure but not node loss, and a replicated level such as `MEMORY_AND_DISK_2` survives the loss of one node at the cost of a second copy over the network.
+
+Neither is a checkpoint in the strict sense, because neither truncates lineage. If the shuffle files or cached blocks are gone, the engine falls back to the lineage behind them, and the plan the driver holds still grows with every iteration. An explicit checkpoint is the only mechanism that both survives node loss and makes the earlier lineage irrelevant.
+
+### What a Checkpoint Guarantees, and What It Does Not
+
+A reliable checkpoint in Spark guarantees three things. Every partition of the checkpointed dataset is readable from replicated storage after the loss of any number of executors, as long as the storage itself is intact. Recovery of anything downstream never recomputes anything upstream of the checkpoint, which bounds the recovery depth. And every consumer after the checkpoint sees the same version of the data, which turns a non-deterministic computation into a stable value from that point on.
+
+It does not guarantee recovery from driver failure. The lineage pointer that redirects reads to the checkpoint files lives in the driver's memory, and the checkpoint directory is a fresh random subdirectory per application, so a restarted driver neither knows the files exist nor has a public API to reattach them. It does not make output writes exactly-once; that is the job of the output commit protocol described in the MapReduce page and of idempotent sinks. And it does not guarantee that the checkpointed data equals the data the triggering action used, a subtlety covered below.
+
+:::note[Five things called "checkpoint"]
+An RDD or Dataset checkpoint truncates lineage within one Spark application and is what this page covers. A Structured Streaming `checkpointLocation` is a directory of offset and commit logs plus operator state that lets a restarted query resume; it is a synchronous micro-batch snapshot, analyzed in [Distributed Snapshots](/distributed-systems/en/foundations/time-and-ordering/distributed-snapshots/). A Flink checkpoint is an asynchronous barrier snapshot of a streaming dataflow, covered in [Apache Flink](/distributed-systems/en/data-processing/stream-processing/apache-flink/). A database checkpoint flushes dirty pages so the [write-ahead log](/distributed-systems/en/data-management/storage-engines/write-ahead-log/) can be truncated. An event-store snapshot shortens replay of an event stream, covered in [Snapshots](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/snapshots/). The shared idea is bounding replay; the mechanisms and failure modes differ.
+:::
+
+## How Spark Writes and Uses a Checkpoint
+
+Spark offers two checkpoint flavors on RDDs and Datasets. A reliable checkpoint writes partitions to a directory on a Hadoop-compatible file system and is what the guarantees above describe. A local checkpoint persists partitions in the executors' block managers and truncates lineage anyway, trading fault tolerance for speed. Both go through the same lifecycle on the driver.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Unmarked
+    Unmarked --> Initialized: checkpoint() or localCheckpoint()
+    Initialized --> InProgress: first action on the RDD completes
+    InProgress --> Checkpointed: all partitions written, lineage dropped
+    InProgress --> InProgress: checkpoint job fails, action raises
+    Checkpointed --> ReadFromFiles: reliable, any later use
+    Checkpointed --> ReadFromBlocks: local, later use while executors live
+    ReadFromBlocks --> Unrecoverable: executor holding a block lost
+    Unrecoverable --> [*]: job fails, no lineage to fall back on
+```
+*Checkpoint lifecycle of one RDD on the driver. Initialized, InProgress, and Checkpointed correspond to Spark's internal CheckpointState values; the last three states show how reliable and local checkpoints diverge after truncation.*
+
+Two transitions deserve attention. The move from Initialized to InProgress happens only after the first action that uses the RDD finishes, not when `checkpoint()` is called, so marking is a declaration of intent and must happen before any job runs on that RDD. And there is no transition from Unrecoverable back to recomputation: once lineage is dropped, the checkpoint is the only definition of the data. For a reliable checkpoint, that makes the checkpoint directory as critical as the input data. For a local checkpoint, it means the loss of one executor that held a block fails the job with `CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND`, whose message says outright that either the executor is gone or the RDD was unpersisted, and suggests `rdd.checkpoint()` instead. The InProgress self-loop reflects the implementation: a failure while writing raises from the action that triggered it, and the RDD is not marked checkpointed.
+
+### The Reliable Checkpoint Protocol
+
+The reliable path is a second job that runs right after the action that triggered it, with a per-partition publish step that makes it safe under retries and speculative execution.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User code
+    participant D as Driver
+    participant E as Executors
+    participant S as Replicated storage
+    U->>D: rdd.checkpoint(), then rdd.count()
+    D->>E: Job 1: tasks for count()
+    E-->>D: Partial counts
+    D-->>U: count() returns after checkpoint completes
+    Note over D: doCheckpoint() runs after job 1, before returning
+    D->>E: Job 2: write each partition
+    alt RDD persisted
+        E->>E: Read partition from block manager
+    else not persisted
+        E->>E: Recompute partition from lineage
+    end
+    E->>S: Write .part-i-attempt-a (temp file)
+    E->>S: Rename to part-i (first attempt wins)
+    E-->>D: Partition written
+    D->>S: Write partitioner file if RDD has one
+    D->>D: Verify partition count, drop parent references
+```
+*A reliable RDD checkpoint. The return in step 4 is drawn early for readability; in practice `count()` blocks until steps 5 to 12 finish.*
+
+The diagram makes the cost structure visible. Step 5 is a full job over the RDD's partitions, scheduled after the action completes, so a checkpointed action takes at least one extra job's worth of scheduling and I/O. The branch at steps 6 and 7 is where most of the cost hides: if the RDD was not persisted, Spark recomputes every partition from lineage to write it, and the source carries a `TODO` pointing at SPARK-8582 for exactly this redundant computation. A checkpoint of an expensive, uncached RDD therefore costs the RDD twice. Steps 8 and 9 implement the publish: each task attempt writes a hidden temporary file named with its attempt ID and renames it into place. If the rename fails because the final file already exists, another attempt finished first and the late attempt deletes its temporary file. On HDFS the rename is atomic, so readers never see a half-written partition and speculative duplicates cannot overwrite a finished one. On object stores where rename is implemented as copy and delete, the protocol still produces one file per partition, but every byte is written twice.
+
+The truncation in step 12 is guarded. Spark creates the replacement RDD over the checkpoint directory, checks that it has as many partitions as the original, and only then removes the original's dependencies and lets the parents be garbage-collected. If the check fails, the job raises and the original lineage remains in place.
+
+### Why the Swap Is Safe
+
+The correctness argument has three parts. First, at every moment each partition is recoverable by at least one route. Before step 12, the original lineage is intact and the checkpoint files are irrelevant. After step 12, every partition file exists, because the swap happens only after all write tasks succeeded and the partition count matched. There is no window in which a partition has neither.
+
+Second, readers never observe partial or conflicting files. The temporary-file-then-rename publish gives each partition exactly one visible version, and the first successful rename decides which. This is the same atomic-rename argument that makes MapReduce reduce output safe, applied per partition.
+
+Third, truncation is sound because a checkpoint becomes a source: an immutable dataset from which everything downstream is a deterministic function. The premise is the same as for lineage and fails the same way. If the files change or disappear after truncation, through a retention policy on the bucket, a cleanup script, or an operator deleting what looks like temporary data, the engine has no other definition of the data to fall back on.
+
+The argument says nothing about which evaluation of the RDD was written. For a deterministic RDD this does not matter, since every evaluation yields the same records. For a non-deterministic one, the triggering action consumed one evaluation and the checkpoint job may write another, because the write job recomputes uncached partitions and retried tasks can produce different results. The Spark API documentation states this directly: the data checkpointed after the first action may differ from the data used during the action. Once written, though, every later consumer reads the same files, so the checkpoint acts as a determinism barrier. Spark's scheduler recognizes this: a reliably checkpointed RDD reports its output as determinate regardless of how it was computed, which stops the indeterminate-stage handling described in the Hadoop-to-Spark page from rerunning work upstream of it.
+
+:::danger[A lazy checkpoint of non-deterministic data diverges from what was already used]
+If an RDD involves random sampling, round-robin repartitioning, the current time, or an external call, and it is checkpointed lazily without being persisted first, the result of the triggering action and the checkpointed data come from different evaluations. A pipeline that writes the action's result to one table and later reads the checkpoint into another can then join two versions of the same dataset that disagree record by record, and no error is raised. Persist the RDD before marking it, or use `Dataset.checkpoint()` with its default `eager = true`, which materializes the checkpoint as one evaluation before any other consumer sees the data.
+:::
+
+### Local Checkpoints and Dataset Checkpoints
+
+A local checkpoint skips the replicated write. It persists the RDD with a storage level forced to include disk (`MEMORY_AND_DISK` by default, or the existing level with disk added), so the blocks survive memory eviction, and then truncates lineage exactly like a reliable checkpoint. It is designed for workloads that need to cut lineage every few iterations to keep scheduling and plan analysis cheap, and that accept job failure as the price of losing an executor; the Spark source names iterative graph processing in the style of GraphX as the intended use. The Spark source states the incompatibility with dynamic allocation plainly: removing an idle executor removes its cached blocks, which for a local checkpoint means removing the only copy. Spark logs a warning when local checkpointing runs under dynamic allocation with `spark.dynamicAllocation.cachedExecutorIdleTimeout` configured, and advises setting that timeout longer than the RDD will be used.
+
+On Datasets and DataFrames, `checkpoint()` and `localCheckpoint()` default to eager: they run a job immediately to materialize the data, return a new Dataset whose logical plan is a scan of the checkpointed data, and thereby truncate the logical plan as well as the RDD lineage. Plan truncation is often the real motivation for DataFrame users, since an iterative loop that keeps deriving one DataFrame from the previous one grows a plan that Catalyst must re-analyze on every action, a failure mode described in the Hadoop-to-Spark page. The returned Dataset must be used in place of the original; the original keeps its full plan.
+
+## Choosing the Checkpoint Interval
+
+A checkpoint every iteration wastes most of the run on writes; no checkpoint at all leaves recovery cost unbounded. The classical answer to the interval question comes from high-performance computing, where long simulations checkpoint their whole memory state and restart from the last checkpoint after any failure.
+
+### Young's Formula and Its Assumptions
+
+Let `C` be the time to write one checkpoint and `M` the mean time between failures of the whole system, and assume failures arrive as a Poisson process, so each failure lands at a uniformly random point within an interval. With a checkpoint every `T` seconds of work, the overhead per unit of work has two terms. Checkpointing costs `C / T`. Failures arrive at rate `1 / M`, and each one throws away, on average, half an interval of work, `T / 2`. The expected waste per second of useful work is approximately `C / T + T / (2M)`. Setting its derivative to zero gives John Young's 1974 result, `T_opt = sqrt(2 * C * M)`, at which point both terms are equal.
+
+Three properties of this formula carry into batch engines. The optimum grows with the square root of both inputs, so a checkpoint that becomes four times more expensive should be taken only twice as rarely. The total waste at the optimum is `sqrt(2 * C / M)`, which grows quickly as checkpoints get expensive relative to the failure interval. And the system MTBF is the per-node MTBF divided by the node count for independent failures, so a cluster of 200 nodes, each failing on average once every 200 hours, fails once an hour. John Daly's 2006 refinement adds higher-order terms and the restart time, which matter when `C` is no longer small compared with `M`; for typical batch clusters the first-order formula is close enough to set an order of magnitude.
+
+The assumption that breaks in a lineage-based engine is the rework term. A whole-state restart loses everything since the last checkpoint. A Spark job losing one node of 200 loses only that node's share of each stage, but must rebuild those shares level by level. If `L` is the time to recompute one level's lost tasks, including scheduling and failure detection, and the job checkpoints every `c` iterations of duration `T_i`, the waste per unit of time is `C / (c * T_i) + c * L / (2M)`. Minimizing over `c` gives `c_opt = sqrt(2 * C * M / (T_i * L))`. When `L = T_i`, which is a full rerun of each level, this reduces to Young's formula; when `L` is much smaller than `T_i`, because only a sliver of each level is lost, checkpoints can be spaced much further apart.
+
+### Worked Example: A 120-Iteration Graph Job on Spot Capacity
+
+Assume, for illustration, an iterative ranking job on 200 nodes running 120 iterations with one shuffle each, at `T_i = 90` seconds per iteration, for three hours of failure-free work. The nodes are spot capacity whose mean time to interruption is assumed to be 200 hours per node, so cluster-wide `M = 200 h / 200 = 1 h = 3,600` seconds. All numbers in this section are illustrative.
+
+The checkpointed dataset is 1.2 TB, or 6 GB per node. Writing it to HDFS with three replicas means each node writes 6 GB locally, sends 12 GB to two other nodes, and receives 12 GB from others, for 18 GB of disk writes per node. At an assumed 400 MB/s of sustained write bandwidth per node, that is 45 seconds; with job scheduling and the rename step, assume `C = 60` seconds, and assume the dataset is persisted so the write job reads it from memory rather than recomputing it. When a node is lost, recovering one level means detecting the fetch failure, scheduling the missing map tasks for that level, and running one wave of them; assume `L = 30` seconds per level.
+
+Without checkpoints, a failure at iteration `k` forces about `k` sequential recovery levels. Failures arrive uniformly over the run, so the average depth is 60 levels, or `60 * 30 = 1,800` seconds of recovery per failure. About three failures are expected in three hours, adding roughly 90 minutes, a 50% overhead, before counting the extra failures that land during that extra time. Late failures are the worst: one in iteration 110 costs 55 minutes alone.
+
+With checkpoints, `c_opt = sqrt(2 * 60 * 3,600 / (90 * 30)) = sqrt(160)`, about 12.6, so checkpoint every 12 iterations. Ten checkpoints cost 600 seconds. Each failure now recomputes at most 12 levels and on average 6, or 180 seconds, and three failures cost 540 seconds. Total overhead is about 1,140 seconds, 19 minutes, roughly 10.6% of the three-hour run, against roughly 50% without checkpoints.
+
+```mermaid
+xychart-beta
+    title "Expected overhead vs. checkpoint spacing (illustrative model)"
+    x-axis "Checkpoint every c iterations" [1, 2, 4, 8, 12, 16, 24, 40, 60, 120]
+    y-axis "Expected overhead, percent of run" 0 --> 70
+    line [67.1, 34.2, 18.3, 11.7, 10.6, 10.8, 12.8, 18.3, 26.1, 50.6]
+```
+*Overhead from the model `100 * (C / (c * T_i) + c * L / (2M))` with `C = 60 s`, `T_i = 90 s`, `L = 30 s`, `M = 3,600 s`. The right end, one checkpoint per run, approximates no checkpointing.*
+
+The curve is steep on the left, flat near the optimum, and rises linearly on the right. Checkpointing every iteration costs 67% of the run in writes. Anywhere from every 8 to every 16 iterations stays within about one percentage point of the minimum, so a rough estimate of the inputs is good enough. Spacing checkpoints ten times too far apart, every 120 iterations, costs five times the optimum. The asymmetry has a practical consequence: when uncertain, err toward spacing that is somewhat too frequent rather than far too rare, because the right side of the curve also carries tail risk the mean hides. If a recovery takes longer than the expected time to the next failure, failures start landing during recovery and the job can fail to finish at all.
+
+:::tip[Measure L and C on the cluster you have]
+`C` is the duration of the checkpoint job, visible in the Spark UI as a separate job directly after the action that triggered it. `L` is harder to see: kill one executor host in a test run late in the job and time the resulting chain of resubmitted stages, which appear as repeated stage IDs with only a few tasks each. A cluster whose `L` is dominated by fetch-failure detection rather than task time benefits more from faster detection settings than from more frequent checkpoints.
+:::
+
+## Trade-offs Across Recovery Strategies and Engines
+
+The strategies differ in what they cost before any failure, what scope a failure affects, and which failures they survive. The table compares them for a long multi-stage job.
+
+| Strategy | Failure-free cost | Recovery scope after node loss | Survives | When to prefer |
+|---|---|---|---|---|
+| Job restart | None | Whole job | Nothing intermediate | Jobs much shorter than the cluster MTBF; queries on interactive engines |
+| Materialize every stage (MapReduce) | Disk write per stage, replicated write per job | Lost tasks of the current stage | Node loss, coordinator restart if recovery is supported | Very large single-pass jobs on unreliable hardware where I/O is cheap relative to rework |
+| Lineage plus shuffle files (Spark default) | Shuffle files only | Lost tasks, recursively through all lost levels | Executor loss (with external shuffle service); node loss by recomputation | Jobs of modest depth; most SQL and ETL workloads |
+| Replicated persist (`_2` levels) | Second in-memory or disk copy over the network | None while one replica survives | Single node loss | Datasets reused many times within one application |
+| Local checkpoint | Disk-backed persist | Job fails if a block is lost | Memory pressure only | Truncating lineage in iterative algorithms on stable clusters without dynamic allocation |
+| Reliable checkpoint | Full replicated write per checkpoint | Lost tasks since the last checkpoint | Any executor or node loss | Deep lineage, iterative jobs, unreliable or preemptible capacity |
+| Pipeline-level materialization | Full table write per step, plus a manifest | Steps after the last completed one | Driver loss, application restart, redeploy | Multi-hour pipelines where driver failure or redeploys must not lose progress |
+
+The last row is the strategy the engine cannot provide by itself. Because RDD checkpoints do not survive the driver, a pipeline that must survive driver loss writes each major intermediate result as a table or file set at a deterministic path, records completion in a manifest or the orchestrator's task state, and on restart skips steps whose output is already recorded. That pattern depends on each step being idempotent at the level of its output, the property discussed in [Idempotency](/distributed-systems/en/communication/api-gateway/idempotency/): rerunning a step must replace its output, never append a second copy.
+
+Hadoop MapReduce and Flink's batch mode sit at different points of the same spectrum. A MapReduce ApplicationMaster that is restarted by YARN can recover completed tasks from the previous attempt's job history instead of rerunning them, controlled by `yarn.app.mapreduce.am.job.recovery.enable`, which defaults to true, provided the output committer supports task recovery. Flink in batch mode uses blocking data exchanges whose results are kept on the TaskManagers, and its region failover strategy restarts only the pipelined region that contains a failed task, plus any producer region whose result is no longer available and every consumer region of a restarted region, the last rule existing because non-deterministic processing or partitioning could otherwise produce mismatched partitions. Recent Flink releases add recovery of batch progress across JobMaster failover (`execution.batch.job-recovery.enabled`, off by default and limited to the adaptive batch scheduler), which records scheduler events to external storage and reattaches the retained intermediate results; Spark batch has no equivalent for its driver.
+
+### Spark Settings That Decide Checkpoint Behavior
+
+The parameters below control where checkpoints go, what they cost, and how long they live. Defaults are from the current Spark source.
+
+| Setting or call | Default | Effect | Guidance |
+|---|---|---|---|
+| `SparkContext.setCheckpointDir`, or `spark.checkpoint.dir` (Spark 4.0+) | Unset | Required for reliable checkpoints; Spark appends a random UUID subdirectory per application | Use a replicated file system path; Spark warns if the path is local while not in local mode |
+| `spark.checkpoint.compress` | `true` | Compresses checkpoint files with the configured codec | Leave on; checkpoints are write-heavy and CPU is rarely the limit |
+| `spark.cleaner.referenceTracking.cleanCheckpoints` | `false` | When true, deletes checkpoint files once the RDD reference is garbage-collected | Enable for long-lived applications, or delete the UUID directory at job end |
+| `persist()` before `checkpoint()` | Not done | Without it the checkpoint job recomputes the RDD | Always persist an expensive RDD before marking it |
+| `Dataset.checkpoint(eager)` | `eager = true` | Materializes immediately and truncates the logical plan | Keep eager unless the data is deterministic and the extra job is unwanted |
+| `spark.dynamicAllocation.cachedExecutorIdleTimeout` | Infinity | Executors holding cached blocks are not removed for idleness | Never lower it while local checkpoints are in use |
+
+The UUID subdirectory explains two operational surprises at once. Checkpoint data from a previous run is invisible to the next run, so a retried application recomputes from scratch; and the files from every run remain until something deletes them, because the cleaner is off by default. The checkpointed RDD's directory inside the UUID directory is named `rdd-` followed by the RDD ID, and partition files are named by partition index.
+
+The usual shape of checkpointing in an iterative RDD job combines persisting, marking, and an action every `c` iterations, and releases the previous checkpoint's cached copy once the new one is in place.
+
+```python
+sc.setCheckpointDir("hdfs:///checkpoints/ranking")  # replicated FS; a local path breaks in cluster mode
+EVERY = 12            # from the interval model, not a universal constant
+ranks, last_cp = initial_ranks, None
+
+for i in range(1, ITERATIONS + 1):
+    contribs = links.join(ranks).flatMap(spread)       # one shuffle per iteration
+    ranks = contribs.reduceByKey(add).mapValues(damp)
+    if i % EVERY == 0:
+        ranks.persist(StorageLevel.MEMORY_AND_DISK)    # else the checkpoint job recomputes it
+        ranks.checkpoint()                             # must be marked before its first action
+        ranks.count()                                  # action, then the checkpoint job runs
+        if last_cp is not None:
+            last_cp.unpersist()                        # earlier lineage no longer needed
+        last_cp = ranks
+```
+
+The `count()` is not there for its result. It forces the checkpoint at a known iteration, so the plan and lineage stop growing there; without it, the checkpoint would happen at whatever action next touches the RDD, possibly many iterations later.
+
+:::caution[Checkpoint the dataset that recovery needs, not the one that is convenient]
+Checkpointing a small derived dataset, such as a per-iteration convergence metric, truncates nothing that matters, because the large dataset that feeds the next iteration still carries the full lineage. The checkpoint must be on the dataset that the next iteration reads, which in iterative algorithms is the state carried between iterations, usually the largest dataset in the loop.
+:::
+
+## Failure Modes of Checkpointing and Recomputation
+
+Checkpointing removes one failure mode and introduces several of its own. Most present as slowness rather than errors, and the error cases tend to occur late in long jobs, when they cost the most.
+
+### Recovery Cascades That Outrun Failures
+
+Trigger: a deep iterative job without reliable checkpoints runs on capacity whose failure rate is high relative to the job's length, typically spot or preemptible instances. Symptoms: after a node loss, the job's progress counter stops, and the stage list fills with resubmitted stages, each running a handful of tasks, one after another for tens of minutes. If a second loss lands during this recovery, recovery restarts at greater depth.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver (DAG scheduler)
+    participant N as Node 17 (spot)
+    participant E as Other executors
+    participant S as Checkpoint storage
+    Note over D,E: Iteration 95 running, no reliable checkpoint
+    N--xD: Spot interruption, node lost
+    E->>D: FetchFailed for map outputs on node 17
+    D->>D: Unregister node 17 outputs for all earlier shuffles
+    rect rgb(70, 40, 40)
+    loop Levels 1 to 95, one after another
+        D->>E: Re-run lost map tasks of level j
+        E-->>D: Level j outputs restored
+    end
+    Note over D,E: About 95 levels of 30 s each, roughly 48 minutes
+    end
+    Note over D,S: Same failure with a checkpoint at iteration 84
+    D->>S: Read checkpointed partitions of iteration 84
+    D->>E: Re-run lost tasks of levels 85 to 95 only
+    E-->>D: Recovered in about 6 minutes
+```
+*Illustrative timeline of a node loss in iteration 95 of the worked example, with and without a reliable checkpoint at iteration 84. Durations use the example's assumption of 30 seconds per recovery level.*
+
+Step 3 is the cause of the cascade: the node held map output for every shuffle the job had run so far, and all of it is unregistered at once. The loop over steps 4 and 5 runs sequentially because level `j` needs level `j - 1`. With the cluster MTBF of one hour, the probability that another interruption lands during a 48-minute recovery is substantial, and when it does, the second loss again sets the depth near the current iteration. Steps 6 to 8 show the bounded version. Detection: repeated stage IDs with few tasks in the Spark UI, `FetchFailed` task failure reasons clustered at one host, and wall-clock progress per iteration collapsing after a loss. Mitigation: reliable checkpoints spaced from the interval model, graceful decommissioning that migrates blocks within the interruption notice window, and an external or remote shuffle service so that executor loss alone does not unregister outputs. Recovery for a run already in the cascade is often a restart with checkpointing enabled, because each further loss extends the cascade. Repeated failure that feeds on its own recovery time is a form of the dynamic described in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/).
+
+### Double Computation from Unpersisted Checkpoints
+
+Trigger: `checkpoint()` on an RDD that was never persisted, or a DataFrame `checkpoint(eager = false)` on data that is expensive to compute. Symptoms: each checkpointed action takes roughly twice as long as expected, and the UI shows a second job with the same stages directly after the first. Detection: compare the stage list of the action job and the checkpoint job; identical stages with non-zero task time in both confirm the recomputation. Mitigation: persist before marking, and unpersist the previous checkpoint's cached copy afterwards to keep memory flat. The danger aside above covers the correctness side of the same trigger when the data is non-deterministic.
+
+### Lost Local Checkpoint Blocks
+
+Trigger: an executor holding a locally checkpointed block is lost to a crash, a node failure, preemption, or dynamic allocation scaling down. Symptoms: the job fails outright with `CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND`, naming the block ID, rather than recomputing. Detection: that error class in the driver log, correlated with executor removal events. Mitigation: use reliable checkpoints on any cluster where executors come and go, keep `cachedExecutorIdleTimeout` at its default, and treat local checkpointing as a performance tool for stable clusters only. Recovery is a rerun of the job, since the lineage behind the lost block is gone.
+
+### Checkpoint Directory on the Wrong Storage
+
+Trigger: a checkpoint directory set to a local path while running on a cluster, or on storage with weak durability or aggressive lifecycle rules. Symptoms: with a local path, Spark logs that the checkpoint directory must not be on the local filesystem, each executor writes partition files to its own disk, and later reads by other executors or the driver fail. With an object store bucket whose lifecycle policy expires objects under a temporary prefix, a long job fails hours in when it reads a checkpoint that was deleted under it. Detection: the warning at startup, file-not-found errors naming `rdd-` paths in the checkpoint directory, and object-store delete events correlated with job failures. Mitigation: a replicated file system path or an object store path whose retention exceeds the longest job, and lifecycle rules applied to the UUID directories only after the owning application has finished.
+
+### Checkpoint Storage Leaks
+
+Trigger: reference-tracking cleanup off, which is the default, and applications that checkpoint often or run frequently. Symptoms: the checkpoint root grows with one UUID directory per application run, consumes storage quota, and on HDFS adds name node objects for every partition file. Detection: size and file count of the checkpoint root over time, and the age of the oldest UUID directory. Mitigation: enable `spark.cleaner.referenceTracking.cleanCheckpoints` for long-lived applications, delete the application's checkpoint directory in a finally block or orchestrator cleanup step, and size partitions so checkpoints do not produce tens of thousands of small files.
+
+### Driver Loss Despite Checkpoints
+
+Trigger: the driver dies through an out-of-memory error, node loss, or a redeploy, hours into a job that checkpoints faithfully. Symptoms: the cluster manager restarts the application, and it starts from the beginning, ignoring the checkpoint files that are still on disk. Detection: a second application attempt in the cluster manager whose first stages are the job's first stages. Mitigation: pipeline-level materialization with a manifest, as described in the trade-offs section, and a driver sized for its task and metadata load. This failure is the most common misunderstanding of Spark checkpoints: they protect against executor loss, not against driver loss.
+
+| Failure | Symptom | Detection signal | Mitigation |
+|---|---|---|---|
+| Recovery cascade | Long chains of resubmitted small stages after a node loss | Repeated stage IDs, `FetchFailed` at one host | Reliable checkpoints at the modeled interval, decommissioning, external shuffle |
+| Double computation | Checkpointed actions take about twice as long | Identical stages in the action and checkpoint jobs | Persist before marking |
+| Lost local checkpoint | Job fails instead of recomputing | `CHECKPOINT_RDD_BLOCK_ID_NOT_FOUND` with executor removal | Reliable checkpoint, no idle-executor removal |
+| Wrong storage | Read failures hours into the job | Local-path warning, missing `rdd-` files | Replicated path, lifecycle rules after job end |
+| Storage leak | Growing checkpoint root, name node pressure | UUID directory count and age | Cleaner on, explicit cleanup step |
+| Driver loss | Application restarts from scratch | Second application attempt from stage 1 | Pipeline-level materialization with manifest |
+
+## When to Checkpoint, and When Not To
+
+Use reliable checkpoints when lineage depth makes recovery cost comparable to the cluster's mean time between failures, which is the case for iterative algorithms with a shuffle per iteration, graph processing, and long chains of joins over intermediate results. Use them on preemptible capacity whenever the job runs longer than the cluster-wide mean time to interruption; on 200 spot nodes that may be minutes, not days. Use them, eagerly, when non-deterministic data must be consumed several times and every consumer must see the same version. Space them with the interval model, measuring `C` and `L` on the real cluster, and expect the result to be in the range of every few iterations to every few dozen.
+
+Use local checkpoints only to cut lineage and plan growth in iterative jobs on clusters where executors are not removed during the job, and only when a lost executor failing the job is acceptable. Use replicated persistence instead of checkpoints when a dataset is reused many times but its lineage is short; replication keeps the fast in-memory read path and survives single-node loss without a write to the file system. Use pipeline-level materialization when progress must survive driver loss or redeploys, which no engine-level checkpoint provides.
+
+Do not checkpoint short jobs whose total runtime is small relative to the cluster MTBF; recomputation will almost never happen and the write is pure overhead. Do not checkpoint the output of a single wide shuffle in a two-stage job, because the shuffle files are already the cheapest durable ancestor. Do not use checkpoints as a caching mechanism for reads within a job; persistence is faster and the checkpoint adds a replicated write. Do not checkpoint to storage whose durability or retention is weaker than the job's runtime requires, since after truncation the checkpoint is the only copy. And do not expect a checkpoint to make a non-deterministic pipeline correct: it freezes one version for later consumers, but anything that consumed an earlier version keeps it.
+
+Slow tasks are a separate source of lost time that checkpointing does not address; they are covered in [Straggler Tasks: Speculative Execution](/distributed-systems/en/data-processing/batch-processing/straggler-speculative-execution/). The delivery guarantees of whatever the job writes at the end are a property of the sink, analyzed in [At-Least-Once, At-Most-Once, and Exactly-Once Semantics](/distributed-systems/en/communication/async-messaging/delivery-semantics/).
+
+## Further Reading
+
+- John W. Young, *A First Order Approximation to the Optimum Checkpoint Interval*, Communications of the ACM, 1974.
+- J. T. Daly, *A Higher Order Estimate of the Optimum Checkpoint Interval for Restart Dumps*, Future Generation Computer Systems, 2006.
+- E. N. Elnozahy, Lorenzo Alvisi, Yi-Min Wang, and David B. Johnson, *A Survey of Rollback-Recovery Protocols in Message-Passing Systems*, ACM Computing Surveys, 2002.
+- Matei Zaharia et al., *Resilient Distributed Datasets: A Fault-Tolerant Abstraction for In-Memory Cluster Computing*, USENIX NSDI, 2012.
+- Apache Spark, *RDD Programming Guide* and *Configuration*, spark.apache.org (current release documentation).
+- Apache Flink, *Task Failure Recovery* and *Batch Jobs Progress Recovery from Job Master Failures*, nightlies.apache.org (current documentation).
