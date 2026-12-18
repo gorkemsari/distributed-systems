@@ -1,6 +1,320 @@
 ---
 title: "Yavaş Kalan Görevler: Spekülatif Yürütme"
-description: ""
-sidebar:
-  order: 6
+description: Batch motorlarının yavaş görevi nasıl tespit ettiği, yedek attempt'i nasıl yarıştırıp tek sonucu commit ettiği ve spekülasyonun nerede kapasite israf ettiği.
+lastUpdated: 2026-12-18
 ---
+
+Straggler (yavaş kalan görev), aynı aşamadaki kardeşlerinden çok daha uzun süren ve bunun nedeni kendisine verilen iş miktarıyla ilgisi olmayan bir görevdir: düzeltilebilir okuma hatalarını tekrar tekrar deneyen bir disk, ısı ya da gürültülü bir komşu (noisy neighbor) yüzünden kısılan bir CPU, sarmala giren bir çöp toplama (garbage collection), tıkanmış bir top-of-rack bağlantısı. Bir batch işinin aşaması son görevi bittiğinde biter ve sonraki aşama çoğu zaman o ana kadar başlayamaz; dolayısıyla tek bir kötü makinedeki tek bir görev, bin makinelik bir işin süresini ikiye katlarken 999 makine boşta bekleyebilir. Spekülatif yürütme buna, yavaş görevin ikinci bir attempt'ini başka bir makinede başlatarak, önce biten attempt'i kabul ederek ve diğerini öldürerek yanıt verir. Google'ın MapReduce makalesi bu attempt'lere backup task (yedek görev) adını verir; Hadoop, Spark ve Flink mekanizmayı speculative execution olarak adlandırır.
+
+Asıl denge şudur: daha kısa bir kuyruk karşılığında yedek kapasite ve doğruluk yükümlülükleri ödenir. Her yedek attempt, başka bir işin ya da aşamanın kullanabileceği bir slot tüketir ve spekülasyona açık her görev iki eşzamanlı yürütmeye dayanmak zorundadır: iki attempt da aynı girdiyi okur, ikisi de çıktı üretir ve yalnızca biri görünür olabilir. Görevler deterministik olduğunda, çıktıları atomik ve hakemli (arbitrated) bir commit üzerinden yayımlandığında ve bu çıktının dışında hiçbir yan etkileri olmadığında spekülasyon ucuz ve güvenlidir. Yavaşlık makineyle değil de görevin girdisiyle birlikte taşındığında işe yaramaz; görev, iki attempt'i birbirinden ayırt edemeyen harici bir sisteme yazdığında ise zararlıdır.
+
+Spekülasyonun sınırını belirleyen bir kör noktası da vardır. Aynı işin başka bir yere yerleştirilen ikinci attempt'inin tipik bir görev kadar süreceğini varsayar. Neden makine olduğunda bu doğrudur; görev kardeşlerinden daha fazla veri tuttuğunda ise yanlıştır ve bu durum [Skew ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasının konusudur. Yavaşlık yerine düpedüz hatadan sonra yeniden yürütme, motorların hata toleransı mekanizmalarına aittir ve [MapReduce Paradigması](/distributed-systems/tr/data-processing/batch-processing/mapreduce/) ile [Checkpointing ve Hata Toleransı](/distributed-systems/tr/data-processing/batch-processing/checkpointing-fault-tolerance/) sayfalarında ele alınır.
+
+## Tek Bir Yavaş Görev Aşamanın Bitişini Neden Belirler
+
+Bir aşama bir bariyerdir. Reducer'lar her map görevi kendi partition'larını üretene kadar nihai çıktı üretemez; bir shuffle'ın aşağısındaki Spark aşaması, yukarıdaki aşamanın her map görevi shuffle dosyalarını yazana kadar başlayamaz; bir işin çıktısı da tüm görevleri commit edene kadar commit edilmez. Dolayısıyla aşamanın süresi, görev sürelerinin ortalaması değil maksimumudur ve görev sayısı arttıkça maksimumlar ortalamalardan çok farklı davranır.
+
+### Yavaş Kalan Görevler Nereden Gelir
+
+Nedenler, çareleri birbirinin tersi olan iki gruba ayrılır. Birinci grup makinede ya da çevresinde yaşar ve başka bir makinedeki taze bir attempt ondan kurtulur. MapReduce makalesi akılda kalan iki örnek verir: sık düzeltilebilir hatalar veren ve okuma hızı 30 MB/s'den 1 MB/s'ye düşen bir disk, ve işlemci cache'lerini devre dışı bırakıp hesaplamayı yüz kattan fazla yavaşlatan bir makine başlatma kodu hatası. Production cluster'ları buna, aynı makinedeki diğer görevlerle CPU, bellek bant genişliği, disk ve ağ için çekişmeyi; heap'i neredeyse dolmuş bir executor'daki çöp toplamayı; bakım için boşaltılan (draining) bir node'u; scheduler locality'den vazgeçtiği için yapılan uzak okumayı ve temiz biçimde değil yavaş yavaş bozulan donanımı ekler. Son kategori, [Hata Modelleri](/distributed-systems/tr/foundations/system-models/failure-models/) sayfasında anlatılan gray failure'dır: heartbeat'lere hâlâ yanıt verdiği için asla ölü ilan edilmeyen, ama işini normal hızının bir kesriyle yapan bir bileşen.
+
+İkinci grup görevin kendisinde yaşar ve onu hangi makineye giderse gitsin izler: ağır bir anahtar yüzünden medyanın on katı girdi alan bir partition, patolojik bir kod yolunu tetikleyen bir kayıt, bu görevin anahtarları için yavaş olan harici bir servise yapılan bir lookup. Microsoft'un Bing production cluster'larında kullandığı aykırı değer (outlier) azaltma sistemi Mantri, outlier'ları nedenlerine göre sınıflandırdı ve kayıp ara verinin yeniden hesaplanması ile rack'ler arası aktarımlardaki ağ tıkanıklığının yanında iki grubun da önemli olduğunu buldu. Yalnızca işi çoğaltan bir mekanizma birinci grubu çözer, ikincisinde ise kaynak israf eder.
+
+### Sıra İstatistikleri Argümanı
+
+Örnek olarak, her görevin bağımsız biçimde `p` olasılıkla bozulmuş bir makineye düştüğünü varsayalım. `N` görevli bir aşamanın en az bir straggler içerme olasılığı `1 - (1 - p)^N` olur. `p = 0.1%` için 100 görevli bir aşamanın bir straggler içerme olasılığı %9.5, 1.000 görevli bir aşamanınki %63.2, 5.000 görevli bir aşamanınki %99.3'tür. `p = 1%` için 200 görevli bir aşama bile %86.6'ya ulaşır. Makine başına seyrek görülen bir sorun, batch motorlarını kullanmaya değer kılan paralellik düzeyinde aşama başına neredeyse kesin bir soruna dönüşür.
+
+```mermaid
+xychart-beta
+    title "P(stage has at least one straggler), percent"
+    x-axis "Tasks in the stage" [10, 50, 100, 200, 500, 1000, 2000, 5000]
+    y-axis "Percent" 0 --> 100
+    line [1.0, 4.9, 9.5, 18.1, 39.4, 63.2, 86.5, 99.3]
+    line [9.6, 39.5, 63.4, 86.6, 99.3, 100, 100, 100]
+```
+*Bir aşamadaki en az bir görevin straggler olma olasılığı; görev başına örnek straggler olasılığı %0.1 (alt eğri) ve %1 (üst eğri), bağımsızlık varsayımıyla.*
+
+Eğriler, spekülasyonun neden sonradan eklenen bir optimizasyon olarak değil de ilk büyük ölçekli batch motorunda ortaya çıktığını açıklar. Kabaca yüz görevin altında straggler ara sıra görülen bir rahatsızlıktır; binin üstünde ise beklenen durumdur ve aşamanın süresi, scheduler'ın denk gelip dokunduğu en yavaş makine tarafından belirlenir. Paralelliği artırmak ortalama görevi hızlandırır, en yavaş görevin var olma olasılığını ise yükseltir; bu yüzden bir noktadan sonra kuyruk ele alınmadıkça işin süresi daha fazla makineyle iyileşmeyi bırakır. Bağımsızlık varsayımı bir yönde iyimser, diğer yönde kötümserdir: tıkanmış bir switch'in arkasındaki koca bir rack gibi korelasyonlu yavaşlık aynı anda birkaç straggler üretir; bilinen kötü makinelerden kaçınan bir scheduler ise `p`'yi zamanla düşürür.
+
+Production çalışmalarından gelen iki gözlem daha mekanizmayı şekillendirir. Facebook ve Bing cluster'larındaki küçük interaktif işler üzerine yapılan bir takip çalışması olan Dolly, o dönem kullanılan spekülasyondan sonra bile straggler'ların ortalamada işin medyan görevinden sekiz kat yavaş olduğunu ve ortalama iş süresini %47 uzattığını raporladı. Mantri ise outlier'ların medyan iş tamamlanma süresini %34 uzattığını raporladı. Bu ceza o kadar büyüktür ki, doğru göreve yöneltildiği sürece bir görevlik ek işe mal olan bir yedek, beklemekten neredeyse her zaman daha ucuzdur.
+
+## Tespit Et, Çoğalt, Hakemlik Yap, Öldür
+
+Spekülatif yürütme, bir aşamanın çalışan görevleri olduğu sürece tekrarlanan dört adımdır. Scheduler, çalışan görevlerden hangilerinin kardeşlerinden çok daha geç biteceğini periyodik olarak tahmin eder; en kötü adayların ikinci bir attempt'ini farklı makinelerde başlatır; bir attempt bittiğinde bir commit hakemi tam olarak bir attempt'in çıktısının görünür olmasına izin verir; scheduler da kalan attempt'leri öldürüp kısmi çıktılarını atar.
+
+```mermaid
+gantt
+    title One stage of a job, illustrative timings
+    dateFormat mm:ss
+    axisFormat %M:%S
+    section Typical tasks
+    Task 1 on node A           :done, t1, 00:00, 00:58
+    Task 2 on node B           :done, t2, 00:00, 01:01
+    Task 3 on node C           :done, t3, 00:00, 01:04
+    section Straggler
+    Task 4 on degraded node D  :crit, t4, 00:00, 04:00
+    section Backup
+    Task 4 backup on node E    :active, t4b, 03:00, 04:00
+    section Without speculation
+    Task 4 would have ended    :t4x, 00:00, 08:00
+```
+*Tek straggler'lı bir aşama, süreler dakika ve saniye cinsinden. Yedek, orijinal attempt medyan görev süresinin üç katı kadar çalıştığında (3:00) başlar ve bir dakika sonra biter; orijinal o anda öldürülür. Yedek olmasaydı straggler aşamanın bitişini 8:00'e çekecekti.*
+
+Grafik, her spekülasyon politikasının birbirine karşı takas ettiği iki niceliği gösterir. 0 anı ile yedeğin 180. saniyedeki başlangıcı arasındaki boşluk tespit gecikmesidir: scheduler "normal"i tanımlayacak kadar kardeş görev bitmeden bir görevin yavaş olduğunu bilemez ve ne kadar uzun beklerse o kadar emin olur ama o kadar az zaman kazandırır. Yedeğin kendi süresi olan 60 saniye ise yerine koyma maliyetidir; spekülasyon ancak tespit gecikmesi ile yerine koyma maliyetinin toplamı orijinalin kalan süresinden kısa olduğunda kazandırır. Bir spekülasyon politikasındaki geri kalan her şey (eşikler, üst sınırlar, yerleştirme) bu iki sayıyı inceltir.
+
+### Spekülasyon Neyi Garanti Eder, Neyi Etmez
+
+Motorun ön koşulları sağlandığında spekülasyon, aşamanın görünür çıktısının spekülasyonsuz bir çalıştırmanın üreteceğiyle aynı olmasını garanti eder: her partition'ın çıktısı tam olarak bir attempt'ten gelir ve aşağı akıştaki tüketiciler o attempt'in çıktısını görür, diğerinden hiçbir şey görmez. Kendi maliyetini de sınırlar, çünkü her uygulama görev başına eşzamanlı attempt sayısına ve aynı anda spekülasyona girebilecek görevlerin oranına bir üst sınır koyar.
+
+Daha hızlı bir aşamayı garanti etmez. Skew'lu bir göreve yöneltilen yedek orijinal kadar sürer, bozuk başka bir makineye yerleştirilen yedek yarışı kaybedebilir ve doymuş bir cluster'da başlatılan yedek, kazandıracağından daha uzun süre slot bekleyebilir. Kaybeden attempt'in hemen durmasını garanti etmez: öldürme (kill), I/O'da ya da native kodda bloklanmış olabilecek bir sürece iletilen bir istektir. En önemlisi, commit edilen çıktının dışındaki etkiler hakkında hiçbir şey garanti etmez. Bir veritabanına yazılan satırlar, bir mesaj broker'ına yayımlanan mesajlar, doğrudan nihai bir yola yazılan dosyalar ve harici servislere yapılan çağrılar attempt başına bir kez gerçekleşir ve commit hakemi bunları görmez.
+
+### Hangi Görevin Yavaş Olduğuna Karar Vermek
+
+Her uygulama aynı soruyu eksik bilgiyle yanıtlamak zorundadır: çalışan bir attempt'in geçen süresi ve raporladığı ilerleme göz önüne alındığında, taze bir attempt'in daha önce bitireceği kadar yavaş mıdır? Yanıtlar, her biri bir öncekinin zayıflığını gideren dört tasarım boyunca evrildi.
+
+Orijinal MapReduce uygulaması en kaba kuralı kullandı: bir işlem tamamlanmaya yaklaştığında master, devam eden tüm görevlerin yedek yürütmelerini planladı ve her görevi iki yürütmeden biri bittiğinde tamamlanmış saydı. Makale, mekanizmanın hesaplama kaynaklarını en fazla yüzde birkaç artıracak şekilde ayarlandığını ve sıralama benchmark'ının yedekler kapalıyken %44 daha uzun sürdüğünü raporlar. Faz sonunda çoğaltma, görev ilerlemesine dair bir model gerektirmez ve tam olarak bariyeri tutan görevleri hedefler; ancak uzun bir fazın başında başlayan bir straggler'a yardım edemez ve yavaş olanları değil yalnızca en son kalanları çoğaltır.
+
+İlk Hadoop bir ilerleme modeli ekledi. Her görev 0 ile 1 arasında bir ilerleme skoru raporluyordu: bir map için tüketilen girdinin oranı, bir reduce için ise copy, sort ve reduce fazlarının her biri için üçte bir. Bir görev, en az bir dakika çalışmışsa ve skoru kendi kategorisinin ortalamasının 0.2'den fazla altındaysa spekülasyon adayı oluyordu. Zaharia ve arkadaşları LATE (Longest Approximate Time to End) makalesinde bu kuralın sanallaştırılmış, heterojen cluster'larda çöken varsayımlara dayandığını gösterdi: node'ların işi kabaca aynı hızda yaptığı ve bir görevin sabit hızda ilerlediği varsayımları. Heterojenlik altında kural çok fazla görevi spekülasyona soktu, bitmek üzere olan görevleri spekülasyona soktu ve yedekleri orijinal kadar yavaş node'lara yerleştirdi. LATE, skor eşiğinin yerine kalan süre tahminini koydu: `progressRate = progress / elapsed` olmak üzere `(1 - progress) / progressRate`; ve tahmini bitişe en uzun süresi kalan görevi spekülasyona soktu. Yedekleri yalnızca kendi ilerlemesi 25. yüzdeliğin üzerinde olan node'larda başlattı, yalnızca ilerleme hızı 25. yüzdeliğin altında olan görevleri değerlendirdi ve eşzamanlı yedekleri slot'ların %10'uyla sınırladı. Makale, Amazon EC2 üzerindeki 200 sanal makinelik bir cluster'da yanıt sürelerinin iki kat iyileştiğini raporlar.
+
+Mantri, "yavaş mı" sorusundan "yeni bir attempt daha hızlı olur mu ve maliyeti ne" sorusuna geçti. Çalışan her görevin kalan süresini ve yeni bir attempt'in beklenen süresini girdi boyutundan ve tamamlanmış görevlerin gözlenen hızlarından tahmin etti; kalan süre yeni bir attempt'inkini açıkça aştığında görevi öldürüp yeniden başlattı (iki kopya çalıştırmak yerine orijinali öldürerek) ve yalnızca bir kopyanın daha önce bitme olasılığı bir eşiği aştığında görevi çoğalttı. Çoğaltmanın çözemeyeceği nedenlere de saldırdı: reduce görevlerini ağ tıkanıklığını gözeterek yerleştirdi ve yeniden hesaplaması pahalı olacak görevlerin çıktısını replike etti. Mantri, production'da iş tamamlanma sürelerinin yaklaşık %32 kısaldığını raporladı.
+
+Hadoop MapReduce 2, Spark ve Flink bu fikirlerin her biri sadeleştirilmiş bir türevini benimsedi. Hadoop'un `DefaultSpeculator`'ı LATE'i en yakından izler. Her turda, çalışan her görev için mevcut attempt'in tahmini bitiş zamanından şimdi başlatılacak taze bir attempt'in tahmini bitiş zamanını çıkarır; zaten iki attempt'le çalışan görevleri, tahmine göre yerine konacak attempt'ten önce bitecek görevleri ve ilerleme hızı ortalamadan `mapreduce.job.speculative.slowtaskthreshold` (varsayılan 1.0) standart sapma içinde kalan görevleri atlar. Ardından pozitif farkı en büyük olan tek görevi spekülasyona sokar; tur başına en fazla bir map ve bir reduce, ve yalnızca o türdeki her göreve bir container verildikten sonra; böylece spekülasyon asla ilk attempt'lerle yarışmaz. Hiçbir şey spekülasyona sokulmadığında turlar her saniye, bir spekülasyondan sonra ise her 15 saniyede çalışır. Toplam; 10 görev, tüm görevlerin %1'i ve çalışan görevlerin %10'u arasından en büyüğüyle sınırlıdır.
+
+Spark, quantile ve çarpan tabanlı bir kural kullanır. Bir arka plan thread'i her `spark.speculation.interval` (100 ms) sürede uyanır. Her aktif aşama için, başarıyla tamamlanmış görevlerin oranı `spark.speculation.quantile`'a ulaştığında başarılı görevlerin medyan süresini hesaplar ve geçen süresi bu medyanın `spark.speculation.multiplier` katını ve en az `spark.speculation.minTaskRuntime` (100 ms) değerini aşan her çalışan görevi spekülasyona uygun (speculatable) olarak işaretler. Spark 4.0'dan beri quantile varsayılanı 0.9, çarpan varsayılanı 3'tür; 4.0'dan önce 0.75 ve 1.5'ti ve migration rehberi bu değişikliği spekülasyonu daha az agresif yapmak olarak tanımlar. Spark 3.4'ten beri `spark.speculation.efficiency.enabled` (varsayılan true) ile eşiği aşan bir görev ancak aynı zamanda verimsizse spekülasyona sokulur: okunan kayıt hızı aşamadaki başarılı görevlerin ortalama hızının 0.75 katının altındadır ya da geçen süresi, hızından bağımsız olarak eşiğin iki katını aşmıştır. Makinesi yavaş olduğu için değil daha fazla kayda sahip olduğu için yavaş olan bir görevin erkenden çoğaltılmasını engelleyen şey bu hız kontrolüdür.
+
+Flink, batch işleri için spekülatif yürütmeyi 1.16 sürümünde ekledi ve yalnızca adaptive batch scheduler ile kullanılabilir. Slow-task detector'ı her saniye kontrol yapar; bir vertex'in yürütmelerinin %75'i bittiğinde bunların medyan yürütme süresini alır, bir dakikalık bir taban değerle 1.5 ile çarpar ve bu baseline'ın üzerindeki çalışan yürütmeleri işaretler. Yürütme süresi her yürütmenin girdi byte'larıyla ağırlıklandırılır; böylece iki kat girdili bir göreve kabaca iki kat süre tanınır. Bunun istisnaları, girdi hacminin bilinmediği source vertex'leri ve hybrid shuffle'dır. Flink yavaş görevin makinesini de şüpheli sayar: onu barındıran TaskManager varsayılan olarak bir dakikalığına bir blocklist'e alınır ve yeni attempt'ler yalnızca engellenmemiş makinelere dağıtılır.
+
+:::note[Tüm işler ve istekler için spekülasyon]
+Dolly aynı fikri bir seviye yukarıda uyguladı: cluster'ın küçük bir payını kullanan küçük interaktif işler için straggler'ları tespit etmeyi beklemek yerine gönderim anında her görevin tam klonlarını başlattı ve yaklaşık %5 ek kaynakla küçük işlerin %34 ile %46 arasında hızlandığını raporladı. İstek düzeyindeki karşılığı, yani kuyruk gecikmesini kısaltmak için bir gecikmeden sonra bir RPC'nin ikinci kopyasını göndermek, [Hedged Request'ler ve Kuyruk Gecikmesi Toleransı](/distributed-systems/tr/resilience/protection-patterns/hedged-requests/) sayfasında ele alınır.
+:::
+
+### Tam Olarak Bir Attempt'i Commit Etmek
+
+Aynı görevin iki attempt'i aynı mantıksal çıktıyı yazar; bu yüzden motorun, bunlardan tam olarak birinin çıktıyı yayımlamasına izin veren bir hakeme ihtiyacı vardır. Her attempt, attempt kimliğiyle adlandırılmış özel bir konuma yazar ve ancak en sonda çıktısını görünür yapmak için izin ister. Aşağıdaki görev düzeyindeki durum makinesi, scheduler'ın bir görevi spekülasyon boyunca nasıl izlediğini gösterir.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> Running: first attempt launched
+    Running --> Speculatable: elapsed time above threshold
+    Speculatable --> TwoAttempts: backup launched on another host
+    TwoAttempts --> Running: one attempt fails, the other continues
+    Running --> Pending: only attempt fails, retry
+    Running --> Succeeded: attempt commits
+    TwoAttempts --> Succeeded: first commit wins, other attempt killed
+    Succeeded --> [*]
+```
+*Spekülasyon altında tek bir görevin scheduler gözünden yaşam döngüsü. Spark ve Hadoop en fazla iki eşzamanlı attempt'e izin verir; Flink'in sınırı yapılandırılabilir ve varsayılanı ikidir.*
+
+Diyagramın üç özelliği production'da önemlidir. Uygulamalar üçüncü bir eşzamanlı attempt'i reddeder; bu, görev başına ek işi aynı anda tek bir ek yürütmeyle sınırlar. `TwoAttempts` durumundaki bir attempt'in hata vermesi görevi başarısız yapmaz; hayatta kalan attempt çalışmaya devam eder, yani spekülasyon bazı düpedüz hataları da maskeler. Ve `TwoAttempts`'ten `Succeeded`'a giden yol yalnızca "önce bitirdi"den değil, bir commit kararından geçer: bir attempt hesaplamasını önce bitirip, başka bir attempt zaten yetkilendirilmişse commit'i yine de kaybedebilir.
+
+Spark'ta hakem, driver'daki `OutputCommitCoordinator`'dır. Bir görev Hadoop tarzı dosya çıktısını commit etmeden önce driver'a `s` aşamasının `p` partition'ını commit edip edemeyeceğini sorar; driver soran ilk attempt'i o partition için yetkili committer olarak kaydeder ve sonraki tüm istekleri reddeder. Aşağıdaki sıralama, orijinal bir attempt ile yedeği arasındaki bir yarışı gösterir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver commit coordinator
+    participant A0 as Attempt 0 on node D
+    participant A1 as Attempt 1 on node E
+    participant FS as Output storage
+    A0->>FS: write part file to attempt-0 temp dir
+    A1->>FS: write part file to attempt-1 temp dir
+    A1->>D: canCommit(stage 3, partition 17, attempt 1)
+    D-->>A1: true, attempt 1 recorded as committer
+    A1->>FS: commitTask, move temp file into place
+    A1-->>D: task succeeded
+    D->>A0: kill, another attempt succeeded
+    alt attempt 0 reaches commit before the kill lands
+        A0->>D: canCommit(stage 3, partition 17, attempt 0)
+        D-->>A0: false
+        A0->>FS: abortTask, delete attempt-0 temp dir
+    else kill lands first
+        Note over A0,FS: attempt-0 temp dir removed by task abort or job cleanup
+    end
+```
+*Spark'ta orijinal bir attempt ile spekülatif yedeği arasındaki commit hakemliği. Yarış, hangi attempt'in hesaplamayı önce bitirdiğine göre değil, 3. adımda coordinator'da karara bağlanır.*
+
+1. ve 2. adımlar zararsızdır, çünkü her attempt yalnızca kendi dizinine yazar. 3. adım linearizasyon noktasıdır: coordinator'ın kilit altındaki check-and-set işlemi kazananı belirler ve aynı partition için sonraki her istek reddedilir. `alt` bloğu, kazananın başarısı ile kaybedenin ölümü arasındaki pencereyi kapsar: kaybeden attempt kill ulaşmadan commit'ine varırsa reddedilir ve kendi geçici çıktısını iptal eder (abort); aksi hâlde kill onu keser ve temizlik dizini kaldırır. Yetkili committer'ın kendisi 4. adımdan sonra ama başarısını bildirmeden önce hata verirse, coordinator yetkiyi temizler ve başka bir attempt commit edebilir; bu ancak committer'ın görev commit'i atomikse güvenlidir ve bu koşul hata bölümünde incelenir.
+
+Hadoop MapReduce 2, aynı protokolü bir görev attempt'i ile onun ApplicationMaster'ı arasında uygular: yazmayı bitiren bir attempt commit'e hazır olduğunu bildirir ve izin ister; ApplicationMaster commit iznini soran ilk attempt'e verir, diğerlerini reddeder. Shuffle map görevleri her iki motorda da commit protokolüne ihtiyaç duymaz, çünkü çıktıları referansla tüketilir: driver ya da ApplicationMaster ilk başarılı attempt'in map çıktısının konumunu kaydeder ve sonraki tamamlanmaları yok sayar; bu, MapReduce makalesinin tekrarlanan map tamamlanmaları için tarif ettiği davranışın aynısıdır.
+
+### İlk Bitiren Kazanır Kuralı Neden Doğrudur
+
+Argüman dört öncüle dayanır. Birincisi, iki attempt da aynı deterministik fonksiyonun aynı değişmez (immutable) girdi üzerindeki yürütmeleridir; dolayısıyla hangisi commit ederse etsin, tek bir yürütmenin üreteceği çıktıyı üretir. Bu, hatadan sonra yeniden yürütmeyi güvenli kılan determinizm öncülünün aynısıdır ve [MapReduce sayfasında](/distributed-systems/tr/data-processing/batch-processing/mapreduce/) tartışılır. İkincisi, her attempt'in yazdıkları commit'e kadar özel bir isim alanında yalıtılır; dolayısıyla kaybedenin kısmi çıktısı asla görünmez. Üçüncüsü, commit kararı tek bir otoritedeki tek bir check-and-set'tir; dolayısıyla partition başına en fazla bir attempt yetkilendirilir, görev commit'inin kendisi de atomiktir ve yetkili attempt'in çıktısı ya tamamen görünür ya hiç görünmez. Dördüncüsü, görevin commit'ten geçen çıktının dışında hiçbir etkisi yoktur.
+
+Bu öncüller sağlandığında, iki attempt'in herhangi bir iç içe geçişi (interleaving) yalnızca commit eden attempt'in var olduğu bir çalıştırmaya denktir ve kaybeden hiç planlanmamış gibi davranır. Her öncül bağımsız olarak çöker ve her çöküş farklı bir belirti üretir: determinizm eksikliği, spekülasyonlu ve spekülasyonsuz çalıştırmalar arasında farklı çıktılar üretir; yalıtılmamış bir yazıcı iki attempt'in dosyalarının karışımını üretir; atomik olmayan bir commit, commit sırasındaki bir hatadan sonra çift ya da kesik dosyalar üretir; harici bir yan etki başka bir sistemde çift satırlar ya da mesajlar üretir. Bu hataların hiçbiri motor tarafından görülmez; motor her durumda başarı raporlar.
+
+### Örnek Hesap: Spark Üzerinde 1.000 Görevli Bir Aşama
+
+Her biri tek slot'lu 1.000 görevden oluşan bir aşama varsayalım; tüm görevler 0 anında başlasın. Sağlıklı görevler 50 ile 70 saniye arasında sürsün ve medyan 60 saniye olsun. Her görev %0.5 olasılıkla bozuk bir node'a düşsün ve orada sekiz kat yavaş, 480 saniyede çalışsın. Tüm sayılar örnek amaçlıdır; yavaşlama katsayısı Dolly'nin raporladığı ortalama sekiz katı yansıtır.
+
+Spekülasyon olmadan en az bir görevin straggler olma olasılığı `1 - 0.995^1000`, yani %99.3'tür ve beklenen straggler sayısı beştir. Aşama neredeyse her zaman 480. saniyede, medyanın sekiz katında biter.
+
+Spark 4 varsayılanlarıyla scheduler 900 görevin (quantile 0.9) başarıyla bitmesini bekler; bu dağılımda bu, yaklaşık 68. saniyede gerçekleşir. Başarılı görevlerin medyanı yaklaşık 60 saniyedir, dolayısıyla eşik `3 * 60 = 180` saniyedir. Beş straggler eşiği 180. saniyede geçer; 100 ms'lik tek bir tarama içinde speculatable olarak işaretlenir ve yedekleri başka host'larda başlar. Kayıtları ortalama hızın sekizde biriyle okuyan bir straggler verimlilik kontrolünü geçemez, dolayısıyla hemen uygun hâle gelir. Yedekler yaklaşık 60 saniye sürer ve yaklaşık 240. saniyede kazanır; orijinaller o anda öldürülür. Aşama 480 yerine 240. saniyede biter. 4.0 öncesi varsayılanlarla (quantile 0.75, çarpan 1.5) eşik 90 saniye olur ve aşama 150. saniye civarında biterdi.
+
+Maliyet tarafı sezginin söylediğinden küçüktür. Beş yedek yaklaşık 300 slot-saniye tüketir; aşamadaki yaklaşık 60.000 slot-saniyelik faydalı işe göre bu %0.5'lik bir ek yüktür. Orijinallerin her birinin 240 saniyesi çöpe gider, ama spekülasyon olmasaydı 480 saniye çalışacaklardı; yani bu senaryoda spekülasyon aşamanın toplam slot-saniyesini azaltır ve boştaki 995 slot'u 240 saniye daha erken başka işlere bırakır.
+
+Daha az agresif varsayılanın var olma nedeni yanlış pozitiflerdir. Sağlıklı görev süreleri şekil parametresi 0.5 olan log-normal bir dağılıma sahip olsaydı (bu da örnek amaçlı), sağlıklı görevlerin %20.9'u medyanın 1.5 katını, %1.4'ü ise 3 katını aşardı. Yalnızca quantile'a ulaşıldığında hâlâ çalışan görevler spekülasyona girebilir; ama görev süreleri doğal olarak değişken olan bir cluster'da eski varsayılanlar hiç straggler olmayan pek çok görev için yedek başlatıyordu. Daha yüksek çarpan, gerçek straggler'ların daha geç kurtarılmasını çok daha az boşa giden yedekle takas eder.
+
+Şimdi tek bir varsayımı değiştirelim: yavaş görev bozuk bir node'da değil, ağır bir anahtar yüzünden medyanın sekiz katı girdi tutuyor olsun. Kayıt hızı normal olduğu için verimlilik kontrolü onu 180. saniyede reddeder. `2 * 180 = 360`. saniyede uzun çalışma katsayısı onu yine de spekülasyona sokar. Yedek aynı sekiz kat girdiyi işlemek zorundadır ve 840. saniyede bitecektir; orijinal 480. saniyede biter ve yedek öldürülür. Aşama her iki durumda da 480. saniyede biter ve spekülasyon hiçbir şey öğrenmeden 120 slot-saniye harcamış olur.
+
+## Uygulamalar ve Aralarındaki Farklar
+
+Motorlar tespit et, çoğalt, hakemlik yap, öldür yapısını paylaşır; ama varsayılanlarında, neyi yavaşlık kanıtı saydıklarında ve yavaş makineye nasıl davrandıklarında ayrışırlar.
+
+| Sistem | Tespit kuralı | Makineye yaklaşım | Varsayılan | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Google MapReduce (2004) | Faz sonuna yakın, devam eden tüm görevleri yedekle | Normal planlamanın ötesinde yok | Açık | Uzun fazlı ve deterministik görevli homojen cluster'lar |
+| Hadoop MapReduce 2 | LATE tarzı en büyük tahmini kazanç, tur başına tür başına bir | Spekülasyon için dışlanmaz | Map ve reduce için açık | Mevcut Hadoop pipeline'ları; yan etkili görevler için iş bazında kapatın |
+| Mantri (Bing, araştırma) | Kalan süre ile yeni attempt'in beklenen süresi; öldür-yeniden başlat ya da çoğalt | Ağı gözeten yerleştirme, çıktı replikasyonu | Yalnızca production'a özel sistem | Nedene duyarlı azaltım için tasarım referansı |
+| Apache Spark | Bir quantile tamamlandıktan sonra medyanın çarpan katını aşan süre; kayıt hızı kontrolü | Yeni attempt asla zaten bir attempt çalıştıran host'ta değil | Kapalı | Committer üzerinden yazan deterministik görevli büyük aşamalar |
+| Apache Flink batch (1.16+) | %75 bittikten sonra girdi byte'larıyla ağırlıklı süre ile medyanın 1.5 katı | Yavaş node 1 dk blocklist'e alınır | Kapalı | Adaptive scheduler üzerinde spekülasyona uygun sink'li batch işleri |
+| Dolly (araştırma) | Yok; küçük işleri başlangıçta klonla | Klonlar makinelere yayılır | Araştırma prototipi | Boş kapasiteli cluster'larda küçük interaktif işler |
+
+Varsayılanlar açısından aykırı olan Hadoop'tur: spekülasyon hem map'ler hem reduce'lar için açıktır; [MapReduce sayfasındaki](/distributed-systems/tr/data-processing/batch-processing/mapreduce/) Hadoop yapılandırma referansının harici etkili görevler için onu kapatmayı önermesinin nedeni budur. Spark ve Flink onu kapalı bırakır ve operatörün bilinçli olarak açmasını ister; bu tercih, iş yüklerinin ne kadarının bir dosya committer'ı dışındaki sistemlere yazdığını yansıtır.
+
+### Spark'ta Spekülasyon Davranışını Belirleyen Ayarlar
+
+| Parametre | Varsayılan | Etki | Öneri |
+|---|---|---|---|
+| `spark.speculation` | false | Tüm aşamalar için spekülasyonu açar | Sink'leri denetledikten sonra cluster genelinde değil, uygulama bazında açın |
+| `spark.speculation.quantile` | 0.9 (4.0 öncesi 0.75) | Bir aşama kontrol edilmeden önce başarılı olması gereken görev oranı | Az dalgalı (wave) aşamalar için düşürün; yüksek değerler tespiti geciktirir |
+| `spark.speculation.multiplier` | 3 (4.0 öncesi 1.5) | Medyan başarılı sürenin katı olarak eşik | Yalnızca sağlıklı görev süreleri dar bir aralıktaysa düşürün |
+| `spark.speculation.minTaskRuntime` | 100 ms | Altında hiçbir görevin spekülasyona girmediği taban | Görevler kısa ve başlatma maliyeti baskınsa onlarca saniyeye çıkarın |
+| `spark.speculation.task.duration.threshold` | tanımsız | Görev sayısı tek bir executor'ın slot sayısını aşmayan aşamalar için mutlak eşik | Aksi hâlde quantile'a hiç ulaşamayan küçük aşamalar için ayarlayın |
+| `spark.speculation.efficiency.enabled` | true (3.4+) | Spekülasyondan önce düşük kayıt hızı ya da eşiğin iki katını şart koşar | Açık tutun; skew'lu görevleri erken spekülasyona sokmaya karşı korumadır |
+| `spark.task.reaper.enabled` | false | Öldürülen görevleri izler, durmazlarsa executor'ı öldürebilir | Öldürülen attempt'ler kaynak tutuyor ya da yazmaya devam ediyorsa açın |
+
+```text
+# spark-defaults.conf for a batch job that writes only through a file committer
+spark.speculation                                  true
+# Spark 4 defaults, shown explicitly; 0.75 and 1.5 were the pre-4.0 values
+spark.speculation.quantile                         0.9
+spark.speculation.multiplier                       3
+# ignore tasks shorter than this; their backups cannot save meaningful time
+spark.speculation.minTaskRuntime                   30s
+# let one-wave stages with few tasks be speculated after an absolute duration
+spark.speculation.task.duration.threshold          10min
+# stop killed attempts that ignore interruption, after 120 s
+spark.task.reaper.enabled                          true
+spark.task.reaper.killTimeout                      120s
+```
+
+Snippet'teki belgelenmiş varsayılanlar dışındaki değerler örnek amaçlıdır. İkisi, varsayılan kuraldaki kör noktalara yöneliktir. Görev sayısı tek bir executor'ın slot sayısından küçük olan bir aşama, anlamlı bir medyan hesaplayacak kadar tamamlanma biriktiremez; tek görevli bir aşama ise mutlak bir süre eşiği ayarlanmadıkça hiç spekülasyona girmez. Task reaper ise bir kill isteği ile durmuş bir attempt arasındaki boşluğu ele alır; hata bölümü buna geri döner.
+
+:::tip[Spekülasyon başarısız olsa bile straggler'ları görünür kılar]
+Spark'ın driver log'u speculatable olarak işaretlenen her görevi host'uyla birlikte kaydeder; aşamanın görev tablosu spekülatif attempt'leri işaretler ve kaybedenleri "another attempt succeeded" nedeniyle öldürülmüş olarak gösterir. Bir gün boyunca speculatable görevleri host'a göre gruplamak, bir veri platformunun sahip olduğu en ucuz gray failure dedektörlerinden biridir: tekrar tekrar görünen bir host, tüm sağlık kontrollerini geçse bile bozulmuştur. Flink aynı sinyali `numSlowExecutionVertices` gauge'u ve orijinallerinden önce biten yedekleri sayan `numEffectiveSpeculativeExecutions` sayacıyla sunar.
+:::
+
+## Diğer Kuyruk Azaltma Tekniklerine Karşı Ödünleşimler
+
+Spekülasyon, bir aşamanın en yavaş görevini beklemesini önlemenin birkaç yolundan biridir. Doğru seçim, yavaşlığın makineye mi işe mi ait olduğuna ve görevin güvenle iki kez çalışıp çalışamayacağına bağlıdır.
+
+| Teknik | Neyi çözer | Maliyet | Ne zaman çöker | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Spekülatif yedek attempt'ler | Yavaş makineler, geçici çekişme | Yüzde birkaç ek slot; iki attempt güvenliği gerekir | Yavaşlık girdiyi izler; committer dışında yan etkiler | Paylaşılan cluster'larda deterministik görevli büyük aşamalar |
+| Öldür ve yeniden başlat (Mantri tarzı) | Toparlanmayacak bir makinedeki görevler | Orijinalin ilerlemesi kaybolur | Orijinal bitmeye yakındı | Açık hata sinyalleri veren makinelerdeki uzun görevler |
+| Başlangıçta klonlama (Dolly tarzı) | Küçük, kısa işlerdeki straggler'lar | İşin görevlerinin tam çoğaltılması | Büyük işler, çekişmeli cluster'lar | Boş kapasiteli, gecikmeye duyarlı küçük işler |
+| Kötü node'ları dışlamak | Tekrarlayan suçlular | Dışlandığı sürece kaybedilen kapasite | Yavaşlık geçici ya da cluster geneli | Kalıcı donanım hataları; spekülasyonla birleştirin |
+| Ağır partition'ları bölmek | Veri skew'u | Ek planlama, birleştirme adımı | Yavaşlık makineden | Skew'lu join'ler ve aggregation'lar, skew sayfasına bakın |
+| Daha küçük görevler, daha fazla dalga | İkisi de, kısmen | Görev başına planlama ek yükü | Görevler başlatma maliyetinden kısa olur | Az sayıda uzun görevli aşamalar |
+| Hatada timeout ve retry | Askıda kalan görevler | Harekete geçmeden tam bir timeout bekler | Görev askıda değil, yavaş | Yavaşlığı değil askıda kalmayı tespit etmek |
+
+Daha küçük görevler, genellikle gördüğünden daha fazla ilgiyi hak eder. Bir aşama birkaç dalga hâlinde kısa görevlerle çalışıyorsa, bir straggler yalnızca kendi slot'unu geciktirir, diğer slot'lar kalan görevleri üstlenir ve sondaki bir straggler uzun bir görevin değil kısa bir görevin süresine mal olur. Fazla partition'lama (over-partitioning) mevcut olan en ucuz ve en güvenli straggler azaltma yöntemidir; sınırı da görev başına ek yük ile [Dağıtık Sıralama](/distributed-systems/tr/data-processing/batch-processing/distributed-sort/) sayfasında analiz edilen daha fazla partition'ın shuffle maliyetidir. Spekülasyon, işi üstlenecek başka slot'un kalmadığı son dalgada onu tamamlar.
+
+Node dışlama ve spekülasyon da birbirinin yerine geçmez, birbirini tamamlar. Dışlama, bilinen kötü bir makinede yeni iş planlamayı durdurur ama orada zaten çalışan bir göreve hiçbir şey yapmaz; spekülasyon o görevi kurtarır ama dışlama olmadan bir sonraki görev aynı makineye düşebilir. Flink ikisini, yavaş görevin node'unu blocklist'e alarak birleştirir; Spark'ın dışlama mekanizması ise yavaşlığa değil görev hatalarına tepki verir, dolayısıyla yavaş ama başarılı bir executor görev almaya devam eder.
+
+## Production'daki Hata Modları
+
+Spekülasyonun hatalarının ortak bir özelliği vardır: motor başarı raporlar. Hasar başka bir sistemde yanlış veri, boşa harcanan kapasite ya da hızlanmayan bir aşama olarak ortaya çıkar; dolayısıyla tespit, işin çıkış durumunun dışındaki metriklere dayanır.
+
+### Çift Harici Yan Etkiler
+
+Tetikleyici: spekülasyon açıkken bir veritabanına yazan, bir mesaj broker'ına yayımlayan, harici bir API'yi çağıran ya da committer dışında bir dosyaya ekleme yapan bir görev. Belirtiler: görevleri spekülasyona giren partition'larda yoğunlaşan çift satırlar ya da mesajlar; kaynağı küçük ve değişken bir miktar aşan aşağı akış sayımları; yalnızca yavaş node'ların olduğu çalıştırmalarda görülen sorunlar. Tespit: işin spekülasyona giren görev indekslerini (event log'dan ya da görev tablosundan) çift kayıtlı partition'larla eşleştirin; hedefte doğal anahtar başına satır sayın. Azaltma: yazmayı girdiden türetilen anahtarlarla idempotent yapın, upsert kullanın, transactional bir sink üzerinden yazın ya da aşama için spekülasyonu kapatın. Kurtarma: doğal anahtar üzerinden tekilleştirin ya da işin çıktı aralığını silip yeniden çalıştırın.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver
+    participant A0 as Attempt 0 on slow node
+    participant A1 as Attempt 1 backup
+    participant DB as External database
+    D->>A0: launch task 17
+    A0->>DB: INSERT batch 1 of 10, autocommit
+    A0->>DB: INSERT batch 2 of 10, autocommit
+    Note over A0: node degrades, attempt 0 slows sharply
+    D->>A1: launch speculative copy of task 17
+    loop batches 1 to 10
+        A1->>DB: INSERT batch, autocommit
+    end
+    A1-->>D: task 17 succeeded
+    D->>A0: kill, another attempt succeeded
+    A0->>DB: INSERT batch 3 of 10, already in flight
+    Note over DB: batches 1 to 3 of partition 17 now stored twice
+```
+*Doğrudan bir görevden yazılan bir veritabanında satırları çoğaltan spekülatif bir yedek. Motorun commit coordinator'ına hiç danışılmaz, dolayısıyla iş başarı raporlar.*
+
+Diyagram, commit coordinator'ın neden yardım edemediğini gösterir. 2. ve 3. adımlar, Spark görevin yavaş olduğunu bilmeden önce veritabanında satırları commit eder; 5. adımdaki yedek on batch'in tamamını tekrarlar; 8. adım ise kill'den sonra gelir, çünkü zaten yolda olan bir JDBC çağrısı temiz biçimde kesilmez. Motordaki hiçbir şey 17 numaralı partition'ın üç batch'i iki kez yazdığını kaydetmez. Çarelerin hepsi tekilleştirmeyi veritabanına taşır: girdi kaydından türetilen deterministik bir primary key çift insert'ü etkisiz bir upsert'e çevirir; iş sonunda atomik olarak yerine geçirilen bir staging tablosu ise veritabanı yazımını commit edilmiş bir çıktıya dönüştürür. Genel teknikler [Idempotency](/distributed-systems/tr/communication/api-gateway/idempotency/) ve [At-Least-Once, At-Most-Once ve Exactly-Once Semantiği](/distributed-systems/tr/communication/async-messaging/delivery-semantics/) sayfalarında ele alınır.
+
+:::danger[Spekülasyon committer'ı atlayan yazımları sessizce çoğaltır]
+Harici bir sisteme bir çıktı committer'ı yerine doğrudan yazan her görev, yazımlarını attempt başına bir kez yürütür. Spekülasyon açıkken tek bir yavaş node, bir partition'ın yazımlarının bir kısmını çoğaltmaya yeter ve iş yine de başarı raporlar. Spekülasyonu açmadan önce her sink'i denetleyin: JDBC yazımları, mesaj broker'ı producer'ları, `foreachPartition` içindeki HTTP çağrıları ve nihai yollara yazılan dosyalar. Flink, sink'i eşzamanlı attempt'leri desteklediğini bildirmeyen hiçbir görevi spekülasyona sokmayarak bunu zorunlu kılar; Spark ve Hadoop kılmaz.
+:::
+
+### Atomik Olmayan Committer'lar
+
+Tetikleyici: görev commit'i tek bir atomik adım değil bir işlem dizisi olan bir committer (Hadoop'un `FileOutputCommitter` algoritma sürüm 2'si ya da bir object store üzerindeki rename tabanlı herhangi bir committer) ile commit sırasında hata veren bir attempt'in birleşimi. Coordinator bu durumda başarısız committer'ın yetkisini temizler ve diğer attempt'in commit etmesine izin verir; ama başarısız committer'ın kısmen taşınmış dosyaları yerinde kalır. Yavaş rename'lerden kaçınmak için doğrudan nihai S3 konumuna yazan Spark'ın `DirectParquetOutputCommitter`'ı, SPARK-10063 spekülasyon açıkken orijinal bittikten sonra başarısız olan spekülatif bir attempt'in orijinalin doğru dosyasının üzerine kısmi çıktı yazabildiğini gösterdikten sonra kaldırıldı. Belirtiler: başarı işaretçisi bulunan bir dizinde çift ya da kesik part dosyaları. Tespit: partition başına dosya sayılarını ve kayıt sayılarını görev çıktı metrikleriyle karşılaştırmak. Azaltma: kullanılan depolama için commit'i atomik olan committer'lar kullanmak; bunlar [MapReduce sayfasının](/distributed-systems/tr/data-processing/batch-processing/mapreduce/) çıktı commit bölümünde anlatılır.
+
+### Straggler Sanılan Skew
+
+Tetikleyici: yavaş görevleri girdi hacmi yüzünden yavaş olan, spekülasyonun açık olduğu ve verimlilik kontrolünün kapalı ya da uygulanamaz olduğu bir aşama. Belirtiler: her çalıştırmada aynı görev indeksleri üzerinde, her yarışı kaybeden ve orijinal lehine "another attempt succeeded" ile öldürülen spekülatif attempt'ler; aşama süresinde hiçbir kısalma yok. Tespit: spekülasyona giren bir görevin girdi kayıtlarının ya da shuffle read byte'larının aşama medyanının çok üzerinde olması; sıfıra yakın bir spekülasyon kazanma oranı. Azaltma: skew'u salting, bölme ya da adaptive query execution'ın skew-join işlemesiyle düzeltmek; Flink'te girdi ağırlıklı dedektör, source'lar hariç, daha büyük girdileri zaten indirimli değerlendirir.
+
+### Cluster Genelinde Doygunluk Altında Spekülasyon
+
+Tetikleyici: slot'ları tamamen tahsis edilmiş, dolayısıyla her yedeğin başka bir aşamanın ya da işin ilk attempt'inin yerini aldığı veya kuyrukta beklediği bir cluster. Cluster homojen biçimde yavaşladığında quantile'a göreli kurallar doğru biçimde hiçbir şey yapmaz, çünkü medyan da yavaşlar. Hasar kısmi doygunluk altında oluşur: node'ların bir alt kümesi ısınır, oradaki görevler eşiği geçer ve yedekleri kalan node'lara yük ekleyerek onları yavaşlatır ve daha fazla yedeği tetikler. Bu, [Retry Fırtınaları ve Metastabil Hatalar](/distributed-systems/tr/resilience/flow-control/retry-storms-metastable-failures/) sayfasında anlatılan iş amplifikasyonunun küçük ölçekli bir örneğidir. Belirtiler: görevlerin yüzde birkaçının üzerinde spekülatif attempt, artan bekleyen görev sayıları ve spekülasyon açıkken kötüleşen iş süreleri. Tespit: dakika başına spekülatif attempt sayısı ve kazananların oranı, cluster kullanımına karşı çizilerek. Azaltma: üst sınırlara güvenmek (Hadoop'un %1 ve %10 sınırları, Spark'ın iki attempt sınırı ve daha yüksek varsayılan çarpanı), spekülasyonu yalnızca ihtiyaç duyan uygulamalarda açık tutmak ve sıcak node'lardaki çekişmeyi gidermek.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Scheduler
+    participant H as Hot nodes
+    participant C as Healthy nodes
+    Note over H: co-located job saturates disks on 20 percent of nodes
+    S->>H: tasks on hot nodes exceed 3x median
+    S->>C: launch backups for those tasks
+    Note over C: backups compete with first attempts already running
+    C-->>S: first attempts on healthy nodes slow down
+    S->>C: more tasks cross the threshold, more backups
+    Note over S,C: speculative attempts climb, median rises, stage slows
+    S->>S: cap on concurrent backups reached
+    Note over S,C: amplification stops at the cap, not at the cause
+```
+*Kısmi bir aşırı yükü büyüten spekülasyon. Her yedek yükü sıcak node'lardan sağlıklı olanlara taşır ve kademeli çöküşü sezgisel kural değil üst sınır sonlandırır.*
+
+Akış, üst sınırların neden var olduğunu ve neden kaba olduklarını gösterir. 1. ile 3. adımlar tasarlandığı gibi çalışan spekülasyondur. 4. adım dönüm noktasıdır: sağlıklı node'lar yedekleri üstlenir, kendi görevleri yavaşlar ve 5. adımda eşik onları da yakalar. Medyana göreli bir eşik yavaşlamayla birlikte sonunda yükselir ve bu döngüyü sönümler; ama yükselmeden önce başlatılan yedekler yerinde kalır. Büyümeyi yalnızca 6. adımdaki üst sınır durdurur ve bunu sıcak node'lardaki asıl çekişmeyi kaldırarak değil, daha fazla yardımı reddederek yapar.
+
+### Korelasyonlu Yavaşlık ve Zombi Attempt'ler
+
+İki hata modu daha kısa ama yaygındır. Aynı derecede yavaş yedekler, neden ortak olduğunda ortaya çıkar: iki attempt da aynı aşırı yüklü depolama node'undan ya da hız sınırlı bir object store prefix'inden okur, ikisi de aynı tıkanmış rack'te çalışır ya da yavaşlık görevin çağırdığı harici bir servisten gelir. Yalnızca orijinal host'tan kaçınan yerleştirme kuralları burada işe yaramaz; sinyal, ilerleme hızı orijinalinkiyle aynı olan spekülatif attempt'lerdir ve çözüm ortak bağımlılıktadır.
+
+Zombi attempt'ler, kill işleminin işbirliğine dayalı olmasından kaynaklanır. Spark bir attempt'i bir bayrak set ederek ve thread'ini interrupt ederek öldürür; native I/O'da, bir JDBC çağrısında ya da interrupt'ı hiç kontrol etmeyen bir döngüde bloklanmış kod çalışmaya, bellek ve bağlantı tutmaya ve en kötü durumda yazmaya devam eder. Belirti, aktif görev sayısı öldürülmüş görevleri de içeren executor'lar ve bir aşama tamamlandıktan sonra serbest bırakılmayan bellektir. `spark.task.reaper.enabled` öldürülen görevleri izler ve `spark.task.reaper.killTimeout` ile birlikte, bir görev timeout içinde durmamışsa tüm executor'ı öldürür.
+
+:::caution[Spekülasyon en çok ihtiyaç duyan aşamaları kapsamaz]
+Görev sayısı quantile'ın anlamlı biçimde örnekleyebileceğinden az olan bir aşama Spark'ın varsayılan kuralıyla asla spekülasyona girmez; tek görevli bir aşama ise `spark.speculation.task.duration.threshold` ayarlanmadıkça tamamen atlanır. Nihai aggregation aşamaları, küçük boyut (dimension) tablosu yazımları ve coalesce edilmiş çıktılar tam olarak bu aşamalardır ve oradaki bir straggler, görünürde hiçbir yedek olmadan tüm işi geciktirir. Spekülasyonun işi koruduğunu varsaymadan önce kritik yoldaki aşamaların görev sayılarını kontrol edin.
+:::
+
+## Spekülasyon Ne Zaman Açılmalı, Ne Zaman Açılmamalı
+
+Aşağıdakilerin tümü sağlandığında spekülasyonu açın: aşamalar yüzlerce ya da daha fazla görev içeriyor, dolayısıyla aşama başına straggler olasılığı yüksek; görevler değişmez girdinin deterministik fonksiyonları; her çıktı atomik ve hakemli bir committer'dan geçiyor ya da sink yapısı gereği idempotent; cluster, makine düzeyinde yavaşlığın sık görüleceği kadar paylaşımlı ya da heterojen; ve yüzde birkaçlık ek attempt için yeterli pay var. Bu koşullar altında spekülasyon, örnek hesabın gösterdiği gibi, aşama kuyruklarını genellikle önlediği israftan daha düşük bir maliyetle kısaltır.
+
+Aşağıdaki durumlarda açmayın ya da etkilenen aşama veya iş için kapatın. Harici sistemlere idempotent olmadan yazan görevler yazımları çoğaltır. Yavaş görevleri girdileri yüzünden yavaş olan aşamalar hiçbir şey kazanmaz ve yeniden partition'lama ile düzeltilmelidir; bu, [Skew ve Hot-Spot Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasının konusudur. Tam tahsise yakın çalışan cluster'lar yedekleri çekişmeye dönüştürür. Bir yedeği başlatmanın görevin önemli bir kesrine mal olduğu çok kısa görevler, daha fazla dalgayla daha iyi ele alınır. Yeniden oynatılamayan (replayable olmayan) kaynaklardan okuyan ya da okuması mesaj onaylamak (acknowledge) gibi yan etkiler taşıyan görevler iki kez çalışamaz. Straggler'ları ortak bir harici bağımlılıktan gelen işler, daha fazla çağıran değil, bağımlılığın düzeltilmesini gerektirir.
+
+Spekülasyonu retry ile karıştırmayın. Bir retry, bir attempt başarısız olduktan sonra başlar ve motorların hata toleransı mekanizmalarının konusudur; spekülatif bir attempt ise orijinal hâlâ hayattayken başlar ve onunla yarışır. İkisi de bir görevin birden fazla kez güvenle çalışabilmesini gerektirir; ama yalnızca spekülasyon iki attempt'in eşzamanlı çalışabilmesini gerektirir ve bu daha güçlü bir koşuldur: ardışık retry'lara dayanan idempotent bir sink, iki yazıcı iç içe geçtiğinde yine de veriyi bozabilir. Akış motorları yavaş görev sorunuyla farklı biçimde karşılaşır, çünkü bir akış görevi asla bitmez ve yavaşlığı geç bir tamamlanma olarak değil backpressure olarak ortaya çıkar; bu durum [Apache Flink](/distributed-systems/tr/data-processing/stream-processing/apache-flink/) sayfasında ele alınır.
+
+## İleri Okuma
+
+- Jeffrey Dean and Sanjay Ghemawat, *MapReduce: Simplified Data Processing on Large Clusters*, OSDI, 2004.
+- Matei Zaharia, Andy Konwinski, Anthony D. Joseph, Randy Katz, and Ion Stoica, *Improving MapReduce Performance in Heterogeneous Environments*, OSDI, 2008.
+- Ganesh Ananthanarayanan, Srikanth Kandula, Albert Greenberg, Ion Stoica, Yi Lu, Bikas Saha, and Edward Harris, *Reining in the Outliers in Map-Reduce Clusters using Mantri*, OSDI, 2010.
+- Ganesh Ananthanarayanan, Ali Ghodsi, Scott Shenker, and Ion Stoica, *Effective Straggler Mitigation: Attack of the Clones*, NSDI, 2013.
+- Jeffrey Dean and Luiz André Barroso, *The Tail at Scale*, Communications of the ACM, 2013.
+- Apache Flink documentation, *Speculative Execution*, https://nightlies.apache.org/flink/flink-docs-release-1.16/docs/deployment/speculative_execution

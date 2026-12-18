@@ -1,5 +1,320 @@
 ---
 title: "Straggler Tasks: Speculative Execution"
-sidebar:
-  order: 6
+description: How batch engines detect slow tasks, race a backup attempt, and commit exactly one result, and where speculation wastes capacity or duplicates side effects.
+lastUpdated: 2026-12-18
 ---
+
+A straggler is a task that runs much longer than its siblings in the same stage for reasons unrelated to how much work it was given: a disk retrying correctable read errors, a CPU throttled by heat or a noisy neighbor, a garbage-collection spiral, a congested top-of-rack link. A stage of a batch job finishes when its last task finishes, and the next stage often cannot start until then, so one task on one bad machine can double a thousand-machine job's runtime while 999 machines sit idle. Speculative execution responds by launching a second attempt of the slow task on another machine, accepting whichever attempt finishes first, and killing the other. Google's MapReduce paper called these attempts backup tasks; Hadoop, Spark, and Flink call the mechanism speculative execution.
+
+The core trade-off is spare capacity and correctness obligations in exchange for a shorter tail. Every backup consumes a slot that another job or stage could have used, and every task that may be speculated must tolerate two concurrent executions: both attempts read the same input, both produce output, and only one may become visible. Speculation is cheap and safe when tasks are deterministic, their output is published through an atomic, arbitrated commit, and they have no side effects outside that output. It is useless when the slowness travels with the task's input rather than with the machine, and it is harmful when the task writes to an external system that cannot tell the two attempts apart.
+
+Speculation also has a blind spot that defines its boundary. It assumes a second attempt of the same work, placed elsewhere, will take about as long as a typical task. That is true when the machine is the cause and false when the task holds more data than its siblings, which is the subject of [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/). Re-execution after outright failure, rather than slowness, belongs to the engines' fault-tolerance machinery, covered in [The MapReduce Paradigm](/distributed-systems/en/data-processing/batch-processing/mapreduce/) and [Checkpointing and Fault Tolerance](/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/).
+
+## Why One Slow Task Sets the Stage's Finish Time
+
+A stage is a barrier. Reducers cannot produce final output until every map task has produced its partitions, a Spark stage downstream of a shuffle cannot start until every map task of the upstream stage has written its shuffle files, and a job's output is not committed until all of its tasks have committed. The stage's duration is therefore the maximum of its task durations, not their mean, and maxima behave very differently from means as the number of tasks grows.
+
+### Where Stragglers Come From
+
+The causes fall into two groups with opposite remedies. The first group lives in the machine or its surroundings, and a fresh attempt on a different machine escapes it. The MapReduce paper gives two memorable examples: a disk with frequent correctable errors whose reads slowed from 30 MB/s to 1 MB/s, and a bug in machine initialization code that disabled processor caches and slowed computation by more than a factor of one hundred. Production clusters add contention from co-located tasks for CPU, memory bandwidth, disk, and network; garbage collection on an executor whose heap is nearly full; a node that is draining for maintenance; a remote read because the scheduler gave up on locality; and hardware that is failing slowly rather than cleanly. That last category is the gray failure described in [Failure Models](/distributed-systems/en/foundations/system-models/failure-models/): a component that still answers heartbeats and so is never declared dead, but does its work at a fraction of normal speed.
+
+The second group lives in the task itself and follows it to any machine: a partition that received ten times the median input because of a heavy key, a record that triggers a pathological code path, a lookup against an external service that is slow for this task's keys. Mantri, the outlier mitigation system Microsoft deployed in Bing's production clusters, classified outliers by cause and found both groups significant, alongside recomputation of lost intermediate data and network congestion on cross-rack transfers. A mechanism that only duplicates work addresses the first group and wastes resources on the second.
+
+### The Order-Statistics Argument
+
+Assume, illustratively, that each task independently lands on a degraded machine with probability `p`. The probability that a stage of `N` tasks contains at least one straggler is `1 - (1 - p)^N`. With `p = 0.1%`, a 100-task stage has a 9.5% chance of containing one; a 1,000-task stage has 63.2%; a 5,000-task stage has 99.3%. With `p = 1%`, a 200-task stage already has 86.6%. A rare per-machine problem becomes a near-certain per-stage problem at the parallelism that makes batch engines worth using.
+
+```mermaid
+xychart-beta
+    title "P(stage has at least one straggler), percent"
+    x-axis "Tasks in the stage" [10, 50, 100, 200, 500, 1000, 2000, 5000]
+    y-axis "Percent" 0 --> 100
+    line [1.0, 4.9, 9.5, 18.1, 39.4, 63.2, 86.5, 99.3]
+    line [9.6, 39.5, 63.4, 86.6, 99.3, 100, 100, 100]
+```
+*Probability that at least one task in a stage is a straggler, for an illustrative per-task straggler probability of 0.1% (lower line) and 1% (upper line), assuming independence.*
+
+The curves explain why speculation appeared in the first large-scale batch engine rather than as a later optimization. Below roughly a hundred tasks, a straggler is an occasional nuisance; above a thousand, it is the expected case, and the stage's duration is set by the slowest machine the scheduler happened to touch. Adding parallelism makes the average task faster and the slowest task more likely to exist, so past some point the job's runtime stops improving with more machines unless the tail is handled. The independence assumption is optimistic in one direction and pessimistic in another: correlated slowness, such as a whole rack behind a congested switch, produces several stragglers at once, while a scheduler that avoids known-bad machines lowers `p` over time.
+
+Two further observations from production studies shape the mechanism. Dolly, a follow-up study of small interactive jobs in Facebook's and Bing's clusters, reported that even after the speculation then in use, stragglers averaged eight times slower than the job's median task and inflated average job duration by 47%. Mantri reported that outliers inflated median job completion time by 34%. The penalty is large enough that a backup costing one extra task's worth of work is almost always cheaper than waiting, provided the backup is aimed at the right task.
+
+## Detect, Duplicate, Arbitrate, Kill
+
+Speculative execution is four steps that repeat for as long as a stage has running tasks. The scheduler periodically estimates which running tasks will finish much later than their siblings; it launches a second attempt of the worst candidates on different machines; when an attempt finishes, a commit arbiter lets exactly one attempt's output become visible; and the scheduler kills the remaining attempts and discards their partial output.
+
+```mermaid
+gantt
+    title One stage of a job, illustrative timings
+    dateFormat mm:ss
+    axisFormat %M:%S
+    section Typical tasks
+    Task 1 on node A           :done, t1, 00:00, 00:58
+    Task 2 on node B           :done, t2, 00:00, 01:01
+    Task 3 on node C           :done, t3, 00:00, 01:04
+    section Straggler
+    Task 4 on degraded node D  :crit, t4, 00:00, 04:00
+    section Backup
+    Task 4 backup on node E    :active, t4b, 03:00, 04:00
+    section Without speculation
+    Task 4 would have ended    :t4x, 00:00, 08:00
+```
+*A stage with one straggler, times in minutes and seconds. The backup starts once the original has run three times the median task duration (3:00) and finishes a minute later; the original is killed at that moment. Without the backup, the straggler would have set the stage's end at 8:00.*
+
+The chart shows the two quantities that every speculation policy trades against each other. The gap between time 0 and the backup's launch at 180 seconds is the detection delay: the scheduler cannot know a task is slow until enough of its siblings have finished to define "normal", and the longer it waits the more confident it is and the less time it saves. The backup's own duration, 60 seconds, is the replacement cost, and speculation only pays when the detection delay plus the replacement cost is shorter than the original's remaining time. Everything else in a speculation policy (thresholds, caps, placement) refines these two numbers.
+
+### What Speculation Guarantees, and What It Does Not
+
+When the engine's preconditions hold, speculation guarantees that the stage's visible output is identical to what a run without speculation would have produced: each partition's output comes from exactly one attempt, and the downstream consumers see that attempt's output and nothing from the other. It also bounds its own cost, because every implementation caps the number of concurrent attempts per task and the fraction of tasks that may be speculated at once.
+
+It does not guarantee a faster stage. A backup aimed at a skewed task runs as long as the original, a backup placed on another degraded machine may lose the race, and a backup launched on a saturated cluster may wait for a slot longer than it saves. It does not guarantee that the losing attempt stops immediately: a kill is a request delivered to a process that may be blocked in I/O or in native code. Most importantly, it guarantees nothing about effects outside the committed output. Rows written to a database, messages published to a broker, files written directly to a final path, and calls to external services happen once per attempt, and the commit arbiter does not see them.
+
+### Deciding Which Task Is Slow
+
+Every implementation must answer the same question with incomplete information: given a running attempt's elapsed time and whatever progress it has reported, is it slow enough that a fresh attempt would finish sooner? The answers evolved through four designs, each fixing a weakness of the previous one.
+
+The original MapReduce implementation used the bluntest rule: when an operation was close to completion, the master scheduled backup executions of all remaining in-progress tasks and marked each task complete when either execution finished. The paper reports that the mechanism was tuned to add no more than a few percent of computational resources, and that its sort benchmark took 44% longer with backups disabled. End-of-phase duplication needs no model of task progress, and it targets exactly the tasks that hold up the barrier, but it cannot help a straggler that starts early in a long phase and it duplicates tasks that are merely last, not slow.
+
+Early Hadoop added a progress model. Each task reported a progress score between 0 and 1: for a map, the fraction of its input consumed; for a reduce, one third for each of its copy, sort, and reduce phases. A task became a speculation candidate when it had run for at least a minute and its score was more than 0.2 below the average of its category. Zaharia and colleagues showed in the LATE (Longest Approximate Time to End) paper that this rule rests on assumptions that break in virtualized, heterogeneous clusters: that nodes do work at roughly the same rate, and that a task progresses at a constant rate. Under heterogeneity, the rule speculated too many tasks, speculated tasks that were about to finish, and placed backups on nodes as slow as the original. LATE replaced the score threshold with an estimate of time left, computed as `(1 - progress) / progressRate` where `progressRate = progress / elapsed`, and speculated the task with the longest estimated time to end. It launched backups only on nodes whose own progress was above the 25th percentile, considered only tasks whose progress rate was below the 25th percentile, and capped concurrent backups at 10% of slots. The paper reports response times improved by a factor of two on a 200-virtual-machine cluster on Amazon EC2.
+
+Mantri moved from "is it slow" to "would a new attempt be faster, and what does it cost". It estimated each running task's remaining time and the expected duration of a new attempt from the input size and the observed rates of completed tasks, killed and restarted a task when the remaining time clearly exceeded a new attempt's (killing the original rather than running two copies), and duplicated it only when the probability that a copy would finish sooner exceeded a threshold. It also attacked causes that duplication cannot: it placed reduce tasks with network congestion in mind and replicated the output of tasks whose recomputation would be expensive. Mantri reported job completion times about 32% shorter in production.
+
+Hadoop MapReduce 2, Spark, and Flink each adopted a simplified descendant of these ideas. Hadoop's `DefaultSpeculator` follows LATE most closely. Every round it computes, for each running task, the estimated end time of the current attempt minus the estimated end time of a fresh attempt started now; it skips tasks already running two attempts, tasks whose estimate says they will finish before a replacement could, and tasks whose progress rate is within `mapreduce.job.speculative.slowtaskthreshold` standard deviations (default 1.0) of the mean. It then speculates the single task with the largest positive difference, at most one map and one reduce per round, and only once every task of that type has been given a container, so that speculation never competes with first attempts. Rounds run every second while nothing is speculated and every 15 seconds after a speculation. The total is capped at the largest of 10 tasks, 1% of all tasks, and 10% of running tasks.
+
+Spark uses a quantile-and-multiplier rule. A background thread wakes every `spark.speculation.interval` (100 ms). For each active stage, once the fraction of successfully completed tasks reaches `spark.speculation.quantile`, it computes the median duration of the successful tasks and marks as speculatable every running task whose elapsed time exceeds `spark.speculation.multiplier` times that median, and at least `spark.speculation.minTaskRuntime` (100 ms). Since Spark 4.0 the quantile defaults to 0.9 and the multiplier to 3; before 4.0 they were 0.75 and 1.5, and the migration guide describes the change as making speculation less aggressive. Since Spark 3.4, with `spark.speculation.efficiency.enabled` (default true), a task over the threshold is speculated only if it is also inefficient: its rate of records read is below 0.75 times the average rate of successful tasks in the stage, or its elapsed time exceeds twice the threshold regardless of rate. The rate check is what keeps a task that is slow because it has more records, rather than because its machine is slow, from being duplicated early.
+
+Flink added speculative execution for batch jobs in release 1.16, available only with its adaptive batch scheduler. Its slow-task detector checks every second; once 75% of a vertex's executions have finished, it takes their median execution time, multiplies it by 1.5 with a floor of one minute, and flags running executions above that baseline. Execution time is weighted by each execution's input bytes, so a task with twice the input is allowed roughly twice the time, except for source vertices and hybrid shuffle, where input volume is unknown. Flink also treats the slow task's machine as suspect: the TaskManager hosting it is placed on a blocklist for one minute by default, and new attempts are deployed only to machines that are not blocked.
+
+:::note[Speculation for whole jobs and for requests]
+Dolly applied the same idea one level up: for small interactive jobs, which use a small share of the cluster, it launched full clones of every task at submission instead of waiting to detect stragglers, and reported 34% to 46% faster small jobs for about 5% extra resources. The request-level analogue, sending a second copy of an RPC after a delay to cut tail latency, is covered in [Hedged Requests and Tail-Latency Tolerance](/distributed-systems/en/resilience/protection-patterns/hedged-requests/).
+:::
+
+### Committing Exactly One Attempt
+
+Two attempts of the same task write the same logical output, so the engine needs an arbiter that lets exactly one of them publish it. Each attempt writes to a private location named after its attempt identifier, and only at the end does it ask for permission to make its output visible. The task-level state machine below shows how the scheduler tracks a task through speculation.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> Running: first attempt launched
+    Running --> Speculatable: elapsed time above threshold
+    Speculatable --> TwoAttempts: backup launched on another host
+    TwoAttempts --> Running: one attempt fails, the other continues
+    Running --> Pending: only attempt fails, retry
+    Running --> Succeeded: attempt commits
+    TwoAttempts --> Succeeded: first commit wins, other attempt killed
+    Succeeded --> [*]
+```
+*Lifecycle of one task under speculation, as seen by the scheduler. Spark and Hadoop allow at most two concurrent attempts; Flink's limit is configurable and defaults to two.*
+
+Three properties of the diagram matter in production. Implementations refuse a third concurrent attempt, which bounds the extra work per task at one additional execution at a time. A failure of one attempt in `TwoAttempts` does not fail the task; the surviving attempt simply continues, so speculation also masks some outright failures. And the path to `Succeeded` from `TwoAttempts` goes through a commit decision, not merely through "finished first": an attempt can finish its computation first and still lose the commit if another attempt was already authorized.
+
+In Spark the arbiter is the `OutputCommitCoordinator` in the driver. Before a task commits Hadoop-style file output, it asks the driver whether it may commit partition `p` of stage `s`; the driver records the first attempt that asks as the authorized committer for that partition and denies every later request. The sequence below shows a race between an original attempt and its backup.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver commit coordinator
+    participant A0 as Attempt 0 on node D
+    participant A1 as Attempt 1 on node E
+    participant FS as Output storage
+    A0->>FS: write part file to attempt-0 temp dir
+    A1->>FS: write part file to attempt-1 temp dir
+    A1->>D: canCommit(stage 3, partition 17, attempt 1)
+    D-->>A1: true, attempt 1 recorded as committer
+    A1->>FS: commitTask, move temp file into place
+    A1-->>D: task succeeded
+    D->>A0: kill, another attempt succeeded
+    alt attempt 0 reaches commit before the kill lands
+        A0->>D: canCommit(stage 3, partition 17, attempt 0)
+        D-->>A0: false
+        A0->>FS: abortTask, delete attempt-0 temp dir
+    else kill lands first
+        Note over A0,FS: attempt-0 temp dir removed by task abort or job cleanup
+    end
+```
+*Commit arbitration between an original attempt and its speculative backup in Spark. The race is decided at the coordinator in step 3, not by which attempt finished computing first.*
+
+Steps 1 and 2 are harmless because each attempt writes only to its own directory. Step 3 is the linearization point: the coordinator's check-and-set under a lock decides the winner, and every later request for the same partition is refused. The `alt` block covers the window between the winner's success and the loser's death: if the losing attempt reaches its commit before the kill arrives, it is denied and aborts its own temporary output; otherwise the kill interrupts it and cleanup removes the directory. If the authorized committer itself fails after step 4 but before it reports success, the coordinator clears the authorization and another attempt may commit, which is safe only if the committer's task commit is atomic, a condition examined in the failure section.
+
+Hadoop MapReduce 2 implements the same protocol between a task attempt and its ApplicationMaster: an attempt that has finished writing reports that it is ready to commit and asks whether it may; the ApplicationMaster grants commit to the first attempt that asks and refuses the others. Shuffle map tasks need no commit protocol in either engine, because their output is consumed by reference: the driver or ApplicationMaster registers the location of the first successful attempt's map output and ignores later completions, exactly as the MapReduce paper describes for duplicate map completions.
+
+### Why First-Finisher-Wins Is Correct
+
+The argument rests on four premises. First, both attempts are executions of the same deterministic function over the same immutable input, so whichever commits produces the output a single execution would have produced; this is the same determinism premise that makes re-execution after failure safe, discussed on [the MapReduce page](/distributed-systems/en/data-processing/batch-processing/mapreduce/). Second, each attempt's writes are isolated in a private namespace until commit, so the loser's partial output is never visible. Third, the commit decision is a single check-and-set at one authority, so at most one attempt per partition is ever authorized, and task commit itself is atomic, so the authorized attempt's output appears entirely or not at all. Fourth, the task has no effects outside the output that passes through the commit.
+
+Given those premises, any interleaving of the two attempts is equivalent to a run in which only the committed attempt existed, and the loser behaves as if it had never been scheduled. Each premise fails independently, and each failure produces a different symptom: non-determinism produces outputs that differ between runs with and without speculation; a non-isolated writer produces a mixture of two attempts' files; a non-atomic commit produces duplicate or truncated files after a commit-time failure; an external side effect produces duplicate rows or messages in another system. None of these failures is visible to the engine, which reports success in every case.
+
+### Worked Example: A 1,000-Task Stage on Spark
+
+Assume a stage of 1,000 tasks with one slot each, so all tasks start at time 0. Healthy tasks take between 50 and 70 seconds, with a median of 60 seconds. Each task lands on a degraded node with probability 0.5%, where it runs eight times slower, 480 seconds. All numbers are illustrative; the slowdown factor echoes the eightfold average Dolly reported.
+
+Without speculation, the probability that at least one task is a straggler is `1 - 0.995^1000`, which is 99.3%, and the expected number of stragglers is five. The stage almost always ends at 480 seconds, eight times the median.
+
+With Spark 4 defaults, the scheduler waits until 900 tasks (quantile 0.9) have succeeded, which happens at roughly 68 seconds in this distribution. The median of the successful tasks is about 60 seconds, so the threshold is `3 * 60 = 180` seconds. The five stragglers cross it at 180 seconds; within one 100 ms scan they are marked speculatable and their backups launch on other hosts. A straggler reading records at one eighth of the average rate fails the efficiency check, so it qualifies immediately. The backups take about 60 seconds and win at about 240 seconds, when the originals are killed. The stage ends at 240 seconds instead of 480. With the pre-4.0 defaults (quantile 0.75, multiplier 1.5), the threshold would have been 90 seconds and the stage would have ended near 150 seconds.
+
+The cost side is smaller than intuition suggests. The five backups consume about 300 slot-seconds, against roughly 60,000 slot-seconds of useful work in the stage, an overhead of 0.5%. The originals' 240 seconds each are discarded, but without speculation they would have run for 480 seconds, so speculation reduces the stage's total slot-seconds in this scenario, and it releases 995 idle slots to other work 240 seconds sooner.
+
+The less aggressive default exists because of false positives. If healthy task durations were log-normally distributed with a shape parameter of 0.5 (also illustrative), 20.9% of healthy tasks would exceed 1.5 times the median, against 1.4% exceeding 3 times. Only tasks still running when the quantile is reached can be speculated, but on a cluster with naturally variable task times the old defaults launched backups for many tasks that were not stragglers at all. The higher multiplier trades a later rescue of real stragglers for far fewer wasted backups.
+
+Now change one assumption: the slow task is not on a degraded node but holds eight times the median input because of a heavy key. Its record rate is normal, so the efficiency check rejects it at 180 seconds. At `2 * 180 = 360` seconds the long-run factor speculates it anyway. The backup must process the same eight-fold input and would finish at 840 seconds; the original finishes at 480 and the backup is killed. The stage ends at 480 seconds either way, and speculation spent 120 slot-seconds learning nothing.
+
+## Implementations and Their Differences
+
+The engines share the detect, duplicate, arbitrate, kill structure but differ in their defaults, in what they consider evidence of slowness, and in how they treat the slow machine.
+
+| System | Detection rule | Machine handling | Default | When to prefer |
+|---|---|---|---|---|
+| Google MapReduce (2004) | Near end of phase, back up all in-progress tasks | None beyond normal scheduling | On | Homogeneous clusters with long phases and deterministic tasks |
+| Hadoop MapReduce 2 | Largest estimated time saved, LATE-style, one per type per round | Not excluded for speculation | On for maps and reduces | Existing Hadoop pipelines; disable per job for tasks with side effects |
+| Mantri (Bing, research) | Remaining time vs expected new-attempt time; kill-restart or duplicate | Network-aware placement, output replication | Production-only system | Design reference for cause-aware mitigation |
+| Apache Spark | Elapsed above multiplier times median after a quantile completes; record-rate check | New attempt never on a host already running one | Off | Large stages of deterministic tasks writing through a committer |
+| Apache Flink batch (1.16+) | Execution time weighted by input bytes vs 1.5 times median after 75% | Slow node blocklisted for 1 min | Off | Batch jobs on the adaptive scheduler with speculation-aware sinks |
+| Dolly (research) | None; clone small jobs at launch | Clones spread across machines | Research prototype | Small interactive jobs on clusters with idle capacity |
+
+Hadoop is the outlier on defaults: speculation is on for both maps and reduces, which is why the Hadoop configuration reference on [the MapReduce page](/distributed-systems/en/data-processing/batch-processing/mapreduce/) advises disabling it for tasks with external effects. Spark and Flink leave it off and make the operator opt in, a choice that reflects how much of their workload writes to systems other than a file committer.
+
+### Spark Settings That Decide Speculation Behavior
+
+| Parameter | Default | Effect | Guidance |
+|---|---|---|---|
+| `spark.speculation` | false | Enables speculation for all stages | Enable per application, not cluster-wide, after auditing sinks |
+| `spark.speculation.quantile` | 0.9 (0.75 before 4.0) | Fraction of tasks that must succeed before a stage is checked | Lower it for stages with few waves; higher values delay detection |
+| `spark.speculation.multiplier` | 3 (1.5 before 4.0) | Threshold as a multiple of the median successful duration | Lower it only when healthy task durations are tight |
+| `spark.speculation.minTaskRuntime` | 100 ms | Floor below which no task is speculated | Raise it to tens of seconds when tasks are short and launch overhead dominates |
+| `spark.speculation.task.duration.threshold` | unset | Absolute threshold for stages with no more tasks than one executor's slots | Set it for small stages, which otherwise never reach the quantile |
+| `spark.speculation.efficiency.enabled` | true (3.4+) | Requires a low record rate, or twice the threshold, before speculating | Keep it on; it is the guard against speculating skewed tasks early |
+| `spark.task.reaper.enabled` | false | Monitors killed tasks and can kill the executor if they do not stop | Enable when killed attempts hold resources or keep writing |
+
+```text
+# spark-defaults.conf for a batch job that writes only through a file committer
+spark.speculation                                  true
+# Spark 4 defaults, shown explicitly; 0.75 and 1.5 were the pre-4.0 values
+spark.speculation.quantile                         0.9
+spark.speculation.multiplier                       3
+# ignore tasks shorter than this; their backups cannot save meaningful time
+spark.speculation.minTaskRuntime                   30s
+# let one-wave stages with few tasks be speculated after an absolute duration
+spark.speculation.task.duration.threshold          10min
+# stop killed attempts that ignore interruption, after 120 s
+spark.task.reaper.enabled                          true
+spark.task.reaper.killTimeout                      120s
+```
+
+The snippet's values other than the documented defaults are illustrative. Two of them address blind spots in the default rule. A stage whose task count is smaller than the number of slots of one executor never accumulates enough completions to compute a meaningful median, and a stage with a single task is never speculated at all unless an absolute duration threshold is set. The task reaper addresses the gap between a kill request and a stopped attempt, which the failure section returns to.
+
+:::tip[Speculation makes stragglers visible even when it fails]
+Spark's driver log records every task marked speculatable with its host, and the stage's task table flags speculative attempts and shows losers killed with the reason "another attempt succeeded". Grouping speculatable tasks by host over a day is one of the cheapest gray-failure detectors a data platform has: a host that appears repeatedly is degraded even if every health check passes. Flink exposes the same signal as the `numSlowExecutionVertices` gauge and the `numEffectiveSpeculativeExecutions` counter, the latter counting backups that finished before their originals.
+:::
+
+## Trade-offs Against Other Tail-Mitigation Techniques
+
+Speculation is one of several ways to keep a stage from waiting on its slowest task, and the right choice depends on whether the slowness belongs to the machine or to the work, and on whether the task can run twice safely.
+
+| Technique | Addresses | Cost | Breaks when | When to prefer |
+|---|---|---|---|---|
+| Speculative backup attempts | Slow machines, transient contention | A few percent extra slots; two-attempt safety required | Slowness follows the input; side effects outside the committer | Large stages of deterministic tasks on shared clusters |
+| Kill and restart (Mantri-style) | Tasks on a machine that will not recover | Loses the original's progress | The original was close to finishing | Long tasks on machines with clear fault signals |
+| Cloning at launch (Dolly-style) | Stragglers in small, short jobs | Full duplication of the job's tasks | Large jobs, contended clusters | Latency-critical small jobs with spare capacity |
+| Excluding bad nodes | Repeat offenders | Lost capacity while excluded | Slowness is transient or cluster-wide | Persistent hardware faults; combine with speculation |
+| Splitting heavy partitions | Data skew | Extra planning, merge step | Slowness is from the machine | Skewed joins and aggregations, see the skew page |
+| Smaller tasks, more waves | Both, partially | Scheduling overhead per task | Tasks become shorter than launch cost | Stages with few long tasks |
+| Timeouts and retries on failure | Hung tasks | Waits a full timeout before acting | Task is slow, not hung | Detecting hangs, not slowness |
+
+Smaller tasks deserve more attention than they usually get. If a stage runs in several waves of short tasks, a straggler delays only its own slot, other slots absorb the remaining tasks, and a straggler at the end costs one short task's duration rather than one long task's. Over-partitioning is the cheapest, safest straggler mitigation available, and it is limited by per-task overhead and by the shuffle cost of more partitions analyzed in [Distributed Sort](/distributed-systems/en/data-processing/batch-processing/distributed-sort/). Speculation complements it for the last wave, where no other slot will absorb the work.
+
+Node exclusion and speculation are also complements rather than substitutes. Exclusion stops scheduling new work on a known-bad machine but does nothing for a task already running there; speculation rescues that task but, without exclusion, the next task may land on the same machine. Flink combines the two by blocklisting the slow task's node; Spark's exclusion mechanism reacts to task failures rather than slowness, so a slow but successful executor keeps receiving tasks.
+
+## Failure Modes in Production
+
+Speculation's failures share one property: the engine reports success. The damage shows up as wrong data in another system, wasted capacity, or a stage that did not get faster, so detection depends on metrics outside the job's exit status.
+
+### Duplicate External Side Effects
+
+Trigger: a task that writes to a database, publishes to a message broker, calls an external API, or appends to a file outside the committer, with speculation enabled. Symptoms: duplicated rows or messages concentrated in the partitions whose tasks were speculated; downstream counts that exceed the source by a small, variable amount; problems that appear only on runs that had slow nodes. Detection: join the job's speculated task indices, from the event log or task table, against the partitions with duplicates; count rows per natural key in the target. Mitigation: make the write idempotent with keys derived from the input, use an upsert, write through a transactional sink, or disable speculation for the stage. Recovery: deduplicate on the natural key, or truncate and re-run the job's output range.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Driver
+    participant A0 as Attempt 0 on slow node
+    participant A1 as Attempt 1 backup
+    participant DB as External database
+    D->>A0: launch task 17
+    A0->>DB: INSERT batch 1 of 10, autocommit
+    A0->>DB: INSERT batch 2 of 10, autocommit
+    Note over A0: node degrades, attempt 0 slows sharply
+    D->>A1: launch speculative copy of task 17
+    loop batches 1 to 10
+        A1->>DB: INSERT batch, autocommit
+    end
+    A1-->>D: task 17 succeeded
+    D->>A0: kill, another attempt succeeded
+    A0->>DB: INSERT batch 3 of 10, already in flight
+    Note over DB: batches 1 to 3 of partition 17 now stored twice
+```
+*A speculative backup duplicating rows in a database written directly from a task. The engine's commit coordinator is never consulted, so the job reports success.*
+
+The diagram shows why the commit coordinator cannot help. Steps 2 and 3 commit rows in the database before Spark knows the task is slow; the backup in step 5 repeats all ten batches; and step 8 lands after the kill because a JDBC call already in flight is not interrupted cleanly. Nothing in the engine records that partition 17 wrote three batches twice. The remedies all move the deduplication into the database: a deterministic primary key from the input record turns the duplicate insert into a no-op upsert, and a staging table swapped in atomically at job end turns the database write into a committed output. The general techniques are covered in [Idempotency](/distributed-systems/en/communication/api-gateway/idempotency/) and [At-Least-Once, At-Most-Once, and Exactly-Once Semantics](/distributed-systems/en/communication/async-messaging/delivery-semantics/).
+
+:::danger[Speculation silently duplicates writes that bypass the committer]
+Any task that writes to an external system directly, rather than through an output committer, executes its writes once per attempt. With speculation on, a slow node is enough to duplicate part of a partition's writes, and the job still reports success. Audit every sink before enabling speculation: JDBC writes, message-broker producers, HTTP calls inside `foreachPartition`, and files written to final paths. Flink enforces this by refusing to speculate any task whose sink does not declare support for concurrent attempts; Spark and Hadoop do not.
+:::
+
+### Committers That Are Not Atomic
+
+Trigger: a committer whose task commit is a sequence of operations rather than one atomic step, such as Hadoop's `FileOutputCommitter` algorithm version 2, or any rename-based committer on an object store, combined with an attempt that fails during commit. The coordinator then clears the failed committer's authorization and lets the other attempt commit, but the failed committer's partially moved files remain. Spark's `DirectParquetOutputCommitter`, which wrote straight to the final S3 location to avoid slow renames, was removed after SPARK-10063 showed that with speculation enabled, a speculative attempt that failed after the original had finished could overwrite the original's correct file with partial output. Symptoms: duplicate or truncated part files in a directory that has a success marker. Detection: per-partition file counts and record counts compared with task output metrics. Mitigation: use committers whose commit is atomic for the storage in use, as described in the output-commit section of [the MapReduce page](/distributed-systems/en/data-processing/batch-processing/mapreduce/).
+
+### Skew Mistaken for Stragglers
+
+Trigger: a stage whose slow tasks are slow because of input volume, with speculation enabled and the efficiency check disabled or not applicable. Symptoms: speculative attempts on the same task indices in every run, losing every race, killed with "another attempt succeeded" in favor of the original; no reduction in stage time. Detection: a speculated task's input records or shuffle read bytes far above the stage median; a speculation win rate near zero. Mitigation: fix the skew with salting, splitting, or adaptive query execution's skew-join handling; in Flink, the input-weighted detector already discounts larger inputs except at sources.
+
+### Speculation Under Cluster-Wide Saturation
+
+Trigger: a cluster whose slots are fully allocated, so that every backup displaces a first attempt of some other stage or job, or waits in the queue. When the cluster slows uniformly, quantile-relative rules correctly do nothing, because the median slows too. The damage happens under partial saturation: a subset of nodes runs hot, tasks there cross the threshold, and their backups add load to the remaining nodes, which slows them and triggers more backups. This is a small-scale instance of the work amplification described in [Retry Storms and Metastable Failures](/distributed-systems/en/resilience/flow-control/retry-storms-metastable-failures/). Symptoms: speculative attempts above a few percent of tasks, rising pending-task counts, and job durations that get worse when speculation is on. Detection: speculative attempts per minute and the fraction that win, plotted against cluster utilization. Mitigation: rely on the caps (Hadoop's 1% and 10% limits, Spark's two-attempt limit and higher default multiplier), keep speculation on only for applications that need it, and fix the hot nodes' contention.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Scheduler
+    participant H as Hot nodes
+    participant C as Healthy nodes
+    Note over H: co-located job saturates disks on 20 percent of nodes
+    S->>H: tasks on hot nodes exceed 3x median
+    S->>C: launch backups for those tasks
+    Note over C: backups compete with first attempts already running
+    C-->>S: first attempts on healthy nodes slow down
+    S->>C: more tasks cross the threshold, more backups
+    Note over S,C: speculative attempts climb, median rises, stage slows
+    S->>S: cap on concurrent backups reached
+    Note over S,C: amplification stops at the cap, not at the cause
+```
+*Speculation amplifying a partial overload. Each backup moves load from hot nodes to healthy ones, and the cap, not the heuristic, ends the cascade.*
+
+The walkthrough shows why caps exist and why they are blunt. Steps 1 to 3 are speculation working as designed. Step 4 is the turn: the healthy nodes absorb backups, their own tasks slow, and in step 5 the threshold catches them too. A median-relative threshold eventually rises with the slowdown, which damps the loop, but the backups launched before it rose remain. Only the cap in step 6 stops the growth, and it does so by refusing further help rather than by removing the original contention on the hot nodes.
+
+### Correlated Slowness and Zombie Attempts
+
+Two further failure modes are short but common. Backups that are equally slow occur when the cause is shared: both attempts read from the same overloaded storage node or rate-limited object-store prefix, both run in the same congested rack, or the slowness comes from an external service that the task calls. Placement rules that only avoid the original host do not help; the signal is speculative attempts whose progress rate matches the original's, and the fix is at the shared dependency.
+
+Zombie attempts occur because a kill is cooperative. Spark kills an attempt by setting a flag and interrupting its thread; code blocked in native I/O, in a JDBC call, or in a loop that never checks for interruption keeps running and keeps holding memory, connections, and in the worst case keeps writing. The symptom is executors whose active task count includes killed tasks and memory that is not released after a stage completes. `spark.task.reaper.enabled` monitors killed tasks and, with `spark.task.reaper.killTimeout`, kills the whole executor if a task has not stopped within the timeout.
+
+:::caution[Speculation does not cover the stages that need it most]
+A stage with fewer tasks than the quantile can meaningfully sample is never speculated by Spark's default rule, and a single-task stage is skipped entirely unless `spark.speculation.task.duration.threshold` is set. Final aggregation stages, small dimension-table writes, and coalesced outputs are exactly these stages, and a straggler there delays the whole job with no backup in sight. Check the task counts of the stages on the critical path before assuming speculation protects the job.
+:::
+
+## When to Enable Speculation, and When Not To
+
+Enable speculation when all of the following hold: stages have hundreds or more tasks, so the chance of a straggler per stage is high; tasks are deterministic functions of immutable input; every output goes through an atomic, arbitrated committer, or the sink is idempotent by construction; the cluster is shared or heterogeneous enough that machine-level slowness is common; and there is enough headroom for a few percent of extra attempts. Under those conditions speculation shortens stage tails at a cost that is usually below the waste it prevents, as the worked example shows.
+
+Do not enable it, or disable it for the affected stage or job, in these cases. Tasks that write to external systems without idempotence will duplicate writes. Stages whose slow tasks are slow because of their input will gain nothing and should be fixed by repartitioning, the subject of [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/). Clusters running near full allocation will turn backups into contention. Very short tasks, where launching a backup costs a significant fraction of the task, are better handled with more waves. Tasks that read from sources that are not replayable, or whose reading has side effects such as acknowledging messages, cannot run twice. Jobs whose stragglers come from a shared external dependency need the dependency fixed, not more callers.
+
+Do not confuse speculation with retries. A retry starts after an attempt has failed and is the subject of the engines' fault-tolerance mechanisms; a speculative attempt starts while the original is still alive and races it. Both require that a task can run more than once safely, but only speculation requires that two attempts can run concurrently, which is a stronger condition: an idempotent sink that tolerates sequential retries may still corrupt data when two writers interleave. Streaming engines face the slow-task problem differently, because a streaming task never finishes and its slowness appears as backpressure rather than as a late completion; that case is covered in [Apache Flink](/distributed-systems/en/data-processing/stream-processing/apache-flink/).
+
+## Further Reading
+
+- Jeffrey Dean and Sanjay Ghemawat, *MapReduce: Simplified Data Processing on Large Clusters*, OSDI, 2004.
+- Matei Zaharia, Andy Konwinski, Anthony D. Joseph, Randy Katz, and Ion Stoica, *Improving MapReduce Performance in Heterogeneous Environments*, OSDI, 2008.
+- Ganesh Ananthanarayanan, Srikanth Kandula, Albert Greenberg, Ion Stoica, Yi Lu, Bikas Saha, and Edward Harris, *Reining in the Outliers in Map-Reduce Clusters using Mantri*, OSDI, 2010.
+- Ganesh Ananthanarayanan, Ali Ghodsi, Scott Shenker, and Ion Stoica, *Effective Straggler Mitigation: Attack of the Clones*, NSDI, 2013.
+- Jeffrey Dean and Luiz André Barroso, *The Tail at Scale*, Communications of the ACM, 2013.
+- Apache Flink documentation, *Speculative Execution*, https://nightlies.apache.org/flink/flink-docs-release-1.16/docs/deployment/speculative_execution
