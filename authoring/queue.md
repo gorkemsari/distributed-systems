@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 98 / 346 done.
+Progress: 99 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -108,7 +108,7 @@ Progress: 98 / 346 done.
 | 096 | done | topic | deep | `data-processing/batch-processing/hadoop-to-spark` | From Hadoop to Apache Spark: In-Memory Processing, RDDs, and DataFrames | 2026-12-14, 6661 words |
 | 097 | done | topic | deep | `data-processing/batch-processing/checkpointing-fault-tolerance` | Checkpointing and Fault Tolerance | 2026-12-15, 5500 words |
 | 098 | done | topic | deep | `data-processing/batch-processing/straggler-speculative-execution` | Straggler Tasks: Speculative Execution | 2026-12-18, 5812 words |
-| 099 | todo | chapter-overview | - | `data-processing/batch-processing` | Batch Processing |  |
+| 099 | done | chapter-overview | - | `data-processing/batch-processing` | Batch Processing | 2026-12-19, 1796 words |
 | 100 | todo | topic | - | `data-processing/stream-processing/bounded-vs-unbounded` | Bounded vs. Unbounded Data |  |
 | 101 | todo | topic | - | `data-processing/stream-processing/event-time-vs-processing-time` | Event Time vs. Processing Time: The Critical Distinction |  |
 | 102 | todo | topic | - | `data-processing/stream-processing/windowing` | Windowing: Tumbling, Sliding, and Session Windows |  |
