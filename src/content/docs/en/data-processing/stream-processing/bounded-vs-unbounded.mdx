@@ -1,5 +1,271 @@
 ---
-title: "Bounded vs. Unbounded Data"
-sidebar:
-  order: 1
+title: Bounded vs. Unbounded Data
+description: Why finite input lets engines run blocking operators and emit final answers, and how unbounded input forces windows, retractions, or bounded state instead.
+lastUpdated: 2026-12-20
 ---
+
+A bounded dataset is finite and its end is known: a set of files, a table snapshot, a range of log offsets fixed before the job starts. An unbounded dataset grows without a known end: the click stream of a website, the payment events of a card network, a Kafka topic read from its current tail. The difference looks like a matter of size, but it is a matter of knowledge. A program reading bounded input can reach a point where it has seen everything and can say so. A program reading unbounded input never reaches that point, so every answer it gives about "all the data" is an answer about the data seen so far.
+
+That one fact decides what a computation may emit and when. Sorting, global aggregation, deduplication, and join all need to know that no further input will arrive before they can produce a final answer. Over bounded input they wait for the end, compute once, and free their memory. Over unbounded input they must choose among three costs: cut the input into bounded pieces and accept that each piece may be incomplete, emit provisional answers and pay to revise them later, or keep state that grows for as long as the job runs. The core trade-off is completeness against latency, with state size as the bill for wanting both.
+
+The batch-versus-streaming debate is often framed as a choice of engine. It is more useful to treat boundedness as a property of the data and the engine as an execution strategy that may or may not match it. A streaming engine can process a bounded file, and a batch engine can process a daily slice of an unbounded stream; the mismatch, not the engine, is where most correctness bugs in data pipelines come from. Batch execution over finite input is covered in the [Batch Processing](/distributed-systems/en/data-processing/batch-processing/) chapter; this page owns the boundary itself and the mechanisms engines use on each side of it.
+
+## Finiteness Is a Property of the Data, Not the Engine
+
+Akidau and colleagues made this separation explicit in the Dataflow Model paper: "bounded" and "unbounded" describe datasets, while "batch" and "streaming" describe execution engines. The four combinations all occur in production.
+
+```mermaid
+flowchart LR
+    subgraph DATA["Dataset"]
+        B["Bounded: end known before or during the run"]
+        U["Unbounded: no end, grows while read"]
+    end
+    subgraph EXEC["Execution strategy"]
+        BE["Batch: stage by stage, materialized shuffles"]
+        SE["Streaming: all operators live, pipelined"]
+    end
+    B -->|"classic ETL, backfill"| BE
+    B -->|"bounded file read by a streaming job"| SE
+    U -->|"periodic jobs over slices"| BE
+    U -->|"continuous pipeline"| SE
+```
+*Dataset boundedness and execution style are independent choices. Each arrow is a combination seen in real pipelines.*
+
+The two diagonal arrows are the natural matches: a batch engine over a bounded dataset, a streaming engine over an unbounded one. The crossing arrows are where the interesting risks sit. Running a batch engine over slices of an unbounded stream (the hourly or nightly job over "yesterday's partition") converts an unbounded dataset into a sequence of bounded ones by declaring each slice closed at some moment. That declaration is a guess about completeness, and when the guess is wrong the job produces a confident, final, wrong answer. Running a streaming engine over a bounded input is safe for correctness but pays streaming's costs (all operators deployed at once, keyed state held in a state backend, periodic checkpoints) for input that did not need them.
+
+Boundedness is also relative to a declared cutoff. A Kafka topic is unbounded, but "partition 3 from offset 0 to offset 81,204,117" is bounded, because the range was fixed before reading. A directory of daily files is bounded only if the producer guarantees that no file for that day will be added later. The useful question is never "is this data finite?" but "who declares the end, and is that declaration true?"
+
+### What Completeness Buys: Blocking Operators
+
+Operators split into two families by how much input they need before producing output. Non-blocking operators, such as `map`, `filter`, projection, and union, transform each record independently; they behave identically on bounded and unbounded input and produce the same output record by record regardless of when the input ends. Blocking operators cannot produce a correct final result until they have seen every input record that could affect it. A sort cannot output its first row until it knows that no smaller key is still coming. A `COUNT(*)` grouped by merchant cannot report a final count while a further payment for that merchant may arrive. A hash join's build side must be complete before a probe-side miss can be reported as "no match". `DISTINCT` cannot declare a value unique.
+
+On bounded input, the end of input is the event that unblocks all of them at once. That is why batch engines can be simple about it: a [MapReduce](/distributed-systems/en/data-processing/batch-processing/mapreduce/) reducer starts only after the shuffle barrier, when every map task has finished, and the barrier is a correct completeness signal because the input splits were fixed at job submission. The [shuffle and sort](/distributed-systems/en/data-processing/batch-processing/distributed-sort/) are blocking by construction, and the engine never has to reason about late data.
+
+On unbounded input, the unblocking event never comes. A blocking operator either never emits, emits something other than the final answer, or is given an artificial end. Every streaming technique on the following pages (windows, watermarks, triggers, retractions, state expiry) is one of those three options, made precise.
+
+### Monotonicity: Which Results Can Be Emitted Early
+
+There is a precise criterion for which computations can safely emit results before the input ends. A query is monotone if adding input can only add output, never remove or change output already produced. Selection, projection, union, and an inner join that emits a pair as soon as both sides have arrived are monotone: once a record passes a filter, no later record can make it fail the filter. Counting, ranking, set difference, `NOT EXISTS`, outer-join misses, "the maximum so far", and threshold tests such as "merchants with revenue below 100" are not monotone: a later record can change the count, push an item out of the top ten, or provide the match whose absence was already reported.
+
+The correctness argument follows directly. For a monotone query `Q` and an input prefix `P` of the full input `I`, every result in `Q(P)` is also in `Q(I)`. Emitting `Q(P)` early therefore never emits anything that the final answer will contradict; later input only extends the output. For a non-monotone query no such containment holds, so an early answer is either retracted later or wrong. Hellerstein and Alvaro's CALM theorem (Consistency As Logical Monotonicity) states the distributed-systems version of the same fact: monotone programs have consistent, coordination-free implementations, and non-monotone programs need some form of coordination, which in a stream processor takes the form of a completeness signal or a revision protocol.
+
+This criterion is the most useful single test when designing a pipeline over unbounded input. A monotone stage can run continuously at low latency with no completeness machinery. A non-monotone stage forces a decision about when its answer is "final enough", and that decision is what the rest of this chapter is about.
+
+## Four Ways to Run a Blocking Operator on Unbounded Input
+
+A non-monotone operator over unbounded input has four exits, and production systems combine them. Each one buys a different guarantee and gives up a different one.
+
+```mermaid
+flowchart TD
+    Q["Operator over unbounded input"] --> M{"Monotone?"}
+    M -->|"yes"| E["Emit each result as it is derived, no state cleanup needed beyond join buffers"]
+    M -->|"no"| C{"What may be sacrificed?"}
+    C -->|"completeness of each slice"| S1["Cut by arrival time: periodic or micro-batch jobs over slices"]
+    C -->|"latency until a completeness estimate"| S2["Cut by event time: windows closed by a watermark"]
+    C -->|"stability of emitted results"| S3["Emit and revise: update and retraction streams"]
+    C -->|"exactness for old keys"| S4["Bound the state: TTL, approximate sketches"]
+```
+*Decision path for a blocking operator over unbounded input. The four leaves are not exclusive; real pipelines often combine windows with revisions and TTL.*
+
+The first leaf, cutting by arrival, is the oldest technique and the one most often mistaken for a solution. A job runs every hour or every night over the records that arrived in the last interval, so each run sees a bounded dataset and can use every blocking operator freely. What it gives up is the meaning of the result: the slice contains the records that arrived in the interval, not the records that belong to it. A payment made at 23:58 and delivered at 00:03 falls into the next day's slice. When this is acceptable (an operational dashboard that tolerates small errors) it is the cheapest option. When it is not, the slice has to be defined by the record's own timestamp, which requires the distinction covered in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/).
+
+The second leaf cuts the stream by event time into [windows](/distributed-systems/en/data-processing/stream-processing/windowing/), each of which is a bounded dataset once it is known to be complete. In an unbounded stream that knowledge is never certain, so the engine works from an estimate of completeness, the [watermark](/distributed-systems/en/data-processing/stream-processing/watermarks/). A window computes its blocking operator when the watermark passes its end and then releases its state. It buys a final answer per window and bounded state, and it gives up latency (the answer waits for the watermark) and, when the estimate is wrong, completeness for records that arrive after the window closed.
+
+The third leaf emits a provisional result immediately and emits corrections as input changes it. An aggregation that has reported "merchant 42: 7 payments" emits, on the eighth payment, a retraction of the old row and an insertion of the new one, or a single upsert keyed by merchant. The output is no longer an append-only stream of facts but a changelog of a table that converges toward the answer a bounded computation would give. It buys low latency and eventual exactness, and it gives up stable output: every consumer must understand updates, and output volume grows with input volume rather than with the number of keys. When the revisions are produced is governed by [triggers and accumulation modes](/distributed-systems/en/data-processing/stream-processing/triggers-accumulation/).
+
+The fourth leaf accepts inexactness to bound memory. State time-to-live (TTL) discards keys that have not been touched for a configured interval; HyperLogLog-style sketches estimate distinct counts in a few kilobytes instead of storing every value. Both turn an unbounded state requirement into a bounded one by changing the question being answered, which is acceptable only when the changed question is stated explicitly.
+
+## How Engines Detect and Exploit the End of Input
+
+An engine needs two things to treat bounded input efficiently: a declaration that a source is bounded, and a signal that travels through the dataflow when that source is exhausted. The declaration lets the planner choose a cheaper execution strategy before the job starts. The signal lets every blocking operator downstream emit its final result, even in a streaming runtime.
+
+### End of Input Inside a Streaming Runtime
+
+Apache Flink makes boundedness an explicit property of each source in its unified Source API: a source reports itself as bounded or continuous-unbounded, and a job is bounded only if all of its sources are bounded. A Kafka source becomes bounded when it is configured with stopping offsets fixed at start-up, for example "the latest offsets at the time the job was submitted". When a bounded source in a streaming job runs out of splits, the end of input is propagated as a sequence of in-band events.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Bounded source task
+    participant W as Window operator
+    participant K as Two-phase-commit sink
+    participant C as Checkpoint coordinator
+    S->>S: Last split exhausted
+    S->>W: Final watermark at maximum timestamp
+    Note over W: Every pending event-time timer fires, all windows emit
+    W->>K: Final window results
+    S->>W: End of data
+    W->>W: endInput, flush remaining buffers
+    W->>K: End of data
+    K->>K: endInput, flush into the open transaction
+    C->>K: Checkpoint barrier
+    K-->>C: Acknowledge with transaction handle
+    C->>K: Checkpoint complete, commit transaction
+    Note over S,K: Tasks finish only after the final checkpoint commits their output
+```
+*End-of-input propagation for a bounded source inside a Flink streaming job, with final checkpoints enabled (the default since Flink 1.15).*
+
+Step 2 is the key to correctness. The source emits a watermark at the maximum representable timestamp, which asserts that no record with any finite event time will arrive. Every event-time timer is then due, so every window, interval join, and event-time aggregation flushes in step 3. This is the same mechanism that closes windows in an unbounded job; on bounded input it simply jumps to the end of time. Steps 4 to 7 handle operators that are not driven by event time: the end-of-data event tells each operator that its input is exhausted so it can flush buffers and emit results that were waiting for completeness.
+
+Steps 8 to 10 exist because of a real gap in earlier Flink versions. A sink that writes through two-phase commit only makes data visible when a checkpoint completes. Before FLIP-147 (implemented in Flink 1.14 and enabled by default in 1.15), tasks that reached the end of input finished without waiting for another checkpoint, so records written after the last periodic checkpoint were never committed and were lost. The current behavior holds each task open until a final checkpoint commits its output. Exactly-once delivery and two-phase commit are covered in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/); the point here is that "the input ended" is itself a message that must flow through the same protocol as data.
+
+### Batch Execution of the Same Program
+
+The end-of-input signal makes a streaming runtime correct on bounded input, but not efficient. Flink therefore offers a second runtime for the same DataStream and Table programs, selected with `execution.runtime-mode` (`STREAMING`, the default; `BATCH`; or `AUTOMATIC`, which picks `BATCH` when every source is bounded). Knowing in advance that the input ends lets the planner change four things.
+
+Scheduling becomes stage by stage. The job is cut at every shuffle into stages that run one after another, and shuffles become blocking: the producing stage writes its output to persistent storage before the consuming stage starts, instead of streaming records over pipelined network channels with all tasks running simultaneously. A cluster can therefore run a job wider than its slot count.
+
+Keyed state is replaced by sorting. In `BATCH` mode the configured state backend is ignored; the input of each keyed operator is sorted by key, and only the state of the current key is held in memory. When the key changes, the previous key's state is final and can be emitted and dropped. This is the bounded-data version of a blocking operator: sorting is possible because the input ends, and it turns an unbounded random-access state into a sequential scan.
+
+Time is resolved at the end. Watermark generators are ignored and the runtime assumes a perfect watermark: a maximum watermark is emitted per key at the end of its input, so every event-time timer fires exactly once with complete data. Processing-time timers may be registered but all of them fire at the end of input, because processing time is effectively fast-forwarded.
+
+Recovery uses the materialized intermediate results instead of checkpoints. Checkpointing is not supported in `BATCH` mode, and features that depend on it, such as a Kafka sink in exactly-once mode or a file sink that rolls on checkpoint, do not work there. When a task fails, the scheduler restarts it and, if needed, the upstream tasks whose output is no longer available, rather than restarting the whole job from a checkpoint. This is the recovery model described in [Checkpointing and Fault Tolerance](/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/) for batch engines.
+
+One visible behavior changes too: rolling operators such as `reduce()` and `sum()` emit an update per input record in `STREAMING` mode but only the final result per key in `BATCH` mode. The same program produces a changelog under one runtime and a set of final values under the other, which is the third leaf of the decision tree turned on and off by boundedness.
+
+### Spark, Beam, and Kafka Streams
+
+Spark Structured Streaming models an unbounded source as an input table to which rows are continually appended, and a streaming query as an incremental computation over that table. Its output modes are the emit-and-revise trade-off expressed as configuration. Append mode emits only rows that will never change, so a streaming aggregation in append mode must wait for a watermark before emitting. Update mode emits rows whose values changed in each trigger, a changelog. Complete mode re-emits the entire result table on every trigger and works only for aggregations, which implies keeping every aggregate row in state for the life of the query. Spark also offers a bounded view of an unbounded source: `Trigger.AvailableNow`, added in Spark 3.3, processes everything available when the query starts, in as many micro-batches as its rate limits require, and then stops, while keeping the streaming checkpoint so that the next run continues where this one ended. It replaces `Trigger.Once`, which processed the same data in a single batch and ignored rate limits.
+
+Apache Beam marks every collection as bounded or unbounded and lets the runner choose execution accordingly. A grouping in the global window over a bounded collection fires once at the end of input; over an unbounded collection the same grouping would never fire, and the Beam Java SDK rejects such a pipeline at construction time unless a window or trigger is specified. Boundedness is checked statically, which turns a silent never-emitting job into a construction error.
+
+Kafka Streams has no notion of end of input at all. Its stream-table duality encodes the third leaf directly: a `KStream` is an unbounded sequence of independent events, a `KTable` is the changelog of a keyed table, and an aggregation over a stream produces a table whose every update is emitted downstream. A record cache combined with the commit interval collapses several updates to the same key into one before forwarding, which lowers update volume at the cost of latency. A bounded reprocessing in Kafka Streams is achieved by resetting offsets and letting the application catch up, never by a batch mode.
+
+:::note[Terminology across engines]
+Flink's documentation calls bounded input a "bounded stream" and treats batch as a special case of streaming; Spark calls the same thing a static DataFrame and treats streaming as incremental batch. The concepts on this page map across both vocabularies: what matters is whether the engine knows the end of input in advance, learns it during the run, or never learns it.
+:::
+
+## Worked Example: Daily Revenue per Merchant, Three Ways
+
+Assume a payments platform that produces 1,500 payment events per second on average, about 129.6 million events per day, spread over 400,000 merchants active per day. The business question is total revenue per merchant per calendar day in UTC. All numbers in this section are illustrative.
+
+The first design treats each day as bounded by convention. A nightly batch job runs at 02:00 UTC over the storage partition for the previous day and writes 400,000 rows. Result latency ranges from 2 hours (payments at 23:59) to 26 hours (payments at 00:00 of the reported day). Assume 0.03% of a day's events arrive after 02:00 on the following day, mostly from offline point-of-sale terminals that sync late. That is about 38,900 payments per day that the job never sees. The output reports itself as final, and nothing in the job's own metrics reveals the gap, because from the job's point of view the input was complete.
+
+The second design treats the stream as unbounded and emits revisions: a continuous `GROUP BY merchant, day` with an upsert sink keyed by merchant and day. Latency drops to seconds, and late payments are counted whenever they arrive, so the table converges to the exact answer. The cost moves to the sink: every input event produces an update, 129.6 million upserts per day for 400,000 final rows, a write amplification of 324. Enabling mini-batch aggregation with a 60-second flush caps the output at one update per active merchant per flush. If a 60-second interval (90,000 events) touches about 25,000 distinct merchants because traffic is concentrated on large merchants, output falls to `1,440 * 25,000 = 36` million upserts per day, about 90 per final row. Latency has grown from seconds to about a minute, which is the trade being made.
+
+The state of this aggregation grows with the number of distinct keys, not with the number of events. At an assumed 64 bytes per (merchant, day) entry, one day adds `400,000 * 64 B = 25.6 MB`, about 9.3 GB per year if no entry is ever removed. That is affordable, but it grows forever, and a state TTL of 36 hours would hold it at roughly 1.5 days of keys, about 38 MB, at the cost of ignoring payments that arrive more than 36 hours after their day's last update.
+
+The third design uses daily event-time windows with a watermark that tolerates two hours of lateness. Each window emits exactly once when the watermark passes the end of the day plus two hours, which gives the same 2-to-26-hour latency as the nightly job but with completeness defined by event time, and with state released when the window closes. Payments later than the tolerance are either dropped or routed to a side output, and the 0.03% from the first design becomes an explicit, measured number rather than a silent omission.
+
+The same reasoning breaks down for joins. Suppose the platform also joins each payment with its later settlement record to compute settlement delay. A regular join between two unbounded inputs must keep every payment that might still match, because an unbounded input could deliver its settlement at any time. At an assumed 300 bytes per payment row, that state grows by `129.6 M * 300 B = 38.9 GB` per day.
+
+```mermaid
+xychart-beta
+    title "Join state vs. days of runtime (illustrative)"
+    x-axis "Days since job start" [1, 5, 10, 15, 20, 25, 30]
+    y-axis "State size, GB" 0 --> 1200
+    line [38.9, 194.4, 388.8, 583.2, 777.6, 972.0, 1166.4]
+    line [3.2, 3.2, 3.2, 3.2, 3.2, 3.2, 3.2]
+```
+*Upper line: regular join on unbounded inputs, state linear in events seen. Lower line: interval join that only matches settlements within two hours of the payment, state flat at two hours of payments. Row sizes and rates are illustrative.*
+
+The upper line reaches 1.17 TB after a month. Long before memory runs out, checkpoints of that state take longer than the checkpoint interval, and a restore after failure must download and rebuild a terabyte before the job can process a single new record. The lower line bounds the operator by time: if settlements must arrive within two hours, a payment older than two hours can never match, so its state can be dropped, and the operator holds `1,500 * 7,200 * 300 B = 3.24 GB` forever. The join has been made bounded by stating a fact about the data, not by adding memory. Join-specific techniques are covered in [Stream Join Challenges](/distributed-systems/en/case-studies/realtime-analytics/stream-join-challenges/).
+
+### Comparing the Execution Strategies
+
+| Strategy | Completeness of results | Result latency | State | Recovery | When to prefer |
+|---|---|---|---|---|---|
+| Batch over a truly bounded dataset | Exact, final | Run time after input is closed | Materialized intermediates, freed per stage | Re-run failed tasks from stored intermediates | Input has a real, producer-guaranteed end: snapshots, closed periods, backfills |
+| Batch over slices of an unbounded stream | Final but possibly incomplete | Slice length plus run time | None between runs | Re-run the slice | Small, measured lateness and consumers who tolerate missing records |
+| Streaming with event-time windows | Final per window up to the lateness bound | Window length plus allowed lateness | Bounded by open windows | Restore from checkpoint | Unbounded input with a meaningful time bucket and known lateness |
+| Streaming with updates or retractions | Converges to exact | Seconds, or the flush interval | Grows with key cardinality | Restore from checkpoint | Low latency matters and every consumer handles upserts |
+| Streaming with TTL or sketches | Approximate for old or rare keys | Seconds | Bounded by TTL or sketch size | Restore from checkpoint | The approximation is part of the stated requirement |
+
+The table also explains why one pipeline often uses several rows. A dashboard reads the update stream for freshness, while finance reads the windowed or batch output for the closed period, and both are computed from the same unbounded log. The architectures that formalize this split are [Lambda Architecture](/distributed-systems/en/data-processing/hybrid-architectures/lambda-architecture/) and its single-engine alternative, [Kappa Architecture](/distributed-systems/en/data-processing/hybrid-architectures/kappa-architecture/); both rely on a replayable log that can turn any range of an unbounded stream back into a bounded dataset, the property described in [Message Queue vs. Event Streaming](/distributed-systems/en/communication/async-messaging/message-queue-vs-event-streaming/).
+
+### Settings That Encode Boundedness
+
+In Flink the boundedness decisions surface as a handful of settings. The runtime mode is best set at submission time rather than in code, so the same program can run continuously and as a backfill; the Flink documentation recommends exactly that.
+
+```sql
+-- Backfill: bounded sources, run with stage-wise scheduling and sort-based state
+SET 'execution.runtime-mode' = 'batch';
+
+-- Continuous job: bound the state of non-windowed operators (0 ms = never expire, the default)
+SET 'execution.runtime-mode' = 'streaming';
+SET 'table.exec.state.ttl' = '36 h';
+
+-- Collapse per-key updates before they leave the aggregation
+SET 'table.exec.mini-batch.enabled' = 'true';
+SET 'table.exec.mini-batch.allow-latency' = '60 s';
+SET 'table.exec.mini-batch.size' = '5000';
+```
+
+`table.exec.state.ttl` applies to the state of regular joins and non-windowed aggregations, which are exactly the operators that would otherwise grow without bound; windowed operators clean up when the window closes and do not need it. The mini-batch settings buffer input for the allowed latency or until the buffer holds the configured number of records, then apply all updates per key at once, which is the mechanism behind the 324-to-90 reduction in the worked example. For a file-system sink fed by an unbounded stream, `sink.partition-commit.trigger` decides how a partition is declared complete: `process-time` (the default) commits when wall-clock time passes the partition's creation time plus `sink.partition-commit.delay`, and `partition-time` commits when the watermark passes the time encoded in the partition value plus the delay. Only the second ties the "this partition is complete" marker to the data's own time.
+
+:::tip[Run backfills as bounded jobs]
+A backfill of 90 days of history through a streaming job holds 90 days of keyed state, checkpoints it repeatedly, and fights watermark skew between partitions that replay at different speeds. The same program in batch mode (Flink `BATCH`, or Spark `Trigger.AvailableNow` with explicit rate limits) sorts per key, holds one key's state at a time, and needs no checkpoints. Keep one program, choose the runtime at submission, and switch the job back to streaming at the offset where the backfill ended.
+:::
+
+## Failure Modes at the Boundary
+
+The failures below all come from the same root: a computation assumes a different boundedness than its input has, or assumes the end of input will be signaled when it will not.
+
+### Declaring an Unbounded Input Complete Too Early
+
+Trigger: a scheduled batch job, or a sink that marks partitions complete by wall-clock time, treats a slice of an unbounded stream as closed while records for it are still in flight. Symptoms: totals that are slightly low and never corrected, reconciliation mismatches discovered days later, and partitions whose files change after their success marker was written.
+
+```mermaid
+timeline
+    title Illustrative incident, a day partition closed by wall-clock time
+    Day D 23.58 : Payment P made on an offline terminal
+    Day D+1 00.00 : Partition D sealed by the ingestion job, success marker written
+    Day D+1 02.00 : Nightly revenue job reads partition D, writes final totals
+    Day D+1 09.40 : Terminal reconnects, P delivered and written into partition D
+    Day D+1 10.00 : No job re-reads partition D, totals stay wrong
+    Day D+4 : Finance reconciliation finds revenue short against the bank file
+```
+*A hypothetical timeline of a late record entering a partition that downstream jobs have already consumed as final; not a real incident.*
+
+The failure is invisible at 02:00 because the job had no way to know about P; it had been told the input was bounded. The record arriving at 09:40 is the moment the declaration becomes false, and it produces no error because writing to an already-sealed partition is a normal append. Detection therefore needs a signal at the boundary: count records written into partitions after their completion marker, and alert when that count is non-zero, or measure the distribution of arrival time minus event time and compare its tail with the time at which partitions are sealed. Mitigation is to derive completion from event time (a watermark-based partition commit with an explicit delay), to route records later than the delay into a correction path instead of the sealed partition, and to make downstream jobs idempotent so a re-run of the partition replaces rather than adds to its output. Recovery is a re-run of every job that consumed the affected partitions, which is only possible if the raw input is retained in a replayable form.
+
+:::caution[A success marker is a claim, not a fact]
+A `_SUCCESS` file, a Hive partition registration, or a "day closed" row in a control table asserts that no more data for that slice will arrive. Whoever writes the marker is asserting a property of the upstream producers. If the marker is written by wall-clock time, the claim is only as true as the worst-case delivery delay of the slowest producer, which for mobile, IoT, and offline clients is often measured in days.
+:::
+
+### State That Grows Without Bound
+
+Trigger: a blocking operator with no time bound runs over unbounded input, typically a regular join, a non-windowed `GROUP BY` over a high-cardinality key, `DISTINCT`, or a Spark aggregation in complete mode. Symptoms: checkpoint size rising linearly day after day, checkpoint duration approaching and then exceeding the interval, growing back-pressure during checkpoints, and finally memory exhaustion or disk-full errors on the state backend; restores after any failure take longer each week. Detection: Flink's `lastCheckpointSize` and `lastCheckpointDuration` metrics trended over days rather than inspected point in time, the RocksDB live-data-size estimate per task, and in Spark the state operator metrics for the number of rows and memory used by state. Mitigation: replace the operator with a time-bounded form (windowed aggregation, interval join), or set a TTL that matches a real business bound. Recovery is hard: state cannot be shrunk retroactively without a new state layout, so the usual path is to start a new job version from a savepoint with a changed operator, or to rebuild state by replaying a bounded range of the log.
+
+:::danger[TTL silently changes the answer]
+State TTL makes state bounded by forgetting it. A regular join with a 36-hour TTL emits no match for a settlement that arrives after 37 hours, and an outer join emits a non-match as if the payment never settled. A count with TTL restarts from zero for a key that was idle longer than the TTL. Neither produces an error. Set TTL only to a bound that the data is guaranteed to respect, and count the records that arrive outside it.
+:::
+
+### Update Amplification at the Sink
+
+Trigger: a non-windowed aggregation feeds a sink with one update per input record, or several revising operators are chained so that each retraction upstream causes a retraction and an insertion downstream. Symptoms: write throughput at the sink far above the number of distinct keys, database or index saturation while the stream processor is healthy, and consumers that read the output as an append-only stream double-counting revised rows. Detection: the ratio of records emitted by the sink operator to distinct keys written, and sink-side write rates. Flink's planner rejects a plan that sends an update stream to a sink that only supports appends, which catches the worst case before deployment; the remaining cases are volume problems. Mitigation: mini-batch or record-cache collapsing of updates per key, moving to event-time windows when final values per period are sufficient, and keeping retraction chains short.
+
+### Bounded Work Run as a Streaming Job
+
+Trigger: a historical backfill is run through the continuous pipeline in streaming mode. Symptoms: state that a batch run would hold for one key at a time is held for all keys of the whole history; checkpoints grow and slow down; partitions that replay faster advance their event time far ahead of slower ones, so either the watermark is held back by the slowest partition and windows buffer days of data, or records from slow partitions arrive behind the watermark and are dropped as late. Detection: watermark lag per source partition, records dropped as late, and checkpoint size compared with the steady-state job. Mitigation: run the backfill in batch mode or as a bounded `AvailableNow` run with rate limits, then start the continuous job at the end offsets of the backfill. Watermark behavior under skewed replay is covered in [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/).
+
+### Jobs That Never Finish, or Finish Without Committing
+
+Trigger: a job meant to be bounded includes one unbounded source, such as a Kafka source without stopping offsets or a file source in continuous monitoring mode, so the job is unbounded as a whole; or a bounded job finishes in a runtime that does not wait for a final checkpoint. Symptoms: in the first case, a nightly job that never ends and holds its cluster resources until a timeout kills it, and `AUTOMATIC` runtime mode silently choosing streaming execution; in the second, the last records before the end of input missing from a transactional sink, which on Flink before 1.15 was the default behavior unless the final-checkpoint feature was enabled explicitly. Detection: job duration against expectations, the selected runtime mode in the job's startup log, and row counts at the sink compared with the source's end offsets. Mitigation: declare every source of a bounded job bounded explicitly, set the runtime mode instead of relying on `AUTOMATIC` for jobs with a fixed contract, and run current versions that hold tasks open for a final checkpoint.
+
+### Summary of Failure Signatures
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Unbounded input declared complete | Totals slightly low, reconciliation gaps | Writes into partitions after their completion marker; arrival-delay tail | Event-time partition commit, correction path, idempotent re-runs |
+| Unbounded state growth | Checkpoints slower each day, eventual OOM or disk full | `lastCheckpointSize` trend, state backend live-data size | Windowed or interval operators, TTL matching a real bound |
+| Update amplification | Sink saturated while processor healthy | Emitted updates per distinct key | Mini-batch, record cache, windows instead of updates |
+| Backfill in streaming mode | Huge state, late drops, stalled watermark | Per-partition watermark lag, late-record counters | Batch mode or bounded `AvailableNow` run, then hand off |
+| Bounded job never ends or drops its tail | Job runs forever, or last records missing | Runtime mode in logs, sink count vs. end offsets | Explicit bounded sources, explicit runtime mode, final checkpoints |
+
+## Choosing Between Bounded and Unbounded Processing
+
+Treat the data as bounded and use batch execution when its end is a real property guaranteed by the producer, not a schedule: a database snapshot, a closed accounting period whose late entries go through an adjustment process, a fixed range of log offsets for a backfill, a training dataset frozen for reproducibility. Batch execution is also the right choice whenever the computation is dominated by global, non-monotone operators (a total order over the whole dataset, exact percentiles, deduplication against all history) whose streaming equivalents need unbounded state.
+
+Treat the data as unbounded and process it continuously when the value of a result decays with its age (fraud scoring, alerting, inventory reservation), when the input has no natural end, or when the cost of reprocessing growing slices exceeds the cost of maintaining state. Within that choice, keep monotone stages free of completeness machinery, and give every non-monotone stage an explicit answer to "final when?": a window and a lateness bound, an update stream with consumers that accept revisions, or a TTL that matches a guaranteed property of the data.
+
+Do not run a scheduled batch over slices of an unbounded stream when consumers treat the output as final and the late-arrival tail is unmeasured; measure it first, and if it is not negligible move completeness to event time. Do not use an unwindowed aggregation or regular join over unbounded input without a state bound, because its cost is linear in runtime and its failure arrives months after deployment. Do not emit updates to consumers that only understand appends. Do not run bounded work through a streaming runtime when the engine has a batch mode, and do not trust a completion marker whose writer cannot see the producers it speaks for. The engine-level details of how Flink implements stateful streaming at scale are on [Apache Flink: Depth of Stateful Stream Processing](/distributed-systems/en/data-processing/stream-processing/apache-flink/).
+
+## Further Reading
+
+- Tyler Akidau, Robert Bradshaw, Craig Chambers, Slava Chernyak, Rafael J. Fernández-Moctezuma, Reuven Lax, Sam McVeety, Daniel Mills, Frances Perry, Eric Schmidt, and Sam Whittle, *The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost in Massive-Scale, Unbounded, Out-of-Order Data Processing*, VLDB, 2015.
+- Tyler Akidau, Slava Chernyak, and Reuven Lax, *Streaming Systems*, O'Reilly Media, 2018.
+- Joseph M. Hellerstein and Peter Alvaro, *Keeping CALM: When Distributed Consistency Is Easy*, Communications of the ACM, 2020.
+- Paris Carbone, Asterios Katsifodimos, Stephan Ewen, Volker Markl, Seif Haridi, and Kostas Tzoumas, *Apache Flink: Stream and Batch Processing in a Single Engine*, IEEE Data Engineering Bulletin, 2015.
+- Apache Flink, *Execution Mode (Batch/Streaming)*, Flink documentation.
+- Apache Flink, *FLIP-147: Support Checkpoints After Tasks Finished*, Flink Improvement Proposal.
