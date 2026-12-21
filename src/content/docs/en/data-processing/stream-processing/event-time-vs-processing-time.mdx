@@ -1,5 +1,280 @@
 ---
 title: "Event Time vs. Processing Time: The Critical Distinction"
-sidebar:
-  order: 2
+description: Why results keyed on when an event happened are reproducible and those keyed on arrival are not, where each timestamp is stamped, and how it gets corrupted.
+lastUpdated: 2026-12-21
 ---
+
+Event time is the moment an event happened in the world, recorded by whatever observed it: the instant a card was tapped, a sensor sampled, a row committed. Processing time is the moment a particular operator in a pipeline handles the record describing that event, read from the clock of the machine running the operator. Between the two lie device buffers, retries, networks, brokers, consumer lag, failures, and replays, so the gap between them is never zero, is different for every record, and changes over time. Any computation that groups, orders, or expires records by time has to choose which of the two clocks defines "when", and that choice decides whether its answers mean what the business thinks they mean.
+
+The problem forcing the distinction is simple to state. A dashboard that counts orders per minute by the minute in which the consumer read them reports a drop when the consumer stalls and a spike when it catches up, even though customers ordered at a steady rate. A daily revenue job that buckets by arrival puts a payment made at 23:59 into the next day. A replay of last week's log through the same code produces different numbers from the first run, because the records arrive at different wall-clock moments. Each of these is a correct computation over processing time and a wrong answer to a question about event time.
+
+The core trade-off is meaning and reproducibility against latency and certainty. Processing time is always available, monotonic on one machine, and free: an operator can close a window the instant its own clock says so, with no knowledge of the data. Its results describe the behavior of the pipeline as much as the behavior of the world. Event time describes the world and makes results a function of the input alone, so a replay produces the same answer; but records arrive out of event-time order, and the operator can never be sure it has seen every record for a given period. Choosing event time means paying with latency (waiting for stragglers), state (holding periods open), and an estimate of completeness that can be wrong. That estimate is the [watermark](/distributed-systems/en/data-processing/stream-processing/watermarks/); this page owns the time domains themselves, where their timestamps come from, and what goes wrong when they are confused.
+
+## Four Timestamps on the Path of One Event
+
+An event passes through several clocks before any operator aggregates it, and each one can be the source of a timestamp. Naming them separately is the first step to choosing deliberately, because most pipelines carry one of them under the name of another.
+
+```mermaid
+flowchart LR
+    E["Event occurs on device or service"] -->|"event time stamped here"| B["Client buffer, batching, retries"]
+    B -->|"network, possibly hours offline"| P["Producer send"]
+    P --> K["Broker appends to log"]
+    K -->|"log append time stamped here"| C["Consumer or source operator"]
+    C -->|"ingestion time if stamped on read"| O1["Operator 1"]
+    O1 -->|"shuffle, queueing"| O2["Window or join operator"]
+    O2 -->|"processing time read here"| S["Sink"]
+```
+*The clocks an event meets between occurrence and aggregation. Each arrow can add delay; each labeled hop is a place where a timestamp can be assigned.*
+
+The first timestamp is assigned where the event happens, by the clock of the device or service that observed it. It is the only one that carries the meaning most queries want, and it is also the one written by the least trustworthy clock: a phone, a point-of-sale terminal, or an embedded sensor whose clock may be minutes or hours off, or reset to a default date after a battery change. The second is assigned when the broker appends the record to its log, by the broker's clock; in Kafka this is the `LogAppendTime` mode of the record timestamp. The third, ingestion time in the narrow sense, is assigned when a stream processor's source reads the record. The fourth is not stored at all: processing time is whatever the local clock reads when an operator handles the record, so the same record has a different processing time at every operator and at every re-execution.
+
+The distances along the path are what make the choice matter. A server-side event delivered over a healthy data-center network reaches the log in milliseconds. A mobile event from a device in airplane mode reaches it when the device reconnects, which may be the next day. A record that sat in the log while its consumer group was rebalancing reaches the window operator minutes after it reached the log. None of these delays is visible in processing time; all of them are visible, and must be dealt with, in event time.
+
+### Ingestion Time: A Cheap Middle Ground With a Hidden Property
+
+Ingestion time looks like a compromise: it is assigned once, by a server clock under the operator's control, and because it is assigned in arrival order it is almost monotonic within a partition, so a completeness signal for it is trivial and nothing is out of order. Its meaning, though, is the meaning of processing time at the entrance to the system: an offline event that arrives the next day is stamped with the next day. Ingestion time removes the disorder by discarding the information that caused it.
+
+Where the ingestion timestamp lives decides whether it keeps one valuable property. If the broker stamps it and stores it in the record, as Kafka does with `LogAppendTime`, every replay of the log reads the same timestamp, and computations over it are reproducible. If the stream processor stamps it when its source reads the record, a replay stamps every record again with the time of the replay, and ingestion time degrades into processing time. The two are often described with the same word, which is a frequent source of wrong expectations during backfills.
+
+### Lag and Skew: Two Views of the Same Gap
+
+Plot every record as a point with processing time on the horizontal axis and event time on the vertical axis. In an ideal system with no delay, every point lies on the diagonal. In a real one, the points fall below it, and the distance can be read in two directions. Read vertically, at a given processing time, it is how far behind the newest event time being processed is: the processing-time lag. Read horizontally, for a given event time, it is how long after the event the record is processed: the event-time skew. Akidau's terminology in *Streaming Systems* uses these two names; they are the same gap measured on different axes.
+
+Both numbers are directly observable and belong on every streaming dashboard. The per-record delay, processing time at a given stage minus event time, has a distribution, and the shape of that distribution decides everything downstream: its median says how fresh results can be, and its tail says how long an event-time operator must wait before declaring a period complete. Pipelines that report only consumer lag in offsets measure the broker-to-consumer hop and miss the device-to-broker hop, which for client-generated events is usually where the tail lives.
+
+## Why Event-Time Results Are Reproducible and Processing-Time Results Are Not
+
+The strongest argument for event time is not that it is more accurate in steady state; often it is not much more accurate. It is that event time makes a result a property of the data rather than of the run.
+
+### The Determinism Argument
+
+Consider a windowed aggregation `f` over a window `w`. Under event time, the result is `f` applied to the set of records whose event timestamp falls in `w`. That set depends only on the input: which records exist and what timestamps they carry. Run the job today, run it again next month from the same log, run it at ten times the parallelism, or restore it from a checkpoint after a crash, and the set for `w` is the same, so the result is the same. Under processing time, the result is `f` applied to the set of records that some operator happened to handle while its clock was inside `w`. That set depends on consumer lag, scheduling, garbage-collection pauses, the speed of a replay, and when the last failure happened. Two runs over identical input produce different sets and therefore different answers, and there is no way to say which one was right, because neither was answering a question about the data.
+
+The argument needs two qualifications, and both are where real pipelines break. First, the event-time result is a function of the input only once the window's input is complete. An event-time operator that emits before all records have arrived, or drops records that arrive after it gave up waiting, reintroduces a dependence on arrival: which records counted as late depends on how far the completeness estimate had advanced when they arrived. Determinism holds exactly for records inside the lateness bound and at the margin it holds only as well as arrival order is reproduced. Second, the result is independent of order only if `f` is. Sums, counts, minimums, and set unions are commutative and associative, so the order in which the window's records arrive does not matter. "The first status of an order", "the latest address", or any last-writer-wins update depends on order, and must break ties by event time and then by a deterministic secondary key such as the log offset or a sequence number; otherwise two records with the same timestamp make the result depend on arrival order again.
+
+:::note[Event time is a field, not a clock]
+An operator never reads event time from a clock; it reads a field of the record. That is why event-time computation is reproducible and why it needs a separate notion of progress: since no clock advances on its own, the engine needs a signal that says how far event time has advanced. That signal is the watermark, covered in [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/). Processing time needs no such signal because the local clock advances regardless of the data.
+:::
+
+### What Event Time Does Not Guarantee
+
+Choosing event time does not make the event timestamp true. The timestamp is a claim made by the producer's clock, and the producer's clock is subject to every error described in [Physical Clocks](/distributed-systems/en/foundations/time-and-ordering/physical-clocks/), magnified on client devices that are rarely synchronized and often set by hand. Event time also does not order causally related events correctly when they were stamped by different clocks: a reply stamped by one device can carry an earlier timestamp than the message it replies to, stamped by another. Where causal order matters, the timestamp must come from a mechanism that respects it, such as the logical or hybrid clocks in [Hybrid Logical Clocks](/distributed-systems/en/foundations/time-and-ordering/hybrid-logical-clocks/), or the order must come from the log itself.
+
+Event time does not guarantee completeness either. It turns "has this period ended?" from a question the local clock answers into a question about the data, and in an unbounded stream that question has no certain answer, the property described in [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/). What it guarantees is that once a policy for completeness is chosen, the policy is applied to the same facts on every run.
+
+### Correcting a Device Clock Without Trusting It
+
+A client clock that is wrong by a constant offset can be corrected if the client reports its own clock at send time and the server records its clock at receive time. The server computes the offset as receive time minus send time, which includes the one-way network delay, and adds that offset to every event timestamp in the batch. Assume a phone whose clock runs 3 hours and 2 minutes behind, buffering events while offline. An event recorded at device time 08:00:00 is sent in a batch at device time 08:40:00 and received at server time 11:42:01. The offset is 3 h 2 min 1 s, and the corrected event time is 11:02:01. The error left in the corrected timestamp is the one-way delay of the send (here, about a second) plus any drift of the device clock between the event and the send, which is negligible over minutes and noticeable over days. The technique fails when the clock was changed between the event and the send, for example by a time-zone change applied incorrectly or a manual correction; the batch then mixes events stamped by two different clocks, and one offset cannot correct both. The original device timestamp should therefore be kept next to the corrected one, so a later fix can recompute it.
+
+### Timers Live in a Time Domain Too
+
+Windows are not the only place where the choice appears. Every timeout a stream processor implements is a timer, and every timer belongs to one time domain. An event-time timer fires when the engine's event-time progress passes the timer's timestamp; a processing-time timer fires when the local clock does. Flink exposes both explicitly, through `registerEventTimeTimer` and `registerProcessingTimeTimer` on the timer service of a keyed function, and Beam distinguishes them with its `TimeDomain` enumeration.
+
+The choice matters most for absence detection: "the user has been inactive for 30 minutes", "the payment was not settled within 2 hours", "the device stopped reporting". Implemented with a processing-time timer, the rule says "this operator has not handled a record for the key in 30 minutes", which becomes true for every key at once when the pipeline is lagging. Implemented with an event-time timer, it says "no record with an event time in the last 30 minutes has been seen, according to the completeness estimate", which stays correct during backlogs but fires late when event-time progress stalls, for example when one input partition goes idle. The first fails loudly and wrongly under load; the second fails quietly and late under idleness. A rule whose action is irreversible, such as sending a notification or cancelling an order, should almost always be in event time, with an additional processing-time timer only as a safety net that escalates rather than acts.
+
+## Worked Example: Hourly Order Counts Through a Consumer Outage
+
+Assume an e-commerce platform that produces orders at a steady 20,000 per minute, 1.2 million per hour, into a Kafka topic, and a stream job that counts orders per hour. Order events are stamped by the backend service when the order is committed, so their event time is trustworthy to within milliseconds; a small share come from a mobile checkout that queues orders while offline. Assume the delay from event time to arrival at the counting operator is under 5 seconds for 99% of orders, between 5 seconds and 10 minutes (averaging 5 minutes) for 0.9%, and between 1 and 12 hours for the remaining 0.1%. All numbers in this section are illustrative.
+
+In steady state, a processing-time count looks almost right. An order is counted in the wrong hour when its delay carries it across an hour boundary, which for a delay `d` shorter than an hour happens with probability `d / 3600` for an event placed uniformly in the hour. The fast group contributes about `0.99 * 1 / 3600`, roughly 0.03% of orders, assuming an average delay of about a second; the mobile group contributes `0.009 * 300 / 3600`, about 0.075%; the offline group always crosses, 0.1%. In total about 0.2% of orders, some 2,400 per hour, are counted in a different hour from the one they happened in. But under steady traffic, about as many orders leak into each hour from earlier hours as leak out of it to later ones, so the hourly totals agree with the event-time totals to well within the noise. This is why processing time survives in so many pipelines: averaged over a stable system, its per-record errors cancel.
+
+Now let the consumer group stall from 10:40 to 11:10, for example during a rebalance storm, and then catch up at 100,000 orders per minute, five times the arrival rate. The backlog is 30 minutes of orders, 600,000 records. Draining it at a net 80,000 per minute takes 7.5 minutes, so the consumer is current again at 11:17:30.
+
+```mermaid
+xychart-beta
+    title "Orders per 10-minute bucket during a consumer stall (illustrative)"
+    x-axis "Bucket start" ["10:00", "10:10", "10:20", "10:30", "10:40", "10:50", "11:00", "11:10", "11:20", "11:30"]
+    y-axis "Orders, thousands" 0 --> 900
+    bar [200, 200, 200, 200, 0, 0, 0, 800, 200, 200]
+    line [200, 200, 200, 200, 200, 200, 200, 200, 200, 200]
+```
+*Bars: orders counted by processing time. Line: the same orders counted by event time once complete. The stall from 10:40 to 11:10 and the catch-up at five times the arrival rate are assumptions of the example.*
+
+The bars are what a processing-time dashboard shows. Three buckets drop to zero and the 11:10 bucket holds 800,000 orders: the 600,000 backlog plus the 200,000 that arrived during that bucket. At hourly granularity the 10:00 hour reports 800,000 orders, a 33% drop, and the 11:00 hour reports 1.8 million, a 50% spike. An alert on order volume fires at the end of the 10:00 hour for a revenue problem that does not exist, and a second alert fires an hour later for a traffic surge that does not exist either. Nothing about customer behavior changed; the chart measures the consumer.
+
+The line is the event-time count. Every bucket holds 200,000 orders, because each order is assigned to the bucket in which it was committed regardless of when it was read. The cost appears elsewhere: the 10:00 hour cannot be reported as complete until the orders committed at 10:59 have been processed, which happens during the catch-up, around 11:17, plus whatever lateness the job is configured to wait for. The stall did not disappear from the event-time view; it moved from the values to the latency. That is the trade-off of the opening paragraph in numbers: processing time keeps latency constant and makes the values wrong, event time keeps the values right and makes latency absorb the disturbance.
+
+The same arithmetic prices completeness. Waiting 10 minutes beyond the end of the hour captures 99.9% of orders; the 0.1% offline group, about 1,200 per hour, arrives after the window has been declared complete. Capturing those as well means waiting 12 hours. For a single global count, holding 13 hourly windows open costs nothing. For a count per merchant over 400,000 merchants at an assumed 64 bytes per window and key, two open windows cost `400,000 * 2 * 64 B`, about 51 MB, while 13 cost about 333 MB, and every checkpoint carries that state. A design that emits the hourly count at 10 minutes of lateness and then emits corrections as offline orders arrive gets both freshness and completeness, at the cost of consumers that must accept revised values; how and when such revisions are emitted is the subject of [Triggers and Accumulation Modes](/distributed-systems/en/data-processing/stream-processing/triggers-accumulation/).
+
+Replays make the difference starker than outages. Reprocessing one day of history after a bug fix, at 50 times real-time speed, pushes 28.8 million orders through the job in under 29 minutes. A processing-time hourly count assigns the entire day to one or two processing-time hours, which is useless. An event-time count produces the same 24 hourly values the original run would have produced, plus the fix. A pipeline that has to be replayable, and every pipeline eventually does, has to compute its business results in event time.
+
+### Comparing the Time Domains
+
+| Time domain | Stamped by | Order within a partition | Same result on replay | Needs a completeness estimate | When to prefer |
+|---|---|---|---|---|---|
+| Event time | The observer of the event (device, service, database) | Out of order, bounded by the delay tail | Yes, within the lateness bound | Yes | Business metrics, billing, anything audited, replayed, or compared across runs |
+| Ingestion time, stored in the log | Broker clock at append (Kafka `LogAppendTime`) | Nearly ordered | Yes | Trivial | Producers cannot be trusted or have no clock, and "time of arrival" is an acceptable meaning |
+| Ingestion time, stamped on read | Source operator clock | Ordered per source task | No, replays restamp | Trivial | Rarely; it behaves like processing time with extra cost |
+| Processing time | Local clock of each operator, never stored | Ordered by construction | No | No | Operational signals about the pipeline itself, rate limits, safety-net timeouts, latency-critical approximations |
+
+The table hides one subtlety in its last column. Processing time is the right domain whenever the question is about the pipeline rather than the world: "how many records did this operator handle in the last minute?" is a processing-time question, and answering it in event time would be wrong. Throughput metrics, rate limiting, cache expiry, and the timeouts in [Timeouts](/distributed-systems/en/resilience/protection-patterns/timeouts/) all measure the system and belong on its clock, where the monotonic clock described in [Monotonic Clocks vs. Time-of-Day](/distributed-systems/en/foundations/time-and-ordering/monotonic-vs-time-of-day/) should be used for durations.
+
+## How Brokers and Engines Assign and Carry Timestamps
+
+The mechanics differ between systems in ways that change behavior during failures, so the defaults matter as much as the concepts.
+
+### Kafka Record Timestamps and Broker Validation
+
+Every Kafka record since message format v1 carries one timestamp, and its timestamp type is recorded in the attributes (of each record batch since format v2). With the topic setting `message.timestamp.type=CreateTime`, the default, the timestamp is whatever the producer set; a producer that sets none gets its own wall-clock time at send, which is ingestion time at the producer rather than event time. With `LogAppendTime`, the broker overwrites the timestamp with its own clock when it appends the batch. The broker also uses the maximum timestamp in each log segment for time-based retention and its time index for offset lookup by timestamp, so record timestamps are not only payload for applications: they decide when data is deleted.
+
+Because a `CreateTime` timestamp is producer-controlled, the broker can validate it. Kafka 3.6 (KIP-937) replaced the single `message.timestamp.difference.max.ms` with two directional settings, `message.timestamp.before.max.ms` and `message.timestamp.after.max.ms`, which bound how far a record's timestamp may lie before or after the broker's clock; records outside the bound are rejected. Both defaulted to unlimited for compatibility. Kafka 4.0 (KIP-1030) changed the default of `message.timestamp.after.max.ms` to one hour, motivated explicitly by producers that send timestamps in nanoseconds instead of milliseconds, which land tens of thousands of years in the future and disturb segment rolling. The `before` bound remains unlimited by default, and both bounds are ignored under `LogAppendTime`.
+
+```shell
+# Keep producer event time, reject records stamped >1 h ahead (default since Kafka 4.0)
+# and >7 d behind the broker clock (illustrative bound; it also rejects old backfills)
+kafka-configs.sh --bootstrap-server broker:9092 --alter \
+  --entity-type topics --entity-name orders \
+  --add-config message.timestamp.type=CreateTime,message.timestamp.after.max.ms=3600000,message.timestamp.before.max.ms=604800000
+```
+
+A `before` bound is a policy decision rather than a safety default: it rejects records from devices that were offline longer than the bound and any deliberate backfill with historical timestamps. Teams that need both validation and late data usually validate at their own ingestion service, where an out-of-range record can be quarantined or re-stamped with its original value preserved, rather than rejected by the broker with an error the producer may only log.
+
+### Flink: Event Time by Default, Processing Time on Request
+
+Flink 1.12 deprecated `setStreamTimeCharacteristic` and made event time the default; processing-time windows and timers remain available in every job, and users of ingestion time were directed to configure an explicit `WatermarkStrategy` instead of selecting a separate mode. Timestamps are attached to records by a `TimestampAssigner` inside a `WatermarkStrategy`; the Kafka source uses the timestamp of the Kafka record as event time unless the strategy supplies a different assigner, which means that under a `LogAppendTime` topic a Flink job using the default is silently computing in ingestion time. Window assigners name their time domain, for example `TumblingEventTimeWindows` against `TumblingProcessingTimeWindows`, so the choice is visible in code.
+
+Flink SQL makes the choice part of the table schema. A column becomes an event-time attribute when the table declares a watermark on it, and a processing-time attribute is declared as a computed column with `PROCTIME()`. The Kafka connector exposes the record timestamp as metadata, which allows a table to carry all three timestamps side by side.
+
+```sql
+CREATE TABLE orders (
+  order_id   STRING,
+  amount     DECIMAL(12, 2),
+  created_at TIMESTAMP_LTZ(3),                                -- event time, from the payload
+  kafka_ts   TIMESTAMP_LTZ(3) METADATA FROM 'timestamp' VIRTUAL, -- Kafka record timestamp
+  proc_time  AS PROCTIME(),                                    -- processing-time attribute
+  WATERMARK FOR created_at AS created_at - INTERVAL '10' MINUTE -- makes created_at the rowtime
+) WITH ('connector' = 'kafka', 'topic' = 'orders', 'format' = 'json');
+```
+
+Carrying `kafka_ts` next to `created_at` costs nothing and turns delay into a queryable quantity: the difference between them, aggregated as a histogram, is the device-to-broker part of the event-time skew, and it is the number from which the watermark's lateness bound should be chosen.
+
+### Kafka Streams: Timestamp Extractors and Stream Time
+
+Kafka Streams reads each record's timestamp through the class configured as `default.timestamp.extractor`, whose default, `FailOnInvalidTimestamp`, uses the Kafka record timestamp and fails the application on a negative one. The alternatives are `LogAndSkipOnInvalidTimestamp`, which logs a warning and drops the record, `UsePartitionTimeOnInvalidTimestamp`, which substitutes the latest valid timestamp of the same partition, and `WallclockTimestampExtractor`, which returns the system clock and turns every windowed operation of the application into processing time. A custom extractor can read the event time from the payload. Output records inherit the timestamp of the input record that produced them, so event time survives through topologies and into output topics.
+
+Window closing in Kafka Streams is driven by stream time, the maximum timestamp observed so far per task, combined with a per-window grace period: a window stops accepting records once stream time passes its end plus the grace. Stream time is advanced by the data, not by a clock, which makes it an event-time mechanism; it also means a single record with a wildly wrong timestamp moves it for the entire task, as the failure section shows. How stream time relates to watermarks in other engines is covered on [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/), and the Kafka Streams programming model on [Kafka Streams vs. ksqlDB](/distributed-systems/en/case-studies/apache-kafka/kafka-streams-ksqldb/).
+
+### Spark Structured Streaming, Beam, and Change Data Capture
+
+Spark Structured Streaming has no separate time attribute: windows are computed over any timestamp column, and event-time handling is enabled by declaring a watermark on that column with `withWatermark`. Grouping by a window over a column populated with `current_timestamp()` yields processing-time windows, while the trigger interval of a query is always measured in processing time and only decides how often micro-batches run, not which window a record belongs to. Confusing the trigger interval with the window is a common way to build a processing-time aggregation by accident.
+
+Apache Beam attaches a timestamp to every element of a collection; sources set it, and `WithTimestamps` or a `DoFn` that outputs with an explicit timestamp can replace it. The Java SDK rejects a `DoFn` output whose timestamp is earlier than the input element's by more than the function's allowed skew, which defaults to zero, because moving an element backwards in event time can make it late relative to progress the runner has already reported. This is a guard against one of the failure modes below, built into the API.
+
+Change data capture shows that a single record can legitimately carry two event times. A Debezium change event has a top-level `ts_ms`, the time at which the connector processed the change, and `source.ts_ms`, the time at which the change was made in the database according to the database's log. The first is ingestion time at the connector; the second is event time. During an initial snapshot or after the connector has been down for an hour, the two differ by the length of the snapshot or the outage, and a downstream job that windows on the wrong field reports every historical change as having happened during the catch-up. The mechanics of log-based capture are covered in [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/).
+
+:::tip[Store at least two timestamps on every record]
+Keep the event time and one server-assigned arrival time (broker append time, connector time, or an ingestion-service stamp) in every record, under explicit names such as `event_time` and `received_at`. The difference is the most direct measurement of event-time skew, it lets the lateness bound be chosen from data instead of guessed, and it makes the failures below diagnosable after the fact: a record whose event time is in the future relative to its own arrival time is a clock error, not a late record.
+:::
+
+## Failure Modes When Time Domains Are Confused
+
+Each of the failures below is silent in the sense that matters: no component reports an error, and the output looks like a plausible number.
+
+### Processing-Time Results After Backlog, Replay, or Recovery
+
+Trigger: any change in the pipeline's speed relative to the input: a consumer stall and catch-up, a backfill, a scaling event, or a restart from a checkpoint. Symptoms: dips and spikes in time series that correlate with deployments and incidents rather than with traffic; results that differ between a live run and a replay of the same input; the same window reported twice with different values after a recovery. The recovery case is the least intuitive, because it happens even under exactly-once state guarantees.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as Kafka log
+    participant W as Processing-time window op
+    participant C as Checkpoint store
+    participant S as Sink
+    L->>W: Records read 12:00:00 to 12:00:30
+    W->>C: Checkpoint at 12:00:30, window 12:00 holds 30 s of records
+    L->>W: Records read 12:00:30 to 12:01:00
+    W->>S: Window 12:00 fires at 12:01:00 with 60 s of records
+    Note over W: Task crashes at 12:01:10
+    rect rgb(70, 40, 40)
+    Note over W,C: Restore at 12:02:40 from the 12:00:30 checkpoint
+    C->>W: Window 12:00 state with 30 s of records, timer overdue
+    W->>S: Window 12:00 fires again immediately with 30 s of records
+    L->>W: Records from 12:00:30 onward re-read at 12:02:40
+    W->>S: Window 12:02 later fires with 2 min 40 s of records
+    end
+    Note over S: Window 12:01 never fires, window 12:00 has two values
+```
+*A processing-time tumbling window across a failure and restore. Times are illustrative; the behavior follows from restoring state whose processing-time timers are already due.*
+
+Steps 1 and 2 are normal operation. Step 4 emits the correct one-minute count for window 12:00. After the crash, the restored state in step 5 contains the window as it was at the checkpoint, and its timer is already in the past, so it fires immediately in step 6 with half the records. The records that were read between the checkpoint and the crash are re-read in step 7, but they are now handled at 12:02:40, so they belong to a later processing-time window, and step 8 reports an inflated count there. With a transactional sink, the output of step 4 is never committed, because no checkpoint completed after it; what remains visible is the half count of step 6 and the inflated count of step 8. State was restored exactly once; the answer still changed, because the answer was a function of when the records were processed. Under event time, steps 6 to 8 would reassign every replayed record to the window of its event timestamp and reproduce the output of step 4.
+
+Detection: compare the per-window output of a job with a recount from the log for the same windows by event time; plot output volume against consumer lag, and any correlation means the output measures the pipeline. Mitigation is to move business aggregations to event time and keep processing-time windows only for pipeline metrics. Recovery for processing-time outputs that were already published is a re-run in event time, because the original processing-time values cannot be reconstructed.
+
+### Untrusted Producer Clocks: Future and Ancient Timestamps
+
+Trigger: a producer stamps records with a clock that is wrong or with the wrong unit. A device reset to a factory date stamps records decades in the past; a device with a clock set ahead, or a producer that writes nanoseconds or microseconds into a millisecond field, stamps them in the future. Symptoms depend on the engine, and the worst case is an event-time mechanism whose progress is driven by the maximum timestamp seen.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Device with bad clock
+    participant B as Broker, CreateTime
+    participant T as Streams task for partition 3
+    participant O as Output topic
+    D->>B: Record stamped 3 days ahead
+    Note over B: Accepted, after.max.ms unlimited before Kafka 4.0
+    B->>T: Bad record
+    T->>T: Stream time jumps 3 days ahead
+    Note over T: All open windows pass end plus grace and close
+    loop Next 3 days
+    B->>T: Normal records with correct timestamps
+    T->>T: Dropped as late, dropped-records metric rises
+    end
+    T->>O: Windows for partition 3 emit nothing new
+```
+*One future-stamped record in a Kafka Streams application whose windows are closed by stream time. The size of the jump is illustrative.*
+
+In step 3, stream time for the task jumps to the bad timestamp, because stream time is the maximum timestamp observed. Every window whose end plus grace is now in the past closes, and every subsequent correct record in steps 4 and 5 is older than stream time by three days, far beyond any grace period, so it is dropped as late. The task's output for that partition freezes until real time catches up with the bad record, which here is three days. Engines that compute progress as a minimum across partitions, as Flink's Kafka source does with per-partition watermarks, contain the damage: the bad record raises only its own partition's watermark, and the combined watermark, the minimum across partitions, does not move. An operator that regenerates watermarks from an already merged stream has no such protection and can be pushed forward by one record. On the broker, the log segment holding the bad record is not eligible for time-based deletion until the bad timestamp plus the retention period has passed, because retention compares the segment's maximum timestamp with the current time. A past-dated record has the opposite effect in the processor: it is immediately late and is dropped or routed to a side output.
+
+Detection: the difference between event time and server arrival time per record, alerted on when it is negative by more than the tolerated clock error (an event "from the future"); event-time progress compared with wall-clock time, alerted on when progress is ahead of the wall clock; late-record and dropped-record counters such as the Kafka Streams `dropped-records` task metric or Flink's `numLateRecordsDropped`. Mitigation is validation at the boundary: the broker's `after` bound, an ingestion service that quarantines or clamps out-of-range timestamps while preserving the original, and a custom extractor that rejects timestamps outside a plausible range. Recovery for a stalled Kafka Streams task is to fix the input (skip or rewrite the offending record) and reset or reprocess the affected windows; the dropped records must be replayed from the log, which is possible only while it is retained.
+
+:::danger[A single bad timestamp can discard days of correct data]
+In any engine where event-time progress follows the maximum timestamp seen, one record stamped in the future closes every open window and makes all correct records late until wall time catches up. The data is not delayed; it is dropped, and the only trace is a counter of late or dropped records. Validate event timestamps against a server clock before they reach an operator that derives progress from them, and alert on that counter as a correctness signal, not as noise.
+:::
+
+### Event Time Lost or Rewritten in Transit
+
+Trigger: a component between the original producer and the aggregating job replaces the event timestamp with its own time. A relay service consumes a record and produces a new one without setting the timestamp, so the Kafka producer stamps its own send time; a topic configured with `LogAppendTime` overwrites the producer's timestamp on every append; a mirroring or replay tool writes into such a topic; a CDC consumer windows on the connector's `ts_ms` instead of `source.ts_ms`. Symptoms: event-time results that behave exactly like processing-time results, with dips and spikes during upstream incidents, and a measured event-time skew that is suspiciously small. Detection: the distribution of `received_at - event_time` per topic and per hop, which collapses to near zero when the event time is a copy of an arrival time, and the topic's `message.timestamp.type`. Mitigation: carry the event time in the payload as well as in the record header, read it explicitly in the processing job instead of relying on the record timestamp, and audit every relay for timestamp propagation. Recovery: if the original timestamp survives in the payload, re-run with an extractor that reads it; if it was only in the record timestamp and was overwritten, it is gone.
+
+### Unit, Precision, and Time-Zone Errors
+
+Trigger: a timestamp is written in seconds and read as milliseconds, or the reverse; a microsecond value is truncated inconsistently; a local wall-clock string without an offset is parsed as UTC. Symptoms: a seconds value read as milliseconds places events in January 1970, where they are all late; a milliseconds value read as seconds places them tens of thousands of years ahead; a local time without an offset shifts every event by the producer's UTC offset and, at a daylight-saving fall-back transition, maps two different real hours to the same local hour, so events from both are merged into one hour and their order is lost. Detection: range checks on event time at ingestion, and the same event-time minus arrival-time distribution, which shows a spike at exactly the offset of a time zone or a factor of one thousand. Mitigation: represent event time as an absolute instant (an epoch count with an explicit unit, or an ISO 8601 string with an offset), and apply time zones only when aligning windows to calendar days, which is a windowing concern covered in [Windowing](/distributed-systems/en/data-processing/stream-processing/windowing/).
+
+:::caution[Kafka's broker check does not catch past-dated units]
+The default upper bound on future timestamps in Kafka 4.0 rejects nanosecond and microsecond timestamps, which land in the far future. A seconds value read as milliseconds lands in 1970, in the past, and the `before` bound is unlimited by default, so the broker accepts it. Only a range check in the producer, the ingestion service, or the timestamp extractor catches it.
+:::
+
+### Absence Rules Fired by Pipeline Lag
+
+Trigger: an inactivity, timeout, or "not received within" rule is implemented with processing-time timers, and the pipeline lags. Symptoms: a burst of timeouts for many unrelated keys at the same moment, aligned with consumer lag rather than with user behavior: sessions closed as abandoned, devices flagged offline, payments flagged unsettled. Detection: timer firings per minute plotted against consumer lag; a key that receives a record shortly after its timeout fired, with an event time before the timeout. Mitigation: implement absence rules with event-time timers, so a lagging pipeline delays them instead of firing them, and add a processing-time timer only as an escalation when event-time progress itself has stalled. Recovery: if irreversible actions were taken, identify them by comparing each firing with the key's event-time history; the compensation path belongs to the action, not to the stream processor.
+
+### Summary of Failure Signatures
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Processing-time results under backlog or recovery | Dips and spikes tied to incidents; replays disagree | Output volume correlated with consumer lag; recount by event time | Event time for business results; processing time for pipeline metrics only |
+| Future-stamped records | A partition's windows freeze; late drops surge | Event time ahead of arrival time; `dropped-records`, `numLateRecordsDropped` | Broker `after` bound, ingestion validation, extractor range checks |
+| Past-stamped records | Records vanish as late or land in long-closed windows | Event time far behind arrival time | Range checks, quarantine with original preserved |
+| Event time overwritten in transit | Event-time results behave like processing time | `received_at - event_time` near zero; `LogAppendTime` topics | Event time in the payload, explicit extraction, relay audits |
+| Unit or zone errors | Events in 1970 or the far future; hour-sized shifts | Delay histogram spikes at x1000 or at zone offsets | Absolute instants with explicit units, zones only for window alignment |
+| Absence rules on processing time | Mass timeouts during lag | Timer firings correlated with lag | Event-time timers, processing-time escalation only |
+
+## Choosing a Time Domain
+
+Use event time for every result that describes the world and will be compared, audited, billed, or recomputed: revenue per day, sessions per user, sensor averages per interval, fraud features over the last hour, any metric that appears in a report. Use it whenever the job must survive replays, backfills, rescaling, and restores with the same answers, which in practice is every job whose output is stored. Use it for absence and timeout rules whose action cannot be undone. Accept in exchange that results wait for a completeness estimate, that state is held for the lateness bound, and that a policy for records later than the bound is required; the policy itself is designed with windows, watermarks, and triggers on the following pages.
+
+Use ingestion time stored in the log when producers have no trustworthy clock and cannot be fixed, and when "the time we received it" is an acceptable definition for the consumer. It buys reproducibility and an ordered stream at the cost of misattributing every delayed event once, and it should be named as arrival time in the schema so that nobody downstream mistakes it for event time.
+
+Use processing time for questions about the pipeline: throughput and latency metrics, rate limits, cache and session expiry inside a service, and safety-net timers that escalate when event-time progress stalls. Use it for best-effort operational views where freshness matters more than correctness and the view is never stored or compared with another run, accepting that every incident will distort it.
+
+Do not use processing time for any result that is persisted and later read as a fact about the world, because the next replay or restore will contradict it. Do not use event time from client devices without validating it against a server clock and keeping the server's arrival time beside it. Do not rely on the default record timestamp without checking whether the topic is in `CreateTime` or `LogAppendTime` mode and whether every relay on the path propagates it. Do not mix domains silently: a join between an event-time stream and a lookup table read at processing time, for example, gives each record the table's current value rather than the value at the record's event time, which is a temporal-join problem covered in [Stream Join Challenges](/distributed-systems/en/case-studies/realtime-analytics/stream-join-challenges/). How Flink implements both time domains, their timers, and their state at scale is on [Apache Flink: Depth of Stateful Stream Processing](/distributed-systems/en/data-processing/stream-processing/apache-flink/).
+
+## Further Reading
+
+- Tyler Akidau, Robert Bradshaw, Craig Chambers, Slava Chernyak, Rafael J. Fernández-Moctezuma, Reuven Lax, Sam McVeety, Daniel Mills, Frances Perry, Eric Schmidt, and Sam Whittle, *The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost in Massive-Scale, Unbounded, Out-of-Order Data Processing*, VLDB, 2015.
+- Tyler Akidau, Slava Chernyak, and Reuven Lax, *Streaming Systems*, O'Reilly Media, 2018.
+- Tyler Akidau, *The World Beyond Batch: Streaming 101*, O'Reilly Radar, 2015.
+- Apache Flink, *Timely Stream Processing* and *Generating Watermarks*, Flink documentation.
+- Apache Kafka, *KIP-937: Improve Message Timestamp Validation* and *KIP-1030: Change Constraints and Default Values for Various Configurations*, Kafka Improvement Proposals.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017, chapter 11.
