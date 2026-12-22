@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 101 / 346 done.
+Progress: 102 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -111,7 +111,7 @@ Progress: 101 / 346 done.
 | 099 | done | chapter-overview | - | `data-processing/batch-processing` | Batch Processing | 2026-12-19, 1796 words |
 | 100 | done | topic | deep | `data-processing/stream-processing/bounded-vs-unbounded` | Bounded vs. Unbounded Data | 2026-12-20, 5479 words |
 | 101 | done | topic | deep | `data-processing/stream-processing/event-time-vs-processing-time` | Event Time vs. Processing Time: The Critical Distinction | 2026-12-21, 6410 words |
-| 102 | todo | topic | - | `data-processing/stream-processing/windowing` | Windowing: Tumbling, Sliding, and Session Windows |  |
+| 102 | done | topic | deep | `data-processing/stream-processing/windowing` | Windowing: Tumbling, Sliding, and Session Windows | 2026-12-22, 6572 words |
 | 103 | todo | topic | - | `data-processing/stream-processing/watermarks` | Watermarks: The Art of Managing Late Data |  |
 | 104 | todo | topic | - | `data-processing/stream-processing/triggers-accumulation` | Triggers and Accumulation Modes |  |
 | 105 | todo | topic | - | `data-processing/stream-processing/apache-flink` | Apache Flink: Depth of Stateful Stream Processing |  |

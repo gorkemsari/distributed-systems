@@ -1,5 +1,310 @@
 ---
 title: "Windowing: Tumbling, Sliding, and Session Windows"
-sidebar:
-  order: 3
+description: How window assigners map event timestamps to tumbling, sliding, and session intervals, why sessions merge, and what each shape costs in state and writes.
+lastUpdated: 2026-12-22
 ---
+
+A window is a function that maps each record, by its event timestamp, to zero or more finite intervals of event time, so that an aggregation which needs all of its input before it can answer (a count, a sum, a distinct set, a top-k) can be computed once per interval instead of never. Tumbling windows cut the time axis into back-to-back intervals of fixed length, so each record lands in exactly one. Sliding windows, also called hopping windows, have a fixed length but start at a fixed interval shorter than that length, so they overlap and each record lands in several. Session windows have no fixed length at all: they are built per key from the data, by grouping records separated by less than an inactivity gap, and they grow and merge as records arrive.
+
+The problem windows solve is stated on [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/): over an unbounded stream a blocking operator never sees the end of its input, so it either never emits, emits something other than a final answer, or is given an artificial end. A window is the artificial end, chosen in event time so that the answer is a property of the data rather than of the run, for the reasons given on [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/). Without windows, a "count per user" over a stream is either a number that grows forever with state that grows with it, or a stream of updates that no consumer can read as a fact about a period.
+
+The core trade-off is resolution against cost, and it is decided by the window's shape. A shorter window answers faster and holds less state per window, but describes a shorter period and produces more output. Overlap smooths the answer (a one-hour total updated every minute instead of every hour) and multiplies the work each record causes by the number of windows it belongs to. Data-driven boundaries (sessions) describe behavior far better than clock boundaries and in exchange make the window's identity unstable: a session can grow backwards, merge with its neighbor, and change its own start time after it has already been reported. This page owns window assignment, window shapes, merging, alignment to the calendar, and the state each shape costs. When a window is considered complete belongs to [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/), and when and how often it emits belongs to [Triggers and Accumulation Modes](/distributed-systems/en/data-processing/stream-processing/triggers-accumulation/).
+
+## Window Assignment: From a Timestamp to a Set of Intervals
+
+Every windowing engine splits the work into the same stages, even when its API hides them. An assigner looks at one record and returns the windows it belongs to. The engine keys the record's contribution by the pair of grouping key and window, so that each such pair has its own state. A trigger decides when that state is turned into output, and a cleanup step releases the state when the window can no longer change. The assigner is the only stage that is pure: it depends on the record's timestamp and the window definition, never on what else has arrived, with the single exception of merging windows.
+
+```mermaid
+flowchart LR
+    R["Record: key, event time, value"] --> A["Window assigner"]
+    A -->|"tumbling: 1 window"| S["State per key and window"]
+    A -->|"sliding: size / slide windows"| S
+    A -->|"session: proto-window, then merge"| M["Merge with overlapping windows of the key"]
+    M --> S
+    S --> T["Trigger: watermark passes window end"]
+    T --> O["Emit result for key and window"]
+    T --> C["Cleanup after allowed lateness"]
+    C --> X["State released"]
+```
+*The stages of windowed aggregation. Only the session path depends on other records of the same key; tumbling and sliding assignment is a function of the timestamp alone.*
+
+The diagram shows where the cost of each shape enters. Tumbling assignment fans a record out to one state entry, sliding assignment to several, and session assignment to one entry plus a merge that may rewrite others. The trigger and cleanup stages are the same for all three, and because a window's end is known in advance for tumbling and sliding windows, all keys' windows with the same end become due at the same moment. That shared deadline is called alignment, and it has consequences for load that appear in the failure section.
+
+### Tumbling Windows: A Partition of the Time Axis
+
+A tumbling window of size `size` with offset `offset` assigns a record with timestamp `ts` to the single window starting at `ts - floorMod(ts - offset, size)` and ending `size` later. Windows are half-open intervals, start inclusive and end exclusive, so a record stamped exactly 12:00:00.000 belongs to the window starting at 12:00, not to the one ending at 12:00. Half-open intervals are what make tumbling windows a partition: every instant belongs to exactly one window, the union of all windows is the whole time axis, and no record is counted twice or missed. A closed interval on both ends would assign boundary records to two windows; an open interval on both ends would assign them to none.
+
+The offset exists because the default alignment is the Unix epoch, 1970-01-01 00:00:00 UTC. Hourly windows aligned to the epoch start on the hour in UTC, and daily windows start at UTC midnight. A non-zero offset shifts every boundary by the same amount: Flink's documentation uses an offset of -8 hours to make daily windows start at midnight in China, and an offset of 15 minutes to get hourly windows from 1:15 to 2:15. The floor-modulo form matters for timestamps before the epoch or offsets larger than the timestamp, where the language's ordinary remainder operator returns a negative value and would place the record in the following window.
+
+### Sliding Windows: Overlap Paid for by Duplication
+
+A sliding window has a size and a slide. A new window starts every `slide`, aligned to the epoch plus the offset, and each lasts `size`. A record belongs to every window whose start lies in the half-open range from `ts - size` (exclusive) to `ts` (inclusive), which an implementation enumerates by computing the latest window start at or before `ts` and stepping backwards by `slide` while the start is still after `ts - size`. When `size` is a multiple of `slide`, every record belongs to exactly `size / slide` windows; otherwise it belongs to either the floor or the ceiling of that ratio, depending on where it falls. When `slide` equals `size` the definition reduces to tumbling windows, and when `slide` exceeds `size` the windows have gaps between them and records in the gaps belong to no window, which turns the window into a sampling operator.
+
+The correctness argument is the same as for tumbling windows, applied per window: each window is a half-open interval and contains exactly the records whose timestamps fall in it, so each window's result equals the result of a batch query over that interval. What sliding windows give up is independence between windows. Neighboring windows share most of their records, so a naive implementation performs most of its work `size / slide` times over. Avoiding that duplication is the subject of the worked example below.
+
+```mermaid
+gantt
+    title Window shapes over 20 minutes for one key, illustrative
+    dateFormat mm:ss
+    axisFormat %M:%S
+    section Tumbling 10m
+    W1 00 to 10            :t1, 00:00, 10:00
+    W2 10 to 20            :t2, 10:00, 20:00
+    section Sliding 10m every 5m
+    S1 00 to 10            :s1, 00:00, 10:00
+    S2 05 to 15            :s2, 05:00, 15:00
+    S3 10 to 20            :s3, 10:00, 20:00
+    section Session gap 3m
+    Session A              :crit, a1, 01:00, 07:00
+    Session B              :crit, b1, 12:00, 16:00
+```
+*One key, three window definitions. Session A covers records at minutes 1, 2.5, and 4 (each extended by a 3-minute gap); session B covers records at 12 and 13. All times are illustrative.*
+
+The chart shows the property that separates the shapes. The tumbling and sliding rows are the same for every key and could be drawn before any data arrived. The session rows exist only because records arrived, and a different key would have different sessions. The record at minute 4 belongs to W1, to S1, and to session A; a record at minute 9 would belong to W1, S1, and S2 but to no existing session, and its arrival would create a new one. The sliding row also shows the duplication: every instant is covered by two windows (the one starting at minute -5 lies outside the chart), so every record is aggregated twice.
+
+### Session Windows: Built From Data and Merged
+
+A session window captures a burst of activity per key: a user's visit to a site, a vehicle's trip, a device's period of connectivity. Its definition is relational rather than arithmetic. Two records of the same key belong to the same session if they are connected by a chain of records each less than `gap` apart in event time. No arithmetic on one timestamp can compute that, because whether a record extends an existing session or starts a new one depends on the other records of the key.
+
+The mechanism used by Flink, Beam, and Kafka Streams turns the relational definition into a local one. Each record is first assigned a proto-window from its own timestamp `ts` to `ts + gap`. The engine then looks at the windows already open for that key and merges the proto-window with every window it overlaps, producing one window from the earliest start to the latest end, and merges the windows' states with it. Because records can arrive in any order, a single record can fall between two existing sessions, overlap both, and merge three windows into one.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Records for key u
+    participant M as Session merger
+    participant S as Window state
+    R->>M: ts 10:00, proto-window 10:00 to 10:30
+    M->>S: Create window A 10:00 to 10:30, count 1
+    R->>M: ts 10:45, proto-window 10:45 to 11:15
+    M->>S: No overlap, create window B 10:45 to 11:15, count 1
+    R->>M: ts 10:20 out of order, proto-window 10:20 to 10:50
+    Note over M: Overlaps A (ends 10:30) and B (starts 10:45)
+    M->>S: Merge A, proto-window, and B into 10:00 to 11:15
+    S-->>M: Merged state count 3, A and B deleted
+```
+*Session assignment for one key with a 30-minute gap. The out-of-order record in step 5 bridges two sessions that were separate a moment earlier. Times are illustrative.*
+
+Steps 1 to 4 create two sessions because 10:00 plus 30 minutes ends before 10:45. Step 5 is the case that makes sessions hard: the record at 10:20 arrived after the one at 10:45, and its proto-window overlaps both existing windows, so step 7 replaces two windows with one whose start and end are both different from those of window B. Merging requires the aggregate to be mergeable: a count, sum, minimum, or sketch can combine two partial states, while an aggregation that can only fold one record at a time into an accumulator cannot back a session window without buffering every record.
+
+The correctness argument is that the final set of sessions does not depend on arrival order. Consider every record's interval from `ts` to `ts + gap`. Two records are in the same session exactly when their intervals are connected through overlapping intervals, so the final sessions are the connected components of the union of all intervals. Union is commutative and associative, and merging any two overlapping windows never separates records that belong together, so every arrival order converges to the same components and, with a mergeable aggregate, to the same results. What is not order-independent is everything emitted before the last record arrived. The intermediate windows A and B in the diagram were real windows for a while, and if a trigger reported them, the downstream system has seen two sessions that, in the final answer, never existed. That gap between eventual correctness and emitted history is the most consequential property of session windows and returns as a failure mode below.
+
+Two variants extend the basic definition. A dynamic gap computes the gap per record from its content, so a checkout event can close a session after 5 minutes while browsing events allow 30; Flink exposes this through a gap extractor and Spark through a gap expression in `session_window`. The proto-window of each record then has its own length, and the session's end is the latest end of any of its records' proto-windows, not the last record's timestamp plus a fixed gap. A maximum session duration, which none of the mainstream engines provides as a built-in parameter, has to be implemented with a custom trigger or with a process function and timers, and it changes the definition: a session that would be connected by the gap rule is split at the duration limit, so the result is no longer order-independent at the split point.
+
+### Global, Count, and Cumulative Windows
+
+Three further shapes sit at the edges. A global window puts all records of a key into one window that never ends; it is the right shape only when paired with a custom trigger, and Flink's default trigger for it never fires. A count window closes after a fixed number of records per key. It is easy to explain and, unlike every shape above, depends on arrival order: which ten records make up "the first ten" depends on the order they were read, so a replay can produce different windows. A cumulative window, offered by Flink SQL as `CUMULATE`, produces windows that share a start and grow in fixed steps up to a maximum size, such as a daily total reported at the end of every minute. Each record belongs to every step window of its day whose end is after it, up to 1,440 windows for a day in one-minute steps, which makes it the extreme case of the duplication problem and a natural fit for shared slices.
+
+| Window shape | Windows per record | Boundaries known in advance | Merging | Deterministic on replay | When to prefer |
+|---|---|---|---|---|---|
+| Tumbling | 1 | Yes, same for all keys | No | Yes | Periodic reports, billing periods, any non-overlapping bucket |
+| Sliding (hopping) | `size / slide` | Yes, same for all keys | No | Yes | Smoothed moving totals, rate limits and features over "the last N minutes" refreshed at a coarser step |
+| Session | 1, then merged | No, per key from data | Yes | Final result yes, emitted history no | Visits, trips, bursts of activity with a natural idle gap |
+| Global with custom trigger | 1 | Never ends | No | Depends on the trigger | Running state with explicit, application-defined emission |
+| Count | 1 | No, by arrival | No | No | Micro-batching for a sink, never business results |
+| Cumulative | Up to `size / step` | Yes | No | Yes | Intra-day running totals with periodic refresh |
+
+The table's "deterministic on replay" column is the one most often overlooked when choosing a shape. Tumbling, sliding, and cumulative windows inherit the determinism of event time because their boundaries are a function of timestamps alone. Session windows inherit it only for their final results. Count windows do not inherit it at all, which is why they belong in operational batching and not in anything stored as a fact.
+
+## Alignment, Boundaries, and Calendar Time
+
+Windows aligned to the epoch line up with UTC clock boundaries, which is correct for systems that report in UTC and wrong for almost every business report, because "revenue for Tuesday" means Tuesday in the time zone of the business. A fixed offset fixes this for zones that never change their offset from UTC. For a zone with daylight saving time (DST), a fixed offset is right for part of the year and one hour wrong for the rest, and the error is not a shift of results but a misattribution: an hour of orders made after midnight local time is counted in the previous day for half the year.
+
+Correct calendar alignment requires the window boundaries to be computed in local time rather than as arithmetic on epoch milliseconds. Flink SQL does this for time attributes of type `TIMESTAMP_LTZ` (a timestamp with local time zone semantics): windows are assigned from the epoch time of each row, but window boundaries are computed in the session time zone set by `table.local-time-zone`, and Flink's documentation shows the consequence at a DST transition in Los Angeles, where a window from 00:00 to 04:00 local time collects three hours of data because the clock skips 02:00. A time attribute of type `TIMESTAMP`, without zone semantics, produces the same windows in every session zone. Beam provides calendar-aware windows directly with `CalendarWindows`, which can be days, weeks, months, or years in a given zone; the same months problem explains why Spark's `window` function does not support windows measured in months, since a month is not a fixed number of milliseconds.
+
+Boundary semantics differ between engines in ways that matter when results from two systems are compared. Flink, Spark, and Kafka Streams `TimeWindows` use start-inclusive, end-exclusive windows. Flink stamps each window result with the window's maximum timestamp, its end minus one millisecond, and Flink SQL exposes the same value as `window_time`, so a downstream event-time window of the same size places the result in the same window it summarizes. Kafka Streams `SlidingWindows` and `SessionWindows` use windows whose both bounds are inclusive. A reconciliation job that recomputes hourly totals from a warehouse with a `BETWEEN` predicate, which is inclusive on both ends in SQL, double-counts every record stamped exactly on the hour, and with timestamps truncated to whole seconds that can be a measurable share of traffic.
+
+:::caution[A "sliding window" is not the same thing in every engine]
+In Flink, Spark, and Beam, a sliding window is a hopping window: fixed size, fixed slide, boundaries aligned to the epoch. In Kafka Streams, the hopping window is `TimeWindows` with `advanceBy`, and `SlidingWindows` is a different construct: windows defined by the records themselves, with both bounds inclusive, created when a record enters or leaves the window's time difference. A query ported between engines under the same name can change both its boundaries and the number of windows it emits.
+:::
+
+### Aligned Windows Fire Together
+
+Because tumbling and sliding windows share boundaries across keys, every key's window for 12:00 to 12:01 becomes due at the same moment: when the completeness estimate passes 12:01. An engine with a million active keys fires a million windows at that instant, reads a million states, writes a million results, and deletes or updates a million state entries, then does almost nothing until the next boundary. Akidau calls these aligned windows, in contrast to unaligned windows such as sessions, whose ends are spread across time by the data. Alignment is what makes windows comparable across keys, and it turns a smooth input rate into a periodic burst of output. The burst moves the bottleneck from the operator to whatever is downstream of it, which is why sinks fed by aligned windows must be sized for the peak, not the average.
+
+## The State Cost of Overlap: A Worked Example
+
+A window's state is one entry per key and window, and its size depends on what the entry holds. With an incremental aggregate, such as Flink's `AggregateFunction` or `ReduceFunction`, the entry is an accumulator that absorbs each record as it arrives: a count, a sum, a small sketch. With a full-window function, such as Flink's `ProcessWindowFunction` used on its own, the entry is the list of every record in the window, kept until the window fires, because the function needs to see them all. Flink's documentation is explicit about two multipliers on top of that: sliding windows store one copy of each element per window it belongs to, and an evictor prevents any pre-aggregation, forcing the full-buffer form.
+
+Assume a fraud-detection job that maintains, for each of 1,000,000 payment cards, the number of transactions in the last hour, refreshed every minute. Input is 200,000 transactions per second across all cards, spread evenly enough that every card has activity in every hour, about 720 transactions per card per hour. The window is 60 minutes sliding every minute, so each record belongs to 60 windows. Assume each state entry, including its key and window identifier, occupies 64 bytes in the state backend, and a buffered record occupies 100 bytes. All numbers in this section are illustrative.
+
+The full-buffer design stores every record once per window: 200,000 records per second for 3,600 seconds, times 60 copies, is 43.2 billion stored records, about 4.3 TB of state. No production job should run this way, and the arithmetic shows why the incremental form is not an optimization but a precondition for sliding windows of this shape.
+
+The per-window accumulator design keeps one 64-byte accumulator per card and window: 60 million entries, about 3.8 GB. State size is acceptable. The problem is write volume. Each incoming record updates 60 accumulators, so the state backend performs 12 million read-modify-write operations per second. On a disk-backed state store such as RocksDB, every one of those is a key lookup and a write into the memtable, and every changed key is part of the next incremental checkpoint. The cost of each record grows linearly with `size / slide`.
+
+The sliced design, the technique Li and co-authors called panes and that Flink SQL applies to `HOP` and `CUMULATE` window aggregations, stores one accumulator per card and one-minute slice instead of per window. Each record updates exactly one slice: 200,000 writes per second. When a window fires, its result is computed by merging the 60 slices it covers, which costs 60 reads per card per minute: `1,000,000 * 60 / 60 s`, 1 million reads per second, concentrated at the minute boundary. State size is roughly the same as before, 60 entries per card, but the ingest path is 60 times cheaper and the firing path costs reads instead of read-modify-writes. In general, for slices of length equal to the slide, per-window accumulators cost `rate * size / slide` updates per second, while slices cost `rate` updates plus `keys * (size / slide) / slide` reads. Slicing wins whenever each key receives more than about one record per slide, and loses nothing material otherwise.
+
+```mermaid
+xychart-beta
+    title "State operations per second vs. slide, 60-minute window (illustrative)"
+    x-axis "Slide, minutes" [1, 2, 5, 10, 15, 30, 60]
+    y-axis "Operations per second, millions" 0 --> 13
+    line [12, 6, 2.4, 1.2, 0.8, 0.4, 0.2]
+    line [1.2, 0.45, 0.24, 0.21, 0.2, 0.2, 0.2]
+```
+*Upper line: per-window accumulators, 200,000 records per second times windows per record. Lower line: slices, 200,000 slice updates per second plus slice reads when 1,000,000 keys' windows fire. Model and inputs are the assumptions of the worked example.*
+
+The curves converge at the right edge, where the slide equals the window size and both designs degenerate to tumbling windows with one entry per key. The left edge is where the choice of design dominates the cost of the job: at a one-minute slide the per-window design does ten times the state work of the sliced one, and the product owner who asked for "the last hour, refreshed every minute" rather than "every five minutes" asked, in the first design, for five times the state operations. A minute-granularity refresh of an hourly window is a reasonable requirement; the sliced design makes it affordable, and the per-window design makes it a capacity planning problem.
+
+The output side of the same job is independent of the design. Every minute, 1,000,000 windows become due at the same watermark advance. If the sink accepts 50,000 writes per second, the burst takes 20 seconds to drain, so the job spends a third of every minute back-pressured by its own output, and checkpoint barriers that arrive during the burst wait behind it. Spreading the burst is possible only by giving up alignment, for example by emitting through a rate-limited sink buffer or by staggering per-key boundaries with a custom assigner, which makes results from different keys refer to different minute boundaries.
+
+:::tip[Measure records per key per slide before choosing an implementation]
+The decisive ratio for overlapping windows is how many records a typical key receives per slide. Above one, shared slices or panes cut the ingest-path state work by up to `size / slide`; below one, most slices are empty and the per-window and sliced designs cost about the same. In Flink, a window TVF aggregation in SQL gets slicing automatically, while a DataStream sliding window with an incremental aggregate keeps one accumulator per window; a DataStream job with a tight slide is often cheaper rewritten as a tumbling window of the slide length followed by a second operator that combines the last `size / slide` results per key.
+:::
+
+## How Engines Implement Assignment, Merging, and Lifecycle
+
+The concepts are shared; the defaults, boundary rules, and merge behavior differ enough to change results.
+
+### Flink DataStream: Assigners, Merging Window Sets, and Allowed Lateness
+
+Flink's DataStream API pairs a `WindowAssigner` with a trigger and an optional evictor. The built-in assigners exist in event-time and processing-time variants, such as `TumblingEventTimeWindows` and `SlidingEventTimeWindows`, each accepting an offset, and `EventTimeSessionWindows`, which accepts a fixed gap or a dynamic gap extractor. A window is created when its first element arrives and is removed when the watermark passes its end plus the allowed lateness, which defaults to zero. Elements later than that are dropped unless routed to a side output with `sideOutputLateData`. Flink guarantees removal only for time-based windows; a global window with a custom trigger keeps its state until the trigger purges it.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: first element assigned
+    Open --> Open: element within window, state updated
+    Open --> Fired: watermark passes end minus 1 ms
+    Fired --> Fired: late element within allowed lateness, fires again
+    Fired --> Purged: watermark passes end plus allowed lateness
+    Open --> Merged: session overlaps another window
+    Merged --> Open: state combined into the merged window
+    Purged --> [*]
+```
+*Lifecycle of one key's event-time window in Flink's DataStream API with the default event-time trigger. A late element after purge is dropped or sent to the late-data side output.*
+
+The diagram shows why allowed lateness is a windowing parameter and not only a watermark parameter. With the default lateness of zero, the window moves from `Open` to `Fired` and is cleaned up at the same watermark advance, so it emits exactly once. With a lateness of an hour, the window stays in `Fired` for an hour of event-time progress, keeps its state, and fires again for every late element, each time with the updated result; the downstream system receives several results for the same window and must treat later ones as replacements. The `Merged` state applies only to merging assigners. Flink implements it with a per-key structure that maps each merged window to the state namespace of one of its constituents, so merging two windows updates the mapping and merges state into one namespace rather than copying every entry each time a session grows.
+
+Keyed windows run in parallel, one key range per task. `windowAll`, the non-keyed form, runs every window on a single task with parallelism one, which is correct for a global top-k over a small input and a throughput ceiling for anything else. Flink's documentation shows the standard escape: aggregate per key in a keyed window first, then feed the per-key results into a second window of the same size, which is valid because window results carry the window's maximum timestamp and therefore land in the matching downstream window.
+
+### Flink SQL: Window Table-Valued Functions and Slicing
+
+Flink SQL expresses windows as table-valued functions (TVFs) that append `window_start`, `window_end`, and `window_time` columns to every row: `TUMBLE`, `HOP`, `CUMULATE`, and `SESSION`. The older group-window syntax is deprecated in favor of window TVF aggregation, which is where the performance optimizations live, including the shared slices used by `HOP` and `CUMULATE`. A window aggregation in SQL emits only a final result per window, at the window's end, and purges its state afterwards; intermediate and revised results are a trigger concern handled elsewhere. Session TVFs take an optional `PARTITION BY` clause for the session key, and Flink's documentation states that the session window TVF is not supported in batch mode and that session window aggregation does not yet benefit from the performance tuning optimizations.
+
+```sql
+-- Align TIMESTAMP_LTZ windows to local calendar days, DST included
+SET 'table.local-time-zone' = 'Europe/Berlin';
+
+-- Hourly totals refreshed every minute; HOP aggregation shares one-minute slices
+SELECT card_id, window_start, window_end, COUNT(*) AS txn_count
+FROM TABLE(
+  HOP(TABLE payments, DESCRIPTOR(event_time), INTERVAL '1' MINUTE, INTERVAL '1' HOUR))
+GROUP BY card_id, window_start, window_end;
+
+-- Per-user sessions, closed after 30 minutes without activity
+SELECT user_id, window_start, window_end, COUNT(*) AS events
+FROM TABLE(
+  SESSION(TABLE clicks PARTITION BY user_id, DESCRIPTOR(event_time), INTERVAL '30' MINUTES))
+GROUP BY user_id, window_start, window_end;
+```
+
+The `HOP` signature takes the slide before the size, the reverse of most prose descriptions, and swapping the two arguments does not fail: it produces one-minute windows that start once an hour, a sampling query that sees one minute in sixty and reports plausible-looking numbers. The time zone setting affects only time attributes of type `TIMESTAMP_LTZ`; on a `TIMESTAMP` column the windows are the same in every zone, and the daily boundaries are whatever local time the producer wrote.
+
+### Kafka Streams: Three Window Types and Grace
+
+Kafka Streams distinguishes tumbling and hopping windows, both `TimeWindows` aligned to the epoch with start-inclusive, end-exclusive bounds and differing only in `advanceBy`, from `SlidingWindows`, which are defined by record timestamps. With a time difference of 5 seconds and records at 8.0, 9.2, and 12.4 seconds, the library's documentation lists five windows: three that end at each record, from 3.0 to 8.0, 4.2 to 9.2, and 7.4 to 12.4, and two that start just after a record leaves the time difference, from 8.001 to 13.001 and 9.201 to 14.201. Each window has distinct contents, so the number of windows grows with the number of records rather than with `size / slide`, and every window that could hold a distinct result is represented exactly once. Session windows have inclusive bounds and merge as described above; when a record merges sessions, the aggregation removes the merged-away sessions from its store and forwards a deletion for each of them downstream, so a consumer of the resulting table sees the old sessions disappear.
+
+Every window type accepts a grace period: a window stops accepting records once stream time, the maximum timestamp observed by the task, passes the window's end plus grace. Before Kafka 3.0 the default grace was 24 hours, which, combined with suppression of intermediate results until the window closes, delayed every result by a day for users who had never set it. KIP-633 dropped the default and deprecated the old constructors in favor of `ofSizeWithNoGrace` and `ofSizeAndGrace`, with matching methods for sliding and session windows, so the grace period is now always explicit.
+
+### Spark Structured Streaming and Beam
+
+Spark exposes tumbling and sliding windows through the `window` function, with a window duration, an optional slide duration, and a start time that offsets the boundaries from the epoch, and session windows through `session_window`, added in Spark 3.2, whose gap can be a static duration or an expression evaluated per row. Spark keeps one aggregate per key and window in its state store, and a watermark declared on the time column is what lets it finalize windows and drop their state.
+
+Beam separates the window function from everything else more cleanly than any other API. A `WindowFn` assigns windows to elements and, for merging functions such as `Sessions`, merges them; `FixedWindows` and `SlidingWindows` cover the aligned shapes, and `CalendarWindows` covers days, weeks, months, and years in a given time zone. Triggers and accumulation are configured separately on the same windowing strategy. Beam's runners must apply merging at the grouping step, since that is the first point at which all windows of a key are visible together.
+
+| Engine | Tumbling and hopping | Record-defined sliding | Sessions | Calendar alignment | Notable default or limit |
+|---|---|---|---|---|---|
+| Flink DataStream | Event and processing time, with offset | No | Static or dynamic gap, merging | Fixed offset only | Allowed lateness 0; sliding copies elements per window; `windowAll` parallelism 1 |
+| Flink SQL | `TUMBLE`, `HOP`, `CUMULATE` with offset | No | `SESSION` TVF, streaming only | `TIMESTAMP_LTZ` with session time zone | Final result once per window; slicing for `HOP` and `CUMULATE` |
+| Kafka Streams | `TimeWindows`, epoch aligned | `SlidingWindows`, inclusive bounds | Inclusive bounds, merging with deletions downstream | None built in | Grace explicit since 3.0; old default was 24 hours |
+| Spark Structured Streaming | `window` with start time offset | No | `session_window` since 3.2, dynamic gap | Offset only; no month windows | Watermark required to finalize windows |
+| Apache Beam | `FixedWindows`, `SlidingWindows` | No | `Sessions`, merging | `CalendarWindows` with time zone | Triggers configured separately from windows |
+
+:::note[Where completeness and emission are decided]
+This page treats the window as a set of intervals and the state behind each. Which records count as late, how the watermark advances, and how idle inputs hold it back are covered on [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/). Early and late firings, and whether each firing replaces, accumulates, or retracts the previous one, are covered on [Triggers and Accumulation Modes](/distributed-systems/en/data-processing/stream-processing/triggers-accumulation/). Joins bounded by windows or time intervals are covered on [Stream Join Challenges](/distributed-systems/en/case-studies/realtime-analytics/stream-join-challenges/).
+:::
+
+## Failure Modes of Windowed Pipelines
+
+Windowing failures rarely raise errors. They appear as state that grows without a visible cause, results that disagree with a batch recount, or output that arrives in bursts the sink cannot absorb.
+
+### Session Merges After Results Were Emitted
+
+Trigger: a session window has already emitted a result, through the default trigger with a non-zero allowed lateness or through early firings, and a late or out-of-order record bridges it with a neighboring session. Symptoms: session counts downstream that exceed a batch recount, sessions that overlap in time for the same key, and per-user totals that are too high by roughly the size of the merged sessions.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Records for user u
+    participant W as Session window op, gap 30 min
+    participant S as Sink keyed by user and window start
+    R->>W: Records at 10:00 and 10:10
+    R->>W: Records at 10:50 and 11:05
+    Note over W: Watermark passes 10:40
+    W->>S: Session 10:00 to 10:40, count 2
+    Note over W: Watermark passes 11:35
+    W->>S: Session 10:50 to 11:35, count 2
+    rect rgb(70, 40, 40)
+    R->>W: Late record at 10:35, within allowed lateness
+    Note over W: Proto-window 10:35 to 11:05 overlaps both sessions
+    W->>S: Merged session 10:00 to 11:35, count 5
+    end
+    Note over S: Row 10:00 overwritten with 5, row 10:50 still holds 2
+```
+*A late record merges two sessions that have both fired. The sink upserts by session start, so the merged result replaces one old row and leaves the other. Times are illustrative.*
+
+Steps 3 and 5 emit two correct results for what the engine believes, at that moment, are two complete sessions. Step 6 is a legitimate late record, accepted because it is within allowed lateness, and its proto-window overlaps both sessions, so step 7 emits one merged session of five records. The sink, keyed by user and session start, overwrites the 10:00 row with the merged result and leaves the 10:50 row in place, because nothing told it that row no longer exists. The user's total is now 7 instead of 5. A sink that appends instead of upserting reports 9. The danger aside below states why no keying of the sink fixes this on its own.
+
+Detection: count late firings of merged windows (a custom metric in the window function, since the engines do not report merges as a separate metric); recount sessions in batch from the raw log for a sample of keys and compare; look for overlapping sessions of one key in the sink. Mitigation: either emit sessions only once, after the allowed lateness has passed, accepting the latency, or emit through a mechanism that retracts the windows a merge replaces, as Kafka Streams does by forwarding deletions for merged-away sessions and as retracting accumulation modes do. Recovery: recompute the affected sessions from the log for the period and replace them in the sink, keyed by a stable session identity defined in the sink rather than by the window start.
+
+:::danger[A session's identity changes when it merges]
+A session window has no stable key: its start moves earlier when an earlier record extends it, and two sessions become one when a record bridges them. A sink keyed by session start, or by start and end, cannot recognize the merged session as a replacement for the ones it subsumes, and silently keeps stale rows. Any pipeline that emits a session more than once must also emit the removal of the sessions a merge replaced, or it double-counts without any error being raised.
+:::
+
+### Sliding-Window State and Write Amplification
+
+Trigger: a sliding window with a small slide relative to its size, implemented with per-window accumulators or, worse, with a full-buffer window function or an evictor. Symptoms: state backend write throughput far above the input rate, checkpoint size and duration growing with the slide ratio rather than with the key count, back-pressure from the window operator while the sink is idle, and in the full-buffer case, memory or disk exhaustion. Detection: Flink's `lastCheckpointSize` and `lastCheckpointDuration`, the RocksDB metrics for bytes written and compaction pending, and the ratio of state writes to input records, which equals `size / slide` for per-window accumulators. Mitigation: switch to an incremental aggregate, move the aggregation to a SQL window TVF that uses slices, coarsen the slide to the freshness the consumer actually needs, or rewrite as tumbling windows of the slide length combined downstream. Recovery: a running job cannot change its window implementation in place; deploy the new version from a savepoint only if the state is compatible, or start it from the log with enough history to fill one window.
+
+### Sessions That Never Close
+
+Trigger: a key produces records more often than the gap without ever stopping: a bot, a monitoring probe, a device that sends a heartbeat every minute against a 30-minute gap, a shared account. Symptoms: one session per such key whose length equals the job's uptime, results for those keys that never appear, and, with full-buffer functions, per-key state that grows linearly; a heartbeat every 10 seconds for 30 days is 259,200 buffered records for one key (illustrative). Because all other keys behave normally, aggregate metrics look healthy. Detection: the age of the oldest open session per operator, or the distribution of session lengths emitted, which has no upper tail for these keys because they never emit; a per-key state size estimate where the state backend offers one. Mitigation: filter heartbeat and probe events before windowing, cap session duration with a custom trigger or a process function that closes and restarts a session at a maximum length, and use a dynamic gap that shortens for event types known to be continuous. Recovery: a session capped retroactively emits one long result when the cap is introduced; downstream consumers should be told that results before and after the change have different definitions.
+
+### Day Boundaries in the Wrong Time Zone
+
+Trigger: daily or hourly windows aligned to the epoch for a business that reports in local time, a fixed offset applied to a zone with DST, or a `TIMESTAMP` time attribute whose values are UTC while the session time zone is local. Symptoms: daily totals that differ from the finance system by the traffic of a few hours near midnight; a shift that appears or disappears on the DST transition dates; on the transition day itself, a day of 23 or 25 hours treated as 24. Detection: reconcile daily window results against a batch query grouped by local date, and check specifically the days after each DST transition. Mitigation: compute windows on an instant type with zone-aware boundaries (`TIMESTAMP_LTZ` with `table.local-time-zone` in Flink SQL, `CalendarWindows` with a zone in Beam), or window in UTC hours and roll the hours up to local days downstream, where the calendar is explicit. Recovery: recompute the affected days from the log or the warehouse; windows already emitted cannot be realigned.
+
+### Output Bursts at Aligned Boundaries
+
+Trigger: a large number of keys with tumbling or sliding windows of the same boundaries. Symptoms: a sawtooth in sink write rate and operator busy time with a period equal to the slide, back-pressure for part of each period, checkpoint durations that vary with where the barrier lands relative to the boundary, and downstream services that throttle or time out every period. Detection: sink write rate and the window operator's busy and back-pressured time at per-second resolution rather than per-minute averages, which hide the sawtooth. Mitigation: size the sink for the burst, buffer output behind a rate limiter with an explicit latency budget, pre-aggregate to fewer keys where the consumer allows it, or stagger boundaries per key with a custom assigner where cross-key comparability is not needed. Back-pressure propagation itself is described in [Backpressure](/distributed-systems/en/resilience/flow-control/backpressure/).
+
+### Global Windows on One Task
+
+Trigger: `windowAll` or an equivalent non-keyed window over a high-volume stream, or a keyed window whose key has few distinct values, so that one key carries most records. Symptoms: one subtask at full utilization, back-pressure propagating to the sources, and throughput that does not change when parallelism is raised. Detection: per-subtask busy time and records-in rate, which show one subtask far above the rest. Mitigation: aggregate per key or per random salt in a parallel window first, then combine the partial results in a second, small window of the same size; for skewed keys, the techniques in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/) apply unchanged.
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Session merge after emission | Session totals above batch recount; overlapping sessions | Late firings of merged windows; sampled recount | Emit once after lateness, or retract merged-away sessions |
+| Sliding-window amplification | State writes far above input rate; slow checkpoints | State writes per record equal to `size / slide`; checkpoint size | Incremental aggregates, slicing, coarser slide |
+| Never-closing sessions | Missing results for some keys; growing per-key state | Age of oldest open session | Filter heartbeats, cap session duration, dynamic gap |
+| Wrong day boundaries | Daily totals off near midnight, shifts at DST | Reconciliation by local date | Zone-aware windows or UTC hours rolled up downstream |
+| Aligned output bursts | Periodic sink overload | Per-second sink rate sawtooth | Size for peak, rate-limited buffer, staggered boundaries |
+| Non-keyed or skewed window | One busy subtask; parallelism has no effect | Per-subtask busy time | Two-stage aggregation with keys or salts |
+
+## Choosing a Window Shape
+
+Use tumbling windows when the consumer needs one answer per non-overlapping period: billing periods, daily and hourly reports, per-interval metrics stored in a time-series database, inputs to a downstream job that sums them further. Align them to the consumer's calendar, in its time zone, at the point where the windows are computed, and prefer computing in UTC hours with a downstream roll-up when several zones consume the same data.
+
+Use sliding windows when the question is "the last N minutes" and the answer must refresh more often than every N minutes: rate limits, fraud and anomaly features, moving averages on dashboards. Choose the slide from the freshness the consumer acts on, not from the freshness it would like, because the slide ratio multiplies the cost. Implement them with incremental aggregates and shared slices, and check the records-per-key-per-slide ratio before assuming the per-window implementation is acceptable.
+
+Use session windows when the unit of analysis is a burst of activity separated by idleness and the gap is a real property of the behavior, measured from data rather than guessed. Pair them with a policy for emission that accounts for merges: emit once after the lateness bound, or emit with retractions to consumers that apply them. Cap their duration when keys exist that never go idle.
+
+Do not use processing-time windows for any result stored as a fact. Do not use count windows for business results, because they depend on arrival order. Do not use sliding windows with a slide much smaller than the window and a full-buffer window function; the state is the window size times the slide ratio times the input rate. Do not use a fixed offset for a zone with daylight saving time. Do not use session windows when consumers cannot handle a result being replaced by a different window with a different start, and do not use `windowAll` for anything whose input does not fit on one task. Where none of the shapes fits, because the period is defined by a business event such as an order's lifecycle rather than by time or idleness, a keyed process function with explicit state and timers is a better tool than a window bent into shape; Flink's implementation of both, and their state at scale, is covered on [Apache Flink: Depth of Stateful Stream Processing](/distributed-systems/en/data-processing/stream-processing/apache-flink/).
+
+## Further Reading
+
+- Tyler Akidau, Robert Bradshaw, Craig Chambers, Slava Chernyak, Rafael J. Fernández-Moctezuma, Reuven Lax, Sam McVeety, Daniel Mills, Frances Perry, Eric Schmidt, and Sam Whittle, *The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost in Massive-Scale, Unbounded, Out-of-Order Data Processing*, VLDB, 2015.
+- Tyler Akidau, Slava Chernyak, and Reuven Lax, *Streaming Systems*, O'Reilly Media, 2018.
+- Jin Li, David Maier, Kristin Tufte, Vassilis Papadimos, and Peter A. Tucker, *No Pane, No Gain: Efficient Evaluation of Sliding-Window Aggregates over Data Streams*, SIGMOD Record, 2005.
+- Jonas Traub, Philipp M. Grulich, Alejandro Rodríguez Cuéllar, Sebastian Breß, Asterios Katsifodimos, Tilmann Rabl, and Volker Markl, *Efficient Window Aggregation with General Stream Slicing*, EDBT, 2019.
+- Apache Flink, *Windows* (DataStream API) and *Windowing TVF* (SQL), Flink documentation.
+- Apache Kafka, *KIP-633: Deprecate 24-hour Default Grace Period for Windowed Operations in Streams*, Kafka Improvement Proposals.
