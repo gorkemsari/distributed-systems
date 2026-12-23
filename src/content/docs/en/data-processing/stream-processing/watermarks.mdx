@@ -1,5 +1,334 @@
 ---
 title: "Watermarks: The Art of Managing Late Data"
-sidebar:
-  order: 4
+description: How watermarks estimate event-time completeness, how they are generated per partition and merged by minimum, and what idle inputs and late records cost.
+lastUpdated: 2026-12-23
 ---
+
+A watermark is a timestamp carried through a streaming dataflow alongside the records, asserting that no more records with an event time at or below it are expected at that point in the pipeline. A watermark of 12:05:00 arriving at a window operator says, in effect, "event time has reached 12:05:00 here". The operator then treats every window ending at or before 12:05:00 as complete: it fires event-time timers, emits results, and frees state. A record that arrives afterwards carrying an event time of 12:04:30 is late, and the operator applies whatever late-data policy the job declared: drop it, divert it, or revise an earlier result.
+
+The mechanism exists because event time has no clock. An operator reads event time from a field of each record, as explained in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/), so nothing advances on its own: without an external signal an operator cannot tell whether the 12:00-12:01 window is finished or whether a record for it is still sitting in a phone's offline buffer. Without watermarks an event-time job has two bad options. It can wait forever, which on an [unbounded input](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/) means never emitting and never freeing state. Or it can close windows by the local wall clock, which silently turns it back into a processing-time job whose answers depend on consumer lag and replay speed.
+
+The core trade-off is completeness against latency, with state as the price of the latency. A watermark that trails the newest event time by a wide margin waits for stragglers, so fewer records arrive late, but every result is delayed by that margin and every open window is held in state for it. A watermark that hugs the newest event time produces fast results and small state, and pushes more records past the point where they count. Only a source that knows its own ordering can emit a perfect watermark that is never wrong; everything else emits a heuristic one, which is an estimate, and the late records it produces are not an anomaly but the expected error of that estimate. This page owns how the estimate is formed, how it moves through the dataflow, what stops it, and what happens to the records it gets wrong. How records map to windows is covered in [Windowing](/distributed-systems/en/data-processing/stream-processing/windowing/), and when and how often a window emits, including early and late firings, in [Triggers and Accumulation Modes](/distributed-systems/en/data-processing/stream-processing/triggers-accumulation/).
+
+## The Watermark Contract: A Monotonic Lower Bound on Future Event Time
+
+Precisely, a watermark `W` observed at an input of an operator is a claim about the future of that input: every record that will arrive there later has an event time greater than `W`. Two properties follow and both are load-bearing. First, the watermark is monotonic: it never moves backwards at a given point, because retracting "no more records at or below 12:05" after timers have fired would make the firings meaningless. Engines enforce this by discarding any generated value lower than the last one emitted. Second, the watermark is a statement about records, not about time passing: it advances only when something upstream learns that older records can no longer appear, so a pipeline that receives no data receives no progress either.
+
+The contract defines lateness. A record is late at an operator if its event time is at or below that operator's current watermark when it arrives; it is not late because it is old in wall-clock terms. A record stamped three hours ago that arrives while the watermark is four hours behind is on time, and a record stamped one second ago can be late if the watermark has already passed it. Lateness is relative to the estimate, which is why the same input can produce different late sets under different watermark strategies and different replay speeds.
+
+### Perfect and Heuristic Watermarks
+
+A perfect watermark never makes a record late. It is possible when the source knows the event-time order of its own data: a log partition whose producer stamps records with a strictly increasing clock and appends them in that order, a file set named by hour and read in name order, a database change stream whose commit timestamps increase along the log. In those cases the source can assert "everything below the timestamp I am reading now has been read" and be right. Bounded input is the extreme case: at the end of input the source emits a watermark at the maximum representable timestamp, which closes every window with complete data, as described in [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/).
+
+A heuristic watermark is everything else, and it is what nearly every production stream uses. Mobile clients buffer events offline and upload them hours later; producers retry after timeouts; partitions of one topic are written by many producers with unsynchronized clocks; upstream systems batch and flush. The source sees records out of event-time order and cannot know what is still in flight elsewhere, so it estimates: it assumes that disorder is bounded by some amount and asserts completeness up to the newest event time minus that amount. The estimate can be wrong in two directions. Too slow and results are late and state is large; too fast and records the business cares about are classified as late.
+
+The distinction is not academic, because it decides what a downstream consumer may assume. With a perfect watermark, a result emitted when the watermark passes the end of its window is final. With a heuristic one, the same result is final only with respect to the estimate; whether it is final with respect to the data depends on the late-data policy, and a consumer that treats it as authoritative (writing it into a ledger, triggering a payout) must know which policy is in force.
+
+### What Advances When the Watermark Advances
+
+Everything event-time-driven in an engine is a timer, and every event-time timer is a promise to run a callback once the operator's watermark reaches a given timestamp. A tumbling window ending at 12:01:00 registers a timer at the window's last instant, which in Flink is the end minus one millisecond because windows are half-open intervals in milliseconds. A session window registers one at its current end and moves it as the session grows. An interval join registers timers to expire buffered rows that can no longer find a partner. A state time-to-live keyed on event time registers one to delete the entry. When a watermark arrives, the operator fires every timer at or below it, in timestamp order, then forwards the watermark downstream. A watermark that stops advancing therefore stops all of these at once: no window output, no join expiry, no state cleanup.
+
+The correctness argument for event-time results rests on this mechanism. If the watermark contract holds, then when the timer for window `w` fires, every record with an event time inside `w` has already arrived and been added to its state, because any record arriving later would have an event time above the watermark and therefore above the end of `w`. The result is thus a function of the set of records in `w` alone, which is the determinism property that [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/) establishes. When the contract is violated, the argument fails at exactly the violating records: they arrive after the firing, the result no longer contains them, and which records were excluded depends on how far the watermark had advanced at the moment each arrived. A heuristic watermark therefore buys determinism for the records inside its bound and leaves the rest to the late-data policy.
+
+## Generating Watermarks at the Source
+
+The common heuristic is bounded out-of-orderness: track the maximum event time seen so far, and emit a watermark that trails it by a fixed bound `B`. In Flink's built-in generator the value is the maximum timestamp minus `B` minus one millisecond, so that a record with a timestamp exactly `B` behind the maximum is still on time. The assumption encoded is that no record arrives more than `B` behind the newest record already seen. It is a statement about disorder within the stream, not about delay from the real world: if every record is exactly one hour delayed but arrives in order, a bound of zero is correct, and the watermark simply trails wall-clock time by an hour.
+
+Two emission styles exist. A periodic generator observes every record but emits on a timer; Flink calls it at `pipeline.auto-watermark-interval`, 200 milliseconds by default, and forwards the new value only if it is higher than the last. A punctuated generator emits in response to particular records, such as a marker an upstream system writes when it closes a batch, or a record whose header carries a completeness assertion. Punctuated emission is precise when such markers exist, but emitting on every record floods the dataflow with watermark messages that each operator must process and forward, which Flink's documentation warns degrades performance. Periodic emission is the default for good reason: the 200-millisecond granularity costs almost nothing in result latency compared with a bound measured in seconds or minutes.
+
+### Per-Partition Generation and Why the Minimum Is Correct
+
+Where the watermark is generated matters as much as how. A Kafka topic with 32 partitions, consumed by 8 source tasks, interleaves 4 partitions in each task. Each partition is usually close to ordered, because records are appended in roughly the order producers send them, but the partitions are not aligned with one another: one may be caught up while another is ten minutes behind after a consumer restart. A generator placed after the partitions are merged sees a stream whose disorder is the lag difference between partitions, not the disorder within any of them, so it either needs a bound as large as the worst lag difference or it marks the lagging partition's records late.
+
+```mermaid
+flowchart LR
+    P0["Partition 0, max ts 12:10:05"] --> G0["Generator: wm 12:10:00"]
+    P1["Partition 1, max ts 12:10:03"] --> G1["Generator: wm 12:09:58"]
+    P2["Partition 2, max ts 12:02:40"] --> G2["Generator: wm 12:02:35"]
+    P3["Partition 3, idle since 11:00"] --> G3["Generator: idle"]
+    G0 & G1 & G2 & G3 --> M["Source task output wm = min over active = 12:02:35"]
+    M --> K["keyBy shuffle"]
+    K --> W1["Window task 1: min over all upstream tasks"]
+    K --> W2["Window task 2: min over all upstream tasks"]
+```
+*Per-partition watermark generation inside one source task with a 5-second bound. Timestamps are illustrative.*
+
+Flink's Kafka source and other sources built on its split-based source interface generate a watermark for each partition (split) independently and emit the minimum across them, which is the same rule the runtime applies when streams from several upstream tasks meet at a shuffle. In the diagram, partition 2 is eight minutes behind and holds the task's output watermark at 12:02:35; the records of partitions 0 and 1 stay on time, and the windows they feed remain open until partition 2 catches up. Partition 3 has produced nothing for an hour and is excluded only because it has been declared idle, a mechanism described below; without that declaration its last watermark of roughly 11:00 would be the minimum, and the whole job would stall at 11:00.
+
+The minimum is correct by a short argument. Suppose each partition satisfies the bounded-disorder assumption on its own, so every future record of partition `i` has an event time above that partition's watermark `W_i`. Every future record of the merged stream comes from some partition `i`, so its event time is above `W_i`, which is at least `min W_i`. The minimum is therefore a valid watermark for the merge. It is also the largest value that is valid in general, because any higher value would exceed some `W_i`, and that partition is permitted to produce a record just above its own watermark. The same argument applies at every operator with several inputs, which is why the minimum rule appears everywhere in the dataflow and why the slowest input always sets the pace.
+
+### Worked Example: Choosing the Bound From the Delay Distribution
+
+Assume a payments stream of 50,000 records per second, about 4.32 billion records per day, aggregated into one-minute tumbling windows over 200,000 active merchant keys. Measuring how far each record arrives behind the newest event time already seen in its partition gives, for this illustrative workload, the following distribution: 97% of records are within 10 seconds, 99.4% within 60 seconds, and 99.95% within 5 minutes, with a thin tail of records hours late from devices that reconnect. The disorder must be measured as lateness relative to the partition's running maximum, not as producer-to-broker delay, because that is the quantity the bound is compared against.
+
+```mermaid
+xychart-beta
+    title "Share of records late vs. out-of-orderness bound (illustrative)"
+    x-axis ["B = 10 s", "B = 60 s", "B = 5 min"]
+    y-axis "Late records (%)" 0 --> 3.5
+    bar [3.0, 0.6, 0.05]
+```
+*Late fraction for the illustrative payments distribution at three bounds. Each wider bound cuts the late share several-fold and multiplies result latency by about five.*
+
+With `B = 10` seconds, 3% of records arrive after the watermark has passed them, which is about 129.6 million records per day. With `B = 60` seconds it is 0.6%, about 25.9 million per day, and with `B = 5` minutes 0.05%, about 2.16 million per day. Result latency moves the other way. The window for 12:00-12:01 fires once the watermark reaches 12:00:59.999, which requires a record stamped 12:01:00 plus `B` to have been seen; if the freshest records reach the source about a second after they happen and the watermark is emitted every 200 milliseconds, the first result appears roughly 11 seconds, 61 seconds, or 5 minutes and 1 second after the window ends.
+
+State grows with the bound in two ways. With incremental aggregation, each key keeps one accumulator per open window, and windows stay open for `B` after they end: with `B` up to 60 seconds at most two one-minute windows per key are open at once, and with `B = 5` minutes up to six. At an assumed 100 bytes per accumulator including key and overhead, that is about 40 MB and 120 MB of state across the job, a cost that rarely decides anything. The decisive case is a window function that buffers raw records instead of an accumulator, for example to compute an exact median: the extra buffer is the arrival rate times `B` times the record size, so at an assumed 200 bytes per record a 5-minute bound holds 50,000 times 300 times 200 bytes, about 3 GB more than a zero bound, across all tasks and in every checkpoint.
+
+The bound is not the only lever. A 10-second bound combined with five minutes of allowed lateness, the windowing parameter that keeps window state after the first firing and re-fires on late arrivals as described in [Windowing](/distributed-systems/en/data-processing/stream-processing/windowing/), produces the first result after about 11 seconds, keeps the same six windows per key as the 5-minute bound, and drops the same 0.05%. The price moves to the output: the records between 10 seconds and 5 minutes late, 2.95% or about 127 million per day, each cause a revised result if every late arrival triggers a re-firing, about 1,475 updates per second that the sink must apply idempotently. A watermark bound is the cheapest way to buy completeness when consumers cannot handle revisions; allowed lateness is the cheaper way to buy latency when they can.
+
+## Propagating Watermarks Through the Dataflow
+
+Watermarks travel in-band, as special elements interleaved with records on every channel between tasks. Because a channel delivers its elements in order, a watermark arriving on a channel means that every record sent on that channel before it has already arrived. An operator keeps the latest watermark received on each input channel, and its own input watermark is the minimum across them, by the argument above. When that minimum advances, the operator fires due timers, emits their results, and only then forwards the new watermark on all its output channels, so that results computed at a watermark always precede that watermark downstream.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Upstream task A
+    participant B as Upstream task B
+    participant O as Window operator
+    participant D as Downstream sink
+    A->>O: Records with ts 12:00:20 to 12:00:58
+    A->>O: Watermark 12:01:05
+    Note over O: Input wm = min(12:01:05, B none yet) = no progress
+    B->>O: Records with ts 12:00:31 to 12:00:57
+    B->>O: Watermark 12:00:50
+    Note over O: Input wm = min(12:01:05, 12:00:50) = 12:00:50
+    B->>O: Watermark 12:01:02
+    Note over O: Input wm = 12:01:02, timer for window end 12:01:00 is due
+    O->>D: Result for window 12:00-12:01, ts 12:00:59.999
+    O->>D: Watermark 12:01:02
+    A->>O: Record with ts 12:00:59
+    Note over O: Late: 12:00:59 is at or below 12:01:02, apply late-data policy
+```
+*One window operator with two input channels. The window fires only when the slower input passes its end.*
+
+Steps 2 and 5 show the minimum rule at work: task A has already passed the window end, but the operator does not fire until task B also passes it in step 7. Step 8 emits the result before the watermark in step 9, which is why a result carrying timestamp 12:00:59.999 is not late at the next operator even though the watermark that triggered it is 12:01:02: the record arrives first. Step 10 is the late record. It came from task A, whose own watermark of 12:01:05 had already promised that nothing at or below 12:01:05 would follow; the generator that produced that watermark was wrong about this record, and the operator, which cannot tell a wrong estimate from a slow one, applies the late-data policy.
+
+The rule can be written compactly; the interesting lines are the per-channel maximum, which makes each channel's watermark monotonic even if a generator misbehaves, and the order of the last two steps.
+
+```text
+on record r arriving on channel c:
+    if r.ts <= currentWatermark: apply late-data policy (drop, side output, re-fire)
+    else: add r to state; register event-time timer(s) for its window(s)
+
+on watermark w arriving on channel c:
+    channelWm[c] = max(channelWm[c], w)              # monotonic per channel
+    candidate = min(channelWm[x] for x in activeChannels)   # idle channels excluded
+    if candidate > currentWatermark:
+        currentWatermark = candidate
+        fire all event-time timers with time <= candidate, emitting results
+        emit Watermark(min(candidate, outputHold)) on all output channels
+```
+
+### Output Holds: Why an Operator May Forward Less Than It Received
+
+The `outputHold` in the last line is the part most often overlooked. An operator that has buffered data it will emit later, with a timestamp below its input watermark, must not forward the full input watermark, or its own future output would be late downstream. Apache Beam makes this explicit: a stateful operator or a timer can place a watermark hold at the timestamp of the output it intends to produce, and the operator's output watermark is the minimum of its input watermark and all active holds. Beam's model distinguishes an input watermark, the minimum over upstream outputs, from an output watermark, the minimum of the input watermark and the operator's holds; the difference between them is the work the operator still owes.
+
+Flink avoids most holds by construction. A window result is emitted while the triggering watermark is being processed and carries the window's maximum timestamp, which is below that watermark, so cascaded windows (a minute-level window feeding an hour-level one) work without holds because results always arrive before the watermark that produced them. A user-written process function that buffers elements and emits them later with their original timestamps, however, can produce output that is late for every downstream event-time operator. Flink does not hold the watermark for such a function automatically, so it must either emit with a timestamp at or above the current watermark or be followed by a regenerated watermark.
+
+Google's MillWheel, the system Dataflow descends from, computed watermarks differently: a central authority tracked, for every computation, the timestamp of the oldest work still pending, including buffered and in-flight records, and published the minimum over a computation and its upstreams as that computation's low watermark. The in-band design used by Flink trades that global view for no central component and lower latency, and the 2021 comparison by Begoli and colleagues examines both designs as implementations of the same completeness semantics that differ in how they compute and propagate progress.
+
+### Idle Inputs: The Minimum's Weakness
+
+The minimum rule has a pathological case: an input that produces nothing produces no watermarks, and its last watermark stays the minimum forever. A partition with no traffic overnight, a source split for a region that has gone quiet, a topic that receives events only during business hours, or simply more source tasks than partitions (a task with no partition assigned never emits), each freeze the watermark of every downstream operator. Nothing is wrong with the data; the pipeline is waiting for a promise from an input that has nothing to promise about.
+
+The remedy is to declare an input idle when it has produced nothing for a configured amount of processing time, and exclude idle inputs from the minimum. In Flink this is `withIdleness` on a `WatermarkStrategy`, or `table.exec.source.idle-timeout` and the per-table `scan.watermark.idle-timeout` in SQL; the idle status propagates downstream, so an operator whose inputs are all idle is itself idle. When the input produces a record again it becomes active and rejoins the minimum. Idleness is the one place where a wall clock enters event-time processing, and it carries a cost: while an input is idle the watermark advances without it, so the first records it produces after waking can be late if their event times are behind the watermark the other inputs established. Idleness exchanges stalled output for possible late data from the input that woke up.
+
+### Skewed Inputs and Watermark Alignment
+
+The opposite problem is an input that is too fast. When one source reads far ahead in event time, for example a topic being caught up after an outage while another is live, the minimum holds every downstream operator back to the slow input, and the fast input's records pile up in open windows and join buffers that cannot fire. The job is correct but its state grows with the event-time distance between inputs, and a large enough distance exhausts memory or makes checkpoints too slow to complete.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active
+    Active --> Idle: no records for idle-timeout (processing time)
+    Idle --> Active: record arrives, rejoins the minimum
+    Active --> Paused: own wm exceeds group min plus max-drift
+    Paused --> Active: group min catches up
+    Active --> Finished: bounded split fully read
+    Finished --> [*]
+    note right of Idle
+        Excluded from the minimum;
+        late records possible on wake-up
+    end note
+    note right of Paused
+        Not read, so fast data stops
+        accumulating in downstream state
+    end note
+```
+*Watermark-related states of one source split in Flink, with idleness and alignment enabled.*
+
+Watermark alignment, available in Flink for split-based sources since 1.15 and at the level of individual splits since 1.17, bounds that distance. Sources in an alignment group report their watermarks to a coordinator, which periodically publishes the group's minimum; a split whose watermark is more than `max-drift` ahead of that minimum is paused, meaning its reader stops fetching, until the rest of the group catches up. The diagram shows the two exits from `Active` side by side because they are opposite corrections: idleness removes an input from the minimum because it is too slow to matter, alignment stops an input because it is too fast to afford. Pausing turns unbounded state growth into source backpressure, which is the right exchange when the alternative is a failed checkpoint, but it also means a job with alignment enabled reads no faster than its slowest aligned split, and an alignment group combined with an idle split that never declares idleness stops every split in the group.
+
+:::caution[Idleness and alignment interact through the minimum]
+Alignment pauses splits that are ahead of the group minimum, and the minimum is computed over active splits only. A split that is idle but not declared idle, because no idle timeout is configured or because it is longer than the gap, holds the minimum still and therefore pauses every other split in the group: the job reads nothing and emits nothing, with no error. Whenever alignment is enabled, configure an idle timeout that is shorter than the longest expected gap in any aligned source, and alert when source throughput drops to zero while the topic has a non-zero backlog.
+:::
+
+## Late Data: What Happens After the Watermark Has Passed
+
+A heuristic watermark makes late records inevitable, so every event-time job has a late-data policy whether it declares one or not, and the default in most engines is to drop. The choices differ in where the late record goes and who pays for it.
+
+Dropping is the default in Flink's window operator and in Spark's append mode: the record is counted, for example in Flink's `numLateRecordsDropped` operator metric, and discarded. The result stays final and the sink sees each window once, at the cost of systematically undercounting by the late fraction. That undercount is invisible in the output, so a job that drops must at least export and alert on the counter. Routing late records to a side output, which Flink supports with `sideOutputLateData`, keeps them without disturbing the main result: a separate sink can store them, a batch job can reconcile them into the authoritative table later, and the late rate becomes a measured quantity instead of a guess.
+
+Allowed lateness keeps window state beyond the first firing and re-fires on each late arrival, as described in [Windowing](/distributed-systems/en/data-processing/stream-processing/windowing/). It converts lateness into revisions, which requires a sink that can overwrite or a consumer that understands updates; whether each revision replaces, accumulates, or retracts the previous result is the subject of [Triggers and Accumulation Modes](/distributed-systems/en/data-processing/stream-processing/triggers-accumulation/). Kafka Streams expresses the same idea as a grace period per window, and Spark Structured Streaming with update mode as a watermark delay after which state is dropped. Widening the watermark bound is the remaining option, and it is the only one that keeps both a single emission and a small late fraction, paid for entirely in latency.
+
+| Policy | Result latency | State held | Output shape | Late records end up | When to prefer |
+|---|---|---|---|---|---|
+| Wider watermark bound | Window end plus bound | Open windows for the bound | One final result per window | Dropped beyond the bound | Consumers cannot accept revisions; latency budget is generous |
+| Drop beyond a tight bound | Window end plus small bound | Small | One result per window | Discarded, counted only | Approximate metrics where an undercount is acceptable and measured |
+| Side output | Window end plus small bound | Small | One result plus a late stream | Stored separately for reconciliation | Authoritative totals produced later by batch; real-time view may lag the truth |
+| Allowed lateness or grace | Window end plus small bound | Windows kept for the lateness | First result plus revisions | Merged into revised results | Idempotent upsert sinks; dashboards that tolerate changing numbers |
+| Processing-time windows | Window end | Minimal | One result per window | Never late; assigned to arrival window | Operational metrics about the pipeline itself, not about the world |
+
+The table's last row is not a watermark policy at all but the alternative to watermarks, and it belongs in the comparison because it is what jobs silently become when watermarks are misconfigured. A job whose sources assign timestamps from a wall clock, or whose watermark is regenerated from arrival time, has processing-time semantics under an event-time API.
+
+:::tip[Measure lateness at the bound, not delay end to end]
+The quantity that decides how many records a bound makes late is how far each record arrives behind the newest timestamp already seen in its own partition. End-to-end delay from device to sink is a different distribution and often a misleading one: a stream where every record is an hour delayed but in order needs no bound at all. Log both the event time and the partition's running maximum at the source, export the difference as a histogram, and choose the bound from its high percentiles; then compare the late-record counter against the percentile you chose.
+:::
+
+## How Engines Track Event-Time Progress
+
+The contract is shared, but engines differ in where progress is computed, whether it is per partition or global, and what happens when inputs diverge. These differences decide which failure modes a pipeline is exposed to.
+
+### Flink: In-Band, Per Split, Minimum Everywhere
+
+Flink is the closest to the model above: watermarks are generated in the source per split, merged by minimum at every multi-input operator and shuffle, carried in-band, and exposed per task as the `currentInputWatermark` and `currentOutputWatermark` metrics, with `currentInput1Watermark` and `currentInput2Watermark` for two-input operators. Wall-clock time minus `currentOutputWatermark` of a source is the event-time lag, the most useful single number for alerting on a stalled pipeline. A strategy assigned with `assignTimestampsAndWatermarks` after a source discards the source's per-split watermarks and generates new ones from the merged stream, losing the per-partition protection, so Flink recommends generating watermarks at the source. Idleness and alignment are configured on the strategy in the DataStream API and, since Flink 1.18, as table options in SQL; in SQL they take effect only on connectors that support watermark push-down, such as Kafka, and are otherwise ignored without error.
+
+```sql
+CREATE TABLE payments (
+  merchant_id STRING,
+  amount      DECIMAL(12, 2),
+  paid_at     TIMESTAMP_LTZ(3),
+  -- bounded out-of-orderness of 10 s; makes paid_at the event-time attribute
+  WATERMARK FOR paid_at AS paid_at - INTERVAL '10' SECOND
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'payments',
+  'format' = 'json',
+  -- watermark options (Flink 1.18+), ignored by connectors without push-down
+  'scan.watermark.idle-timeout' = '1min',
+  'scan.watermark.alignment.group' = 'payments-and-refunds',
+  'scan.watermark.alignment.max-drift' = '5min'
+);
+-- job-wide fallback idle timeout for sources without a per-table setting
+SET 'table.exec.source.idle-timeout' = '1min';
+```
+
+The table option overrides the job-wide setting for that source. The alignment group name is shared with the refunds table, so the two topics are read within five minutes of each other in event time, which keeps the join between them from buffering hours of one side during a catch-up. In the DataStream API the corresponding calls are `forBoundedOutOfOrderness`, `withIdleness`, and `withWatermarkAlignment` with a group name, a maximum drift, and an update interval; in SQL the update interval is `scan.watermark.alignment.update-interval`, one second by default.
+
+### Spark Structured Streaming: One Global Watermark per Micro-Batch
+
+Spark computes progress between micro-batches rather than in-band. Declaring `withWatermark` on an event-time column with a delay makes the engine track the maximum event time seen in each micro-batch; at the end of the batch the watermark becomes that maximum minus the delay, and the new value is used in the next batch to drop late records and evict state. The guarantee Spark documents is one-sided: records within the delay of the maximum are never dropped, while records beyond it may or may not be aggregated, because the watermark applied to a batch is the one computed before it.
+
+The decisive difference from Flink is that the maximum is taken over the whole input, not per partition. If one Kafka partition is ten minutes behind the others, Flink's per-partition minimum holds the watermark back and keeps the lagging records on time; Spark's global maximum moves with the fastest partition, so with a five-minute delay the lagging partition's records become late. Skew between partitions turns into data loss rather than into held-back progress, and the delay must therefore cover partition lag as well as genuine disorder. When a query has several inputs with their own watermarks, `spark.sql.streaming.multipleWatermarkPolicy`, added in Spark 2.4, chooses between `min`, the default and the safe choice, and `max`, which advances with the fastest input and drops the slower inputs' late records. Until Spark 3.4, a query chaining several stateful operators applied the same watermark to filter late input at every operator, so rows legitimately emitted by one operator could be dropped as late by the next; since 3.4, with `spark.sql.streaming.statefulOperator.allowMultiple` enabled by default, late filtering uses the previous batch's watermark while eviction uses the current one, which fixes the common chained cases.
+
+### Kafka Streams: Stream Time and Grace Instead of Watermarks
+
+Kafka Streams has no watermarks. Each task tracks stream time, the maximum record timestamp it has observed, and a window closes when stream time passes its end plus the window's grace period. Stream time is the bounded out-of-orderness heuristic with the bound expressed per window as grace, computed per task over the task's input partitions without a per-partition minimum. Kafka Streams reduces cross-partition disorder differently: when a task has several input partitions, it picks the next record from the partition with the lowest head timestamp, and `max.task.idle.ms`, which defaults to 0, controls how long it waits for data on a partition that has none before processing the others out of order. The same design makes stream time vulnerable to a single future-stamped record, the failure walked through in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/), and it makes progress stop entirely when no records arrive, because stream time is advanced only by data. Emitting only final results requires `suppress` with `untilWindowCloses`, or the window emit strategy for close-only output; the programming model is covered in [Kafka Streams vs. ksqlDB](/distributed-systems/en/case-studies/apache-kafka/kafka-streams-ksqldb/).
+
+### Beam and Google Cloud Dataflow: Runner-Computed Watermarks With Holds
+
+In Apache Beam the watermark is computed by the runner from source estimates and propagated with the holds described above, and the programming model separates the watermark (what is complete) from the trigger (when to emit) more strictly than any other engine; a window's default trigger fires once at the watermark and again for each late element within the allowed lateness. Sources estimate their own watermarks; splittable sources supply a watermark estimator per restriction. Dataflow exposes the result as data freshness, the age of the oldest data not yet fully processed, and system latency, which together distinguish a source that has stopped advancing from a pipeline that is slow to process what it has.
+
+| Engine | Where progress is computed | Partition skew | Idle inputs | Late-data default |
+|---|---|---|---|---|
+| Flink | In-band, per split, minimum at every merge | Held back by slowest split; alignment can pause fast splits | Stall until declared idle by timeout | Dropped and counted; side output and allowed lateness optional |
+| Spark Structured Streaming | Driver, global maximum minus delay per micro-batch | Lagging partitions become late | Watermark does not advance without data | Dropped beyond the delay in append mode |
+| Kafka Streams | Per task, maximum timestamp seen (stream time) | Reduced by timestamp-ordered picking across partitions | Window closing stops without data | Dropped after grace, counted in `dropped-records` |
+| Beam on Dataflow | Runner, from source estimates and holds | Held back by slowest source | Depends on source estimator | Dropped beyond allowed lateness |
+
+## Failure Modes of Event-Time Progress
+
+Watermark failures have a common signature: the job is healthy by every throughput and error metric while its results are missing, frozen, or quietly incomplete. Detection therefore always involves comparing event-time progress with something outside the pipeline: the wall clock, a batch recount, or a counter of discarded records.
+
+### The Watermark Stalls on an Idle Input
+
+Trigger: one input stops producing records while the others continue: a partition with no traffic at night, a region that has gone quiet, a source task with no split assigned because parallelism exceeds the partition count, or a CDC table that sees no writes. With no idle timeout configured, its last watermark stays the minimum.
+
+```mermaid
+gantt
+    title Hourly revenue windows with partition 7 silent from 01:10 (illustrative)
+    dateFormat HH:mm
+    axisFormat %H:%M
+    todayMarker off
+    section Partitions
+    Partitions 0-6 and 8-15 producing  :active, p1, 00:00, 08:00
+    Partition 7 producing              :p7a, 00:00, 01:10
+    Partition 7 silent, no watermarks  :crit, p7b, 01:10, 06:30
+    Partition 7 producing again        :p7c, 06:30, 08:00
+    section Window output
+    Windows 00-01 emitted on time      :done, w0, 01:00, 01:01
+    Windows 01-06 held, state growing  :crit, w1, 01:10, 06:30
+    Burst of five hourly results       :milestone, w2, 06:31, 0m
+    section Signals
+    Event-time lag rises 1 min per min :crit, s1, 01:10, 06:30
+```
+*A five-hour silence on one partition freezes every downstream window until that partition produces again. Times are illustrative.*
+
+Symptoms: windows stop emitting from 01:10 even though fifteen of sixteen partitions deliver data at normal rates; state size and checkpoint duration climb steadily because every open window keeps accumulating; consumer lag stays near zero, which misleads anyone looking only at broker metrics. When partition 7 produces again at 06:30, its watermark jumps forward and five hours of windows fire in one burst, which can back-pressure the sink. Detection: event-time lag (wall clock minus the source's output watermark) increasing linearly at one minute per minute, together with normal input throughput; per-split watermark metrics where the connector exposes them; output record rate at zero for longer than one window. Mitigation: an idle timeout shorter than the alerting threshold but longer than normal gaps between records on a live partition; for sources that are idle by design (a topic written once a day), a periodic heartbeat record or a source that emits watermarks from the broker's knowledge of its own progress. Recovery: setting the idle timeout requires a restart from a checkpoint or savepoint, after which the watermark advances past the silent partition and the held windows fire; no data is lost because none was dropped.
+
+### Records Dropped Because the Watermark Was Too Aggressive
+
+Trigger: the bound is smaller than the real disorder, often because it was chosen from typical rather than tail behavior, or because disorder grew: a new mobile client version that batches uploads, a producer that started retrying with backoff, a partition reassignment after which one consumer reads a backlog. Symptoms: streaming totals systematically lower than a batch recount of the same period; the discrepancy concentrated on particular producers, regions, or partitions; no errors anywhere. Detection: the late-dropped counter (`numLateRecordsDropped` in Flink, `dropped-records` in Kafka Streams, the rows-dropped-by-watermark count Spark reports in streaming query progress for stateful operators) as a rate relative to input; the size of the side output where one exists; a daily reconciliation that compares windowed totals with a batch query over the stored log. Mitigation: widen the bound to the observed high percentile, or keep a tight bound and add allowed lateness or a side output with reconciliation. Recovery: dropped records are still in the log while it is retained, so the affected windows can be recomputed by replaying that range through a batch or backfill job and overwriting the outputs.
+
+:::danger[Dropped late records are silent data loss]
+A record discarded as late produces no error, no dead-letter entry, and no change in throughput. It is visible only as a counter, and only if that counter is exported and alerted on. For any output that feeds billing, settlement, compliance, or inventory, either route late records to a side output that is stored and reconciled, or run a periodic batch recount against the source log and alert on divergence. A late-drop rate that doubles after a client release is a correctness incident even when every dashboard is green.
+:::
+
+### Idleness Wakes Up Behind the Watermark
+
+Trigger: an idle timeout shorter than real gaps in a live input, or a source that becomes idle and then delivers a backlog. While the input was idle the watermark advanced on the others; when it wakes with records stamped during the idle period, those records are behind the watermark.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P3 as Partition 3, store region
+    participant P0 as Partitions 0-2
+    participant S as Source task
+    participant W as Window operator
+    P0->>S: Records up to 10:20, wm 10:19:50
+    Note over P3: Uplink down at 10:00, events buffered at the edge
+    Note over S: P3 silent for 1 min, marked idle at 10:01
+    S->>W: Watermark advances on P0-P2 only, reaches 10:19:50
+    W->>W: Windows up to 10:19 fire without P3 data
+    P3->>S: Uplink back, buffered records stamped 10:00 to 10:20
+    Note over S: P3 active again, its records are behind 10:19:50
+    S->>W: Records 10:00 to 10:19
+    W->>W: Late, dropped and counted
+```
+*A one-minute idle timeout on a partition whose producer buffers during an outage. Every buffered record for already-fired windows is late.*
+
+Step 3 is the decision that causes the loss: after one minute of silence the partition is excluded, and steps 4 and 5 close twenty minutes of windows without it. In step 6 the buffered data arrives, and everything stamped before the watermark is late in step 8. Symptoms: a spike in late drops coinciding with a partition or producer recovering; totals for the outage period that are too low for one region and correct for the others. Detection: late-drop counters broken down by source partition where the engine allows, or the side output grouped by partition; correlation of late spikes with producer reconnect logs. Mitigation: an idle timeout derived from the longest legitimate gap on a live partition, not from the convenience of fast output; allowed lateness or a side output covering the longest expected producer outage; for producers known to buffer, an explicit end-of-outage marker that triggers reconciliation. Recovery is the same replay as for an aggressive bound.
+
+### Skew Between Inputs Exhausts State
+
+Trigger: inputs whose event times diverge: a backfill of one topic while another is live, a consumer group restarted with some partitions reset to an older offset, a join between a high-rate stream and a slow one. Symptoms: the watermark is held back by the slowest input as designed, while the fast input's records fill window state and join buffers; checkpoints grow and lengthen until they time out, and the job may fail on memory and restart into the same condition. Detection: per-input watermark metrics diverging (`currentInput1Watermark` against `currentInput2Watermark` in Flink), state size growing faster than input rate explains, checkpoint duration trending up. Mitigation: watermark alignment with a maximum drift sized to the state budget, which pauses the fast input; for planned backfills, running the history in batch mode as described in [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/) and switching to streaming at the live edge. Recovery: restore from the last checkpoint with alignment enabled, accepting that the fast input will be throttled to the slow one's pace until they converge. In Spark, the same trigger has the opposite symptom: the global maximum follows the fast input and the slow input's records are dropped as late, so detection is the dropped-rows count rather than state size.
+
+### A Future Timestamp Drags the Watermark Forward
+
+Trigger: a record stamped far in the future reaches a generator that tracks the maximum timestamp seen. In engines where progress follows the maximum over a merged stream (Kafka Streams stream time, Spark's global maximum, a Flink strategy regenerated after a merge) one record moves the watermark for everything downstream, closes every open window, and makes all correct records late until wall time catches up. Per-partition minimums contain it to one partition. The mechanism, detection, and mitigations are covered in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/); the watermark-specific mitigation is to clamp timestamps in the assigner to no more than a small tolerance ahead of the ingestion clock, so that a bad producer clock produces late records for one producer rather than late records for the whole job.
+
+| Failure | Symptom | Detection | Mitigation |
+|---|---|---|---|
+| Idle input stalls watermark | No output, rising state, zero consumer lag | Event-time lag rising linearly; output rate zero | Idle timeout; heartbeats for idle-by-design sources |
+| Aggressive bound | Totals below batch recount | Late-drop counter rate; reconciliation diff | Wider bound, allowed lateness, side output |
+| Idleness wakes behind watermark | Late spike after producer recovers | Late drops by partition; reconnect correlation | Longer idle timeout; lateness covering outages |
+| Input skew | State and checkpoint growth (Flink); late drops (Spark) | Diverging per-input watermarks; state size | Watermark alignment; batch backfill |
+| Future timestamp | Windows close early, mass late drops | Event time ahead of wall clock | Clamp or quarantine at assigner; per-partition generation |
+
+## Choosing a Watermark Strategy
+
+Use event-time watermarks whenever results are keyed by when things happened and must be reproducible, which is the case made in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/). Generate them at the source, per partition, with bounded out-of-orderness, and choose the bound from the measured lateness of records relative to their partition's maximum, at the percentile the consumers of the result can tolerate losing or revising. Treat the late fraction as a first-class output: export the late-drop counter, alert on its rate, and decide explicitly whether late records are dropped, stored for reconciliation, or merged as revisions.
+
+Prefer a wide bound with a single emission when downstream consumers cannot handle updates (files written once, messages that trigger irreversible actions) and the latency budget allows it. Prefer a tight bound with allowed lateness when consumers are idempotent upsert stores or dashboards, because it gives fast first results and pushes the cost into revisions. Prefer a tight bound with a side output and batch reconciliation when the real-time view is advisory and the authoritative number is produced later; this pattern is the operational core of the [Lambda Architecture](/distributed-systems/en/data-processing/hybrid-architectures/lambda-architecture/), whose batch layer is in effect a perfect watermark applied after the fact. Configure an idle timeout whenever any input can go quiet, which in practice is almost always, and enable alignment whenever inputs can diverge by more event time than the state budget can buffer.
+
+Do not use watermarks for results that are meant to describe the pipeline rather than the world, such as throughput per minute, consumer lag, or processing-time rate limits; those are processing-time computations and a watermark only adds delay. Do not rely on a heuristic watermark as the completeness guarantee for outputs that must be exact, such as invoices or regulatory reports: a heuristic watermark bounds the expected error, it does not remove it, and exactness requires either a perfect watermark from an ordered source or a reconciliation step. Do not raise the bound to hours to approximate exactness: latency and buffered state grow linearly with it, while the tail it is chasing usually does not end. Do not run a historical backfill through a live streaming job and hope the watermark copes; use a bounded run. And when inputs are naturally ordered (a single-partition change stream, log append time on a single writer), use an ascending-timestamp watermark with no bound, because any bound added there only delays results.
+
+## Further Reading
+
+- Tyler Akidau, Alex Balikov, Kaya Bekiroglu, Slava Chernyak, Josh Haberman, Reuven Lax, Sam McVeety, Daniel Mills, Paul Nordstrom, Sam Whittle, *MillWheel: Fault-Tolerant Stream Processing at Internet Scale*, Proceedings of the VLDB Endowment, 2013.
+- Tyler Akidau, Robert Bradshaw, Craig Chambers, Slava Chernyak, Rafael J. Fernandez-Moctezuma, Reuven Lax, Sam McVeety, Daniel Mills, Frances Perry, Eric Schmidt, Sam Whittle, *The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost in Massive-Scale, Unbounded, Out-of-Order Data Processing*, Proceedings of the VLDB Endowment, 2015.
+- Tyler Akidau, Slava Chernyak, Reuven Lax, *Streaming Systems: The What, Where, When, and How of Large-Scale Data Processing*, O'Reilly Media, 2018.
+- Edmon Begoli, Tyler Akidau, Slava Chernyak, Fabian Hueske, Kathryn Knight, Kenneth Knowles, Daniel Mills, Dan Sotolongo, *Watermarks in Stream Processing Systems: Semantics and Comparative Analysis of Apache Flink and Google Cloud Dataflow*, Proceedings of the VLDB Endowment, 2021.
+- Apache Flink, *Generating Watermarks* and *Timely Stream Processing*, Flink documentation.
+- Apache Spark, *Structured Streaming Programming Guide*, section on handling late data and watermarking, Spark documentation.
