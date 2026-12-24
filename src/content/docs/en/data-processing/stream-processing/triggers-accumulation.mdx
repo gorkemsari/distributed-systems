@@ -1,5 +1,333 @@
 ---
-title: "Triggers and Accumulation Modes"
-sidebar:
-  order: 5
+title: Triggers and Accumulation Modes
+description: How triggers decide when a window emits early, on-time, and late panes, and how discarding, accumulating, and retracting modes define what consumers receive.
+lastUpdated: 2026-12-24
 ---
+
+A trigger is the rule that decides when the state of one window for one key is turned into output, and an accumulation mode is the rule that decides how each such output relates to the ones emitted before it for the same window. Each output is called a pane: a snapshot of a window's aggregate at the moment the trigger fired. A one-hour revenue window for merchant 42 may produce a pane at 10:05 that says 8, another at 11:00 when the watermark passes the window end that says 10, and a third at 11:20 when a late payment arrives that says 14. Whether the consumer should read those three numbers as replacements, as increments to add up, or as pairs of "undo the old value, apply the new one" is the accumulation mode. The trigger answers "when do we emit"; the accumulation mode answers "what does an emission mean".
+
+The mechanism exists because a single firing at the watermark is always wrong in one of two directions. The [watermark](/distributed-systems/en/data-processing/stream-processing/watermarks/) is a heuristic estimate of completeness, so a result emitted exactly when it passes the window end is late for consumers who need an answer during the hour and incomplete for consumers who need every record. Without triggers a job has one emission per window and must choose a single point on the latency-completeness curve for all consumers. With triggers it can emit speculative early panes for dashboards, an on-time pane when the watermark claims completeness, and late panes that correct the result as stragglers arrive, all from the same state.
+
+The core trade-off is latency against output volume and consumer complexity. Every early or late pane is an extra write to the sink, and every pane after the first is a revision that some consumer must apply correctly. The accumulation mode decides who pays for that correctness. Discarding mode makes the producer cheap and pushes the burden of summing increments onto the consumer. Accumulating mode lets a consumer overwrite by key, but silently double-counts in any consumer that adds results up. Accumulating and retracting mode is correct for every downstream aggregation, at the price of roughly twice the messages and a consumer that understands negative updates. This page owns those two decisions. How records are assigned to windows and how long window state is kept is covered in [Windowing](/distributed-systems/en/data-processing/stream-processing/windowing/); how the watermark advances and which records count as late is covered in [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/).
+
+## Panes: The Unit of Output and Its Lifecycle
+
+Every windowing engine keeps, per key and window, an aggregate state that absorbs records as they arrive. The trigger sits between that state and the output. It is itself a small piece of per-key, per-window state, a state machine that is consulted on three kinds of events: an element was added to the window, an event-time timer fired because the watermark advanced, or a processing-time timer fired because the wall clock advanced. On each event the trigger returns a verdict: continue collecting, fire (emit a pane from the current state), or, in some engines, fire and clear the state.
+
+```mermaid
+flowchart LR
+    R["Records for key k"] --> A["Window assigner"]
+    A --> S["Window state: accumulator"]
+    S --> T{"Trigger: fire now?"}
+    E["Element arrival"] --> T
+    WM["Watermark advance"] --> T
+    PT["Wall-clock timer"] --> T
+    T -->|"no"| S
+    T -->|"yes"| P["Pane: snapshot of state"]
+    P --> M{"Accumulation mode"}
+    M -->|"discarding"| D["Emit delta, reset state"]
+    M -->|"accumulating"| C["Emit total, keep state"]
+    M -->|"retracting"| X["Emit retraction of last total, then new total"]
+    D --> K["Sink or downstream operator"]
+    C --> K
+    X --> K
+```
+*Where the trigger and the accumulation mode sit in a windowed aggregation. The trigger is consulted on three kinds of events; the accumulation mode shapes the pane after the trigger has decided to fire.*
+
+The diagram separates two decisions that APIs often blur. The trigger decides only timing; the accumulation mode decides only what happens to the state after a firing and what the emitted record represents, so any trigger can be combined with any mode. The edge from "no" back into the state is the common case: most events do not fire anything, and a trigger that fires on most events is a sign of the output amplification failure described later.
+
+Panes are classified by their relation to the watermark. A pane emitted before the watermark has passed the window end is early, or speculative: it describes a window that the engine itself believes is still receiving data. The pane emitted when the watermark passes the end is on-time: it is the engine's best claim of completeness. Panes emitted afterwards, while the window is still retained because of allowed lateness, are late: each one incorporates records that the watermark had already declared absent. When the watermark passes the window end plus the allowed lateness, the window is garbage-collected and no further pane is possible.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Collecting: first element for key and window
+    Collecting --> Collecting: element added, trigger says continue
+    Collecting --> Early: early trigger fires
+    Early --> Collecting: more elements arrive
+    Collecting --> OnTime: watermark passes window end
+    Early --> OnTime: watermark passes window end
+    OnTime --> Late: late element accepted and late trigger fires
+    Late --> Late: further late firings
+    OnTime --> Closed: watermark passes end plus allowed lateness
+    Late --> Closed: watermark passes end plus allowed lateness
+    Closed --> [*]
+```
+*Pane lifecycle of one key and window under a composite trigger with early and late firings. Closed means the window state is garbage-collected; elements arriving after that are dropped or diverted.*
+
+The state machine makes two properties visible. First, the on-time pane is the only pane whose timing is driven purely by the watermark, so it is the only one whose meaning ("the engine believes this is complete") is the same in every run of the job. Early panes depend on how fast records happened to arrive relative to the wall clock; late panes depend on which stragglers showed up. Second, the transition into `Closed` is the only point at which a result is truly final for the engine. A consumer that needs to know "this is the last value" cannot infer it from the on-time pane; it needs either a signal from the engine at closing time or its own knowledge of the allowed lateness.
+
+### Trigger Primitives
+
+Every trigger in every engine is built from four primitives, distinguished by what they react to.
+
+- **Event-time (watermark) trigger:** fires when the watermark passes a point, usually the window end. It is the only primitive whose firing is deterministic across replays, because watermark progress is derived from the data.
+- **Processing-time trigger:** fires when the wall clock reaches a point, usually a fixed delay after the first element of the current pane. It bounds the staleness of speculative output but makes the number and content of panes depend on processing speed.
+- **Count trigger:** fires after a number of elements have been added to the pane. It bounds the amount of change per pane, which is useful for very bursty keys, and depends on arrival order for which elements land in which pane.
+- **Data-driven trigger:** fires on a property of an element or of the state, for example when an element marks the end of a transaction, or when the aggregate has changed by more than a threshold since the last pane.
+
+Beam names these `AfterWatermark`, `AfterProcessingTime`, and `AfterPane.elementCountAtLeast`; Flink's DataStream API ships `EventTimeTrigger`, `ProcessingTimeTrigger`, `CountTrigger`, and `DeltaTrigger`, plus `ContinuousEventTimeTrigger` and `ContinuousProcessingTimeTrigger`, which fire periodically in their respective time domains.
+
+### Composing Triggers: Repetition, Sequence, and Termination
+
+Primitives fire once, so useful triggers are compositions. `Repeatedly` re-arms a trigger after each firing, turning "after one minute of processing time" into "every minute while data is arriving". A sequence runs sub-triggers one after another. A union fires when any sub-trigger fires; an intersection fires when all have. A termination clause (`orFinally` in Beam) ends a trigger when a condition holds. The production workhorse in Beam combines these into one expression: fire early every minute of processing time while elements arrive, fire on time when the watermark passes the window end, and fire again for late elements, either per element or at most every few minutes.
+
+Composition introduces the idea of a trigger that has finished. A trigger without `Repeatedly` around its last stage finishes after firing, and in Beam a finished trigger closes the window for good: elements that arrive afterwards for that window are dropped, even if they are within the allowed lateness. Beam's Python documentation flags this directly, noting that a bare watermark trigger may lose data when lateness is allowed but no late trigger is set. The default trigger avoids the trap because it is semantically `Repeatedly(AfterWatermark())`: it fires once at the watermark and again for each late element within the allowed lateness.
+
+### What a Trigger Guarantees and What It Does Not
+
+The guarantee that matters is about the last pane. Consider a window whose state is never cleared between firings, a watermark trigger that fires on time, and a late trigger that fires for every accepted late element. Every record the window accepts either arrives before the on-time firing, in which case the on-time pane includes it, or arrives after it but before garbage collection, in which case it causes a late firing whose pane includes it. Because state is never cleared, each pane is the aggregate over every record accepted so far. The last pane therefore equals the aggregate over all accepted records, which is exactly what a batch computation over those same records would produce. With accumulating output and an overwriting consumer, the sink converges to the batch answer for the accepted records.
+
+The proof has three conditions, and each failure mode on this page breaks one of them. If the late trigger is missing or has finished, an accepted record may never be followed by a firing, so the last pane omits it. If the consumer does not overwrite but adds, the "last pane wins" reading does not hold. If panes reach the consumer out of order, an older pane may be the last one applied. And the guarantee is about accepted records only: anything that arrives after garbage collection is dropped and never reflected, so convergence is to the batch answer over the records that were on time or within the allowed lateness, not over the full input. Triggers never make a heuristic watermark exact; they convert a fraction of lateness into revisions instead of losses.
+
+Early panes carry no guarantee beyond freshness: an early average is neither a bound on the final one nor reproducible across replays.
+
+## Accumulation Modes: What Successive Panes Mean
+
+When a window fires more than once, the engine must decide what to do with the state after each firing and what each emitted record represents. There are three answers, named in the Dataflow Model paper that introduced the vocabulary.
+
+In **discarding** mode, the engine emits the aggregate of the elements added since the previous pane and then clears the state. Each pane is an increment. In **accumulating** mode, the engine emits the aggregate over all elements so far and keeps the state. Each pane is the current total and supersedes the previous one. In **accumulating and retracting** mode, the engine emits the current total as in accumulating mode, but before it emits a retraction of the previously emitted total, a record that says "remove the value 8 that I sent you". Each firing after the first is a pair: retract the old value, assert the new one.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Window op key 42
+    participant D as Discarding consumer
+    participant A as Accumulating consumer
+    participant R as Retracting consumer
+    Note over W: Records 3 and 5 arrive, early trigger fires
+    W->>D: pane 0 EARLY value 8
+    W->>A: pane 0 EARLY value 8
+    W->>R: pane 0 EARLY +8
+    Note over W: Record 2 arrives, watermark passes window end
+    W->>D: pane 1 ON_TIME value 2
+    W->>A: pane 1 ON_TIME value 10
+    W->>R: pane 1 ON_TIME -8 then +10
+    Note over W: Late record 4 accepted within allowed lateness
+    W->>D: pane 2 LATE value 4
+    W->>A: pane 2 LATE value 14
+    W->>R: pane 2 LATE -10 then +14
+    Note over D,R: Sum of all received values: D = 14, A = 32, R = 14
+```
+*The same window, the same trigger, and the same four records under the three accumulation modes. Values are illustrative.*
+
+The bottom note is the whole problem in one line. A consumer that adds up everything it receives gets the right answer under discarding and retracting modes and a wrong one, 32 instead of 14, under accumulating mode. A consumer that keeps only the last value per key and window gets 14 under accumulating mode, 14 under retracting mode if it applies both records of each pair, and 4 under discarding mode. No mode is correct for every consumer except the retracting one, and that mode requires the consumer to apply signed updates.
+
+### The Consumer Contract of Each Mode
+
+**Discarding** is correct when the consumer combines panes with the same operation that built them, and that operation is associative and commutative: sums, counts, maxima, unions of sets, merges of mergeable sketches such as HyperLogLog. It is wrong for any aggregate whose increments do not compose, such as an average (the average of increments is not the average of the whole) or a median. It has a second, operational condition: each pane must be applied exactly once. A pane delivered twice after a sink retry is counted twice, and a pane lost is lost forever, because the engine has discarded the state from which it was built. Discarding is the cheapest mode for the engine, since state is small after each firing, and it is the mode Beam uses unless told otherwise.
+
+**Accumulating** is correct when the consumer stores panes by the key and window and overwrites: an upsert into a table keyed by `(merchant, window_start)`, a compacted Kafka topic keyed the same way, a cache entry. Under replay it is naturally idempotent, because re-applying a pane writes the same value again. It has an ordering condition: the consumer must apply panes of one key and window in the order the engine emitted them, or detect and discard stale ones. Accumulating is the default behavior of Flink's DataStream window operator with allowed lateness, of Kafka Streams aggregations, and of Spark's update output mode.
+
+**Accumulating and retracting** is correct for every consumer that maintains its result as the sum of signed contributions, including consumers that regroup by a different key. The correctness argument is the changelog invariant: if every value ever asserted is eventually matched by exactly one retraction except the current one, then the sum of all records received for a key and window equals its current value, and any downstream aggregate that is a function of those sums stays consistent with it. This is the only mode that keeps multi-stage pipelines correct when an upstream result changes the group a record belongs to downstream.
+
+### Why Regrouping Needs Retractions
+
+Consider a second stage that computes a histogram: how many merchants had 0-9, 10-19, or 20-29 payments in an hour. It reads per-merchant hourly counts and groups them by bucket. Merchant 42 first reports 8 (bucket 0-9), then 14 (bucket 10-19). Under accumulating mode, the histogram stage receives two records for merchant 42 and increments both buckets: merchant 42 is counted twice, once in a bucket it no longer belongs to. An upsert does not help, because the histogram is keyed by bucket, not by merchant, and the second record overwrites nothing in the first bucket. Under retracting mode, the histogram receives `-8` and `+14` for merchant 42, decrements bucket 0-9 and increments bucket 10-19, and remains exact.
+
+The same structure appears wherever a result moves between groups: top-k rankings where a key enters and leaves the top list, session windows that merge after emission (the case described in [Windowing](/distributed-systems/en/data-processing/stream-processing/windowing/)), joins where an updated row on one side changes which rows match, and any `GROUP BY` over the output of another aggregation. In each case the downstream operator holds state keyed by something other than the upstream key, so only an explicit retraction can find and correct the previous contribution.
+
+### Upserts Are Retractions With an Implicit Key
+
+An upsert stream is a compressed form of a retraction stream that works only when producer and consumer agree on the key. "Set key k to 14" means "retract whatever k was, then assert 14", and the consumer can perform the retraction itself because it has the previous value stored under k. Flink's documentation describes exactly this trade: a retract stream encodes an update as a retract message for the old row followed by an add message for the new one, while an upsert stream encodes it as a single message and requires that the consuming operator knows the unique key. Upserts halve the message count and push the burden of remembering the previous value onto the consumer; retractions carry the previous value in the stream and work across key changes.
+
+| Mode | Each pane carries | Engine state after firing | Correct consumers | Breaks when | When to prefer |
+|---|---|---|---|---|---|
+| Discarding | Increment since last pane | Cleared | Consumers that combine with the same associative operation | Aggregate not decomposable; pane duplicated or lost | High-volume sums and counts into an additive store |
+| Accumulating | Current total | Kept until window closes | Overwrite by key and window, in pane order | Consumer adds results; panes reordered | Upsert tables, caches, dashboards keyed like the window |
+| Accumulating and retracting | Retraction of last total, then current total | Kept, plus ability to reproduce last emitted value | Any consumer that sums signed contributions, including regrouping | Consumer ignores negative records | Multi-stage aggregations, regrouping, merging sessions, joins |
+| Single on-time pane | Final total once | Released at window close | Every consumer | Late records beyond the bound are lost | Immutable sinks, irreversible actions |
+
+The last row is the degenerate case: a trigger that fires once makes the accumulation mode irrelevant, and it is the correct choice more often than trigger APIs suggest.
+
+## Worked Example: The Output Cost of Early and Late Firings
+
+Assume an advertising pipeline that counts clicks per advertiser in one-hour tumbling windows. The numbers are illustrative: 500,000 advertisers, 100,000 clicks per second in total, spread evenly so that each advertiser receives about 0.2 clicks per second, one every 5 seconds on average. A dashboard wants counts no older than a configurable interval `T`, so the job uses an early trigger that fires `T` seconds of processing time after the first element of each pane, the on-time watermark trigger, and late firings for clicks that arrive up to 24 hours late.
+
+An early pane fires for an advertiser only if at least one click arrived in the interval, since a processing-time trigger armed by the first element of the pane does nothing for an empty pane. Treating arrivals per advertiser as a Poisson process with rate 0.2 per second, the probability that an interval of `T` seconds contains a click is `1 - e^(-0.2 T)`, and the pane rate for the whole job is `500,000 x (1 - e^(-0.2 T)) / T` per second.
+
+For `T = 1` second the probability is about 0.18, so the job emits about 90,600 panes per second, nearly the 100,000 per second that a per-element trigger would produce. For `T = 10` seconds the probability is about 0.86 and the rate is about 43,200 per second. For `T = 60` seconds almost every advertiser has a click in every interval, and the rate drops to about 8,300 per second, which is 30 million early panes per hour against 500,000 on-time panes. At `T = 300` seconds it is about 1,700 per second.
+
+```mermaid
+xychart-beta
+    title "Early panes per second vs early-firing interval (illustrative)"
+    x-axis ["1 s", "5 s", "10 s", "30 s", "60 s", "300 s"]
+    y-axis "Panes per second" 0 --> 110000
+    bar [90635, 63212, 43233, 16625, 8333, 1667]
+    line [100000, 100000, 100000, 100000, 100000, 100000]
+```
+*Bars: early panes per second for 500,000 keys receiving 0.2 records per second each, as a function of the processing-time interval. Line: per-element firing at 100,000 per second. All inputs are the assumptions of the worked example.*
+
+The curve has a knee where the interval crosses the per-key inter-arrival time, here 5 seconds. Below it, most panes contain one element and the trigger behaves like per-element firing: shortening the interval from 5 seconds to 1 second buys four seconds of freshness and costs almost nothing more because the job is already near the per-element ceiling. Above it, output falls as `1/T`, because nearly every interval is non-empty and the only lever is how often it fires. The decision is therefore not "how fresh should the dashboard be" in the abstract but "how many records per key per interval do we want to coalesce", and for keys that receive many records per second even a one-second interval coalesces heavily.
+
+The accumulation mode multiplies these numbers. With accumulating output into an upsert store, each pane is one write: at `T = 60` seconds, about 8,300 writes per second. With retracting output, every pane except the first per window is two records, so the stream carries about 16,600 records per second; an upsert sink that discards the retraction half (as Flink's upsert sinks do with `-U` records) performs the same 8,300 writes, but every intermediate operator and topic carries twice the traffic.
+
+Late firings add their own load. Assume 0.5% of clicks arrive after the watermark but within the 24-hour lateness: 500 late clicks per second. A late trigger that fires per element emits 500 late panes per second, with retractions 1,000 records. A late trigger that fires at most every 10 minutes of processing time per window emits at most one late pane per advertiser and window every 10 minutes, so its rate is bounded by the number of distinct advertiser-hour pairs that receive late data in each 10-minute span rather than by the late click rate. State is the price of the lateness horizon in every mode: with 24 hours of allowed lateness each advertiser keeps up to 25 hourly windows (24 closed but retained, one open), and at an assumed 100 bytes per window including key and trigger state that is `500,000 x 25 x 100 B`, about 1.25 GB, regardless of whether panes are discarding or accumulating. Discarding mode shrinks each accumulator to the increment since the last pane, but the window and its trigger state stay alive until garbage collection.
+
+## How Engines Express Triggers and Accumulation
+
+Engines differ less in what they can compute than in which of the two decisions they expose. Beam exposes both, Flink's DataStream API exposes triggers fully and accumulation partially, and Flink SQL, Kafka Streams, and Spark hide the trigger behind an emission policy and encode accumulation in the shape of the output stream.
+
+### Apache Beam and Google Cloud Dataflow
+
+Beam is the direct implementation of the Dataflow Model, and its windowing transform carries all three parameters together. In the Java SDK, calling `triggering` on a non-global window without also specifying the allowed lateness and the accumulation mode is a construction-time error, which forces the author to decide what revisions mean.
+
+```java
+Window.<Click>into(FixedWindows.of(Duration.standardHours(1)))
+    .triggering(
+        AfterWatermark.pastEndOfWindow()
+            // early panes: at most one per minute of processing time per key and window
+            .withEarlyFirings(AfterProcessingTime.pastFirstElementInPane()
+                .plusDelayOf(Duration.standardMinutes(1)))
+            // late panes: at most one per 10 minutes, so late bursts coalesce
+            .withLateFirings(AfterProcessingTime.pastFirstElementInPane()
+                .plusDelayOf(Duration.standardMinutes(10))))
+    .withAllowedLateness(Duration.standardHours(24))
+    .accumulatingFiredPanes();   // or .discardingFiredPanes()
+```
+
+Beam attaches a `PaneInfo` to every emitted element, recording whether the pane is the first and the last, its timing (`EARLY`, `ON_TIME`, `LATE`, or `UNKNOWN`), and its index within the window. A consumer that writes panes into an external store can use the index as a version, and a consumer that needs only final results can filter on the last-pane flag. Because the last pane is known only when the window closes, a window that receives no late data has no last pane to emit unless the closing behavior is set to fire always, in which case Beam emits a final, possibly empty, pane at garbage collection.
+
+The Beam SDKs implement only the discarding and accumulating modes. The accumulating-and-retracting mode described in the Dataflow Model paper is not available as a pane mode in the SDKs as of this writing, so Beam pipelines that regroup results must either emit only final panes or encode retractions themselves, for example by having the first stage emit the previous and current values and the second stage subtract the former.
+
+### Flink DataStream: Trigger Results and Purging
+
+A Flink window trigger implements callbacks for elements, event-time timers, processing-time timers, and merges, and each callback returns one of four results. `CONTINUE` does nothing, `FIRE` evaluates the window function and emits a result while keeping the window's contents, `PURGE` clears the contents without emitting, and `FIRE_AND_PURGE` does both. In the vocabulary above, `FIRE` is accumulating and `FIRE_AND_PURGE` is discarding, and the `PurgingTrigger` wrapper turns any trigger into its discarding form. There is no built-in retracting result: Flink's DataStream API leaves the meaning of repeated results to the application, and its documentation describes late firings within allowed lateness as updates of earlier results that downstream code must deduplicate or treat as replacements.
+
+The default `EventTimeTrigger` fires when the watermark passes the window's maximum timestamp and fires again immediately for every element that arrives within the allowed lateness, which is the accumulating, per-element late-firing behavior. Early firings require a different trigger such as `ContinuousEventTimeTrigger`, which fires periodically in event time, or a custom trigger that registers processing-time timers. A `ProcessWindowFunction` can keep per-window state through its context, which lets an application tell a first firing from a re-firing and emit a version number or a diff.
+
+:::caution[Setting a trigger replaces the default one]
+In Flink's DataStream API, `.trigger(...)` replaces the window assigner's default trigger rather than adding to it. Attaching a `CountTrigger` to an event-time tumbling window to get early results removes the watermark firing: windows then fire only when the count is reached, and the last partial batch of each window is never emitted. The window is still cleaned up when the watermark passes its end plus the allowed lateness, so the unfired remainder is discarded without a metric. Write a trigger that handles both the element count and the event-time timer, or keep the default and emit early results from a separate operator.
+:::
+
+### Flink SQL: Changelog Streams and Emission Policies
+
+Flink SQL makes the accumulation mode a property of the query's output rather than a knob. A window table-valued function aggregation emits one insert-only row per window, after the watermark passes its end, which is the single on-time pane. A regular `GROUP BY` without a window is an update query: every input row changes a result, so it emits a changelog with four row kinds, insert (`+I`), update-before (`-U`), update-after (`+U`), and delete (`-D`). That stream is accumulating-and-retracting mode with a per-element trigger: `-U` is the retraction of the previous total and `+U` is the new one. Downstream aggregations consume the retractions and stay correct across regrouping, which is why the histogram query above works unchanged in Flink SQL.
+
+Two mechanisms tame the per-element trigger. Mini-batch aggregation buffers input for a configured latency or record count and applies it to the state in one step, so a key that receives ten records in a batch emits one retraction pair instead of ten: in this page's terms it is a processing-time trigger placed in front of the aggregation. Upsert sinks such as `upsert-kafka` or a JDBC table with a primary key drop the `-U` half and write only the new value, which is the upsert compression described above. When the key under which the query produces updates differs from the sink's primary key, the planner inserts a stateful `SinkUpsertMaterializer` in front of the sink to resolve the mismatch; it keeps a history of changes per primary key, and its state is a frequent source of unexpected growth. The `table.exec.sink.upsert-materialize` option controls whether it is added.
+
+Flink also carries experimental options for early and late firing of windows, such as `table.exec.emit.early-fire.enabled` and `table.exec.emit.early-fire.delay`. They belong to the legacy group-window aggregation, were never part of the documented configuration, and discussions on the Flink developer list treat them as internal; do not build a production design on them without testing the exact version.
+
+### Kafka Streams: Emit on Update, Suppress, or Emit on Close
+
+Kafka Streams aggregations produce a `KTable`, and a `KTable` update is an upsert by key: accumulating mode. By default a windowed aggregation emits on update, but not on every record: updates pass through a record cache sized by `statestore.cache.max.bytes` (`cache.max.bytes.buffering` before 3.4) and are forwarded when the cache evicts an entry or when the task commits, every `commit.interval.ms`. The cache is therefore a processing-time trigger by stealth, whose firing interval depends on the commit interval, the cache size, and the key cardinality. Setting the cache to zero turns it into a per-element trigger, which is a common way to make tests deterministic and an equally common way to multiply production output.
+
+For a single final result per window there are two mechanisms. `suppress(Suppressed.untilWindowCloses(...))` adds a separate operator that buffers updates until stream time passes the window end plus the grace period, then emits the final value; it requires a strict buffer configuration, either unbounded or bounded with shutdown on overflow, because emitting early on overflow would break the promise of finality. Since Kafka Streams 3.3, KIP-825 added `emitStrategy(EmitStrategy.onWindowClose())` on time-windowed and session-windowed streams, which emits final results from the window store itself. The KIP's motivation was the cost of suppression: a second in-memory buffer and a second changelog topic duplicating what the window store already tracks.
+
+```java
+// Final count per user and 5-minute window, emitted once after the grace period.
+clicks.groupByKey()
+      .windowedBy(TimeWindows.ofSizeAndGrace(Duration.ofMinutes(5), Duration.ofMinutes(1)))
+      .emitStrategy(EmitStrategy.onWindowClose())   // Kafka Streams 3.3+
+      .count();
+
+// Pre-3.3 equivalent: separate buffer with its own changelog topic.
+//   .count()
+//   .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded()));
+```
+
+Retractions exist in Kafka Streams but are internal. When a `KTable` is regrouped with `groupBy` and aggregated, the aggregation takes both an adder and a subtractor, and an update to a source row is delivered to the new group's adder and the old group's subtractor. That is exactly the retraction needed for the histogram example; it is not available for windowed `KStream` aggregations, whose downstream consumers see upserts.
+
+### Spark Structured Streaming: A Different Meaning of Trigger
+
+:::note[Two meanings of "trigger"]
+In Spark Structured Streaming a trigger is a micro-batch schedule: `ProcessingTime`, `AvailableNow`, or continuous processing. It decides when the engine runs, not when a window emits. Window emission is controlled by the output mode, and every aggregation result is evaluated once per micro-batch.
+:::
+
+Spark's output modes map onto the model as follows. Append mode emits each window once, after the watermark passes its end, which is the single on-time pane. Update mode emits, at the end of each micro-batch, the windows whose aggregates changed in that batch, which is accumulating mode with a processing-time trigger equal to the batch interval; late records within the watermark delay produce further updates of the same window. Complete mode re-emits the entire result table every batch. There are no retractions toward sinks: consumers of update mode must upsert, typically with `foreachBatch` and a `MERGE` keyed by window and group. Spark therefore cannot fire early at a cadence different from its batch interval, and shortening the interval for fresher dashboards raises per-batch overhead for the whole query.
+
+| Engine | Trigger control | Accumulation | Retractions to consumers | Final-only emission | When to prefer |
+|---|---|---|---|---|---|
+| Apache Beam / Dataflow | Full composition: early, on-time, late | Discarding or accumulating, per window | No pane mode; manual encoding | Default trigger with zero lateness, or last-pane flag | Mixed latency needs from one pipeline; explicit pane metadata |
+| Flink DataStream | Custom triggers; continuous and count triggers | `FIRE` accumulates, `FIRE_AND_PURGE` discards | No; application-defined | Default trigger with zero lateness | Fine-grained control in code; custom firing rules |
+| Flink SQL | Emission fixed by query type; mini-batch coalescing | Retracting changelog for updating queries | Yes, `-U` and `+U` | Window TVF aggregation | Multi-stage SQL pipelines that regroup or join |
+| Kafka Streams | Record cache and commit interval; emit-on-close | Accumulating upserts | Only inside `KTable` regrouping | `onWindowClose` or `suppress` | Kafka-native services with compacted output topics |
+| Spark Structured Streaming | Micro-batch interval only | Accumulating per batch in update mode | No | Append mode | Batch-aligned pipelines with upsert sinks |
+
+## Failure Modes of Revising Output
+
+Every failure in this section has the same shape: the engine emits exactly what it was configured to emit, and the result is wrong because the consumer's interpretation does not match the mode. None of them raises an error. They are found by comparing streaming output against a recomputation from the raw log, which is why every pipeline that emits revisions should run such a comparison on a sample of keys continuously.
+
+### Accumulating Panes Summed Downstream
+
+Trigger: a stage emits accumulating panes and a consumer adds them up. Typical forms are a second aggregation that rolls hourly results into daily ones, a Kafka consumer that increments counters in a database, or a metrics system that treats each pane as a sample to sum.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as Hourly window op
+    participant T as Topic hourly-counts
+    participant D as Daily rollup consumer
+    participant DB as Daily totals table
+    H->>T: merchant 42, hour 10, EARLY, 8
+    T->>D: deliver
+    D->>DB: daily[42] += 8, now 8
+    H->>T: merchant 42, hour 10, ON_TIME, 10
+    T->>D: deliver
+    D->>DB: daily[42] += 10, now 18
+    rect rgb(255, 230, 230)
+    Note over H,DB: Late record accepted within allowed lateness
+    H->>T: merchant 42, hour 10, LATE, 14
+    T->>D: deliver
+    D->>DB: daily[42] += 14, now 32
+    end
+    Note over DB: True total for hour 10 is 14, table shows 32
+```
+*A daily rollup that sums accumulating hourly panes counts each window once per pane. Values are illustrative.*
+
+Steps 3, 6, and 9 are each locally correct additions of a value the consumer received; the error is the assumption that each record is new information. Symptoms: totals that exceed a batch recount by a ratio close to the average number of panes per window, an overcount that grows after an incident that produced many late records, and an overcount that changes when someone shortens the early-firing interval, which is a telling correlation because the number of clicks did not change. Detection: compare the rollup against a batch recount; record the pane index or timing in the payload and alert when the consumer receives a non-first pane while running in additive mode. Mitigation: switch the consumer to overwrite by `(key, window)` before rolling up, switch the producer to discarding mode if the aggregate is decomposable, or emit retractions. Recovery: rebuild the affected totals from the raw log, because the table no longer contains enough information to subtract the duplicates.
+
+:::danger[Silent overcount from accumulating panes]
+An accumulating stream consumed additively produces no error, no exception, and no metric anomaly in the stream processor. The overcount is proportional to the number of panes per window, so it can be small for months and jump the day someone adds early firings or raises the allowed lateness. Every consumer of a revising stream must document whether it overwrites or adds, and the producer must emit the pane timing or index so that a wrong reading is at least detectable.
+:::
+
+### Out-of-Order Panes Overwrite Newer Results
+
+Trigger: an overwriting consumer receives panes of one key and window out of emission order. This happens when panes are written through a path that does not preserve per-key order: an output topic partitioned by a different key than the window key, a sink with parallel asynchronous writers and retries, or two jobs (an old and a new version during a migration) writing to the same table. It also happens inside Flink SQL when updates for one primary key travel different paths, which is the changelog disorder that `SinkUpsertMaterializer` exists to resolve. Symptoms: a table whose value for a window is lower than an earlier observed value of a count that can only grow, intermittent mismatches against a recount that disappear when the window receives another late record. Detection: log the pane index or a version with each write and count writes whose version is lower than the stored one. Mitigation: make the upsert conditional on a monotonically increasing version, partition output by the window key, and keep a single writer per key. Recovery: replay the panes for the affected windows, or recompute them, with the conditional write in place.
+
+:::tip[Carry a version on every pane]
+Emit `(key, window_start, pane_index)` or an equivalent version with every pane, and make the sink's write conditional on the version being newer than the stored one. The same field lets consumers deduplicate discarding panes after retries, tell early from final values, and detect additive consumption of accumulating output. In Beam the index is in `PaneInfo`; in Flink DataStream and Kafka Streams it has to be maintained in per-window state by the application.
+:::
+
+### Output Amplification Saturates the Sink
+
+Trigger: a trigger that fires far more often than the consumer needs, combined with high key cardinality: a per-element trigger, a Kafka Streams cache set to zero, a short early-firing interval on keys that receive one record per interval, or a chain of updating SQL operators where each upstream update causes a retraction pair downstream. Symptoms: sink write rate several times the number of distinct keys per window, database write saturation or rate limiting while the stream processor itself is healthy, back-pressure appearing at the sink and propagating to the sources, compacted topics whose dirty ratio stays high. Detection: the ratio of sink writes to distinct key-window pairs per window, Flink's `numRecordsOut` per operator compared with `numRecordsIn`, and sink-side write latency. Mitigation: raise the early-firing interval past the per-key inter-arrival knee from the worked example, enable mini-batch aggregation in Flink SQL, coalesce late firings with a processing-time delay instead of firing per element, and consider whether consumers need early results at all. Recovery is a configuration change; no data is wrong, only late.
+
+### A Trigger That Never Fires or Stops Firing
+
+Trigger: a trigger whose firing condition is never met for some windows. The Flink case in the caution above is one form. Others: a Beam trigger without `Repeatedly` that finishes after the first early pane and causes every later element of that window to be dropped; a global window with a custom trigger that waits for an end-of-transaction marker that some producers never send; a `ContinuousEventTimeTrigger` whose firings stall with the watermark, so early results stop exactly when an [idle input](/distributed-systems/en/data-processing/stream-processing/watermarks/) holds the watermark back and the dashboard most needs them. Symptoms: windows with input but no output, output that stops for some keys while others continue, state that grows for global windows. Detection: per-window counters of elements received and panes emitted, Beam's dropped-due-to-closed-window counters, and state size per operator. Mitigation: always include an event-time termination (the watermark trigger) in every composite trigger, wrap repeating stages in `Repeatedly`, and bound global windows with a timeout timer. Recovery: windows already garbage-collected without firing must be recomputed from the log.
+
+### Duplicated or Lost Discarding Panes
+
+Trigger: discarding output delivered with at-least-once semantics, or lost because a sink write failed after the engine cleared the state. A retry after a timeout delivers an increment twice; a pane emitted from state that a checkpoint restore then rolls back may be emitted again with the same content or, if the trigger timing differs after restore, with a different split between panes. Symptoms: small, random overcounts after restarts and sink errors, and undercounts after sink-side failures that were acknowledged as successes. Detection: deduplication counters at the sink keyed by pane identity, and recount comparisons focused on the hours around restarts. Mitigation: make the sink transactional with the engine's checkpoints, as described in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/), or make writes idempotent by including the pane identity and storing increments rather than applying them blindly. Accumulating mode is more forgiving here, because a duplicated total overwrites itself.
+
+### Suppression Buffer Exhaustion in Kafka Streams
+
+Trigger: `suppress(untilWindowCloses(...))` with a bounded buffer and `shutDownWhenFull`, under a key cardinality or grace period larger than the buffer was sized for. Symptoms: the application shuts down with a buffer-full error during traffic peaks or after a long grace period was introduced; with an unbounded buffer, memory pressure instead. With `untilTimeLimit` and `emitEarlyWhenFull`, the failure is quieter: results that were supposed to be rate-limited are emitted early, and a consumer that assumed one result per window receives several. Detection: suppression buffer size metrics and memory use per instance, and application restarts that coincide with traffic peaks. Mitigation: move to `emitStrategy(onWindowClose())` on 3.3 and later, which uses the window store instead of a separate buffer; otherwise size the buffer from key cardinality times the number of windows open during the grace period. Recovery: restart with a larger buffer and let the application catch up from its committed offsets.
+
+| Failure | Symptom | Detection | Mitigation |
+|---|---|---|---|
+| Accumulating panes summed | Totals above recount by about panes per window | Recount; non-first pane in additive consumer | Overwrite by key and window; discarding or retracting mode |
+| Out-of-order panes | Values that decrease for growing aggregates | Writes with older version than stored | Conditional upsert on version; per-key ordering |
+| Output amplification | Sink writes far above distinct key-windows | Writes per key-window; `numRecordsOut` vs input | Longer early interval; mini-batch; coalesced late firings |
+| Trigger never fires | Windows with input but no output | Elements vs panes per window; state growth | Watermark termination in every trigger; `Repeatedly` |
+| Discarding pane duplicated or lost | Small overcounts after retries, undercounts after sink failure | Dedupe counters; recount near restarts | Transactional or idempotent sink with pane identity |
+| Suppression buffer full | Shutdown at peaks, or early emissions | Buffer size and memory metrics | `onWindowClose`; size buffer from cardinality and grace |
+
+## Choosing a Trigger and an Accumulation Mode
+
+Start from the consumers, not from the engine. List every system that reads the output and write down, for each, whether it can apply a revision and how: overwrite by the window key, add increments, apply signed changes, or none of these. The accumulation mode is then nearly forced. If any consumer adds results up, the stream must be discarding or retracting. If any consumer regroups by a different key, it must be retracting or that consumer must receive final panes only. If every consumer overwrites by the window key, accumulating is the simplest correct choice.
+
+Use early firings only for consumers that need results before the window closes and can tolerate them changing: live dashboards, alerting on partial counts, feedback loops such as rate limits that are refreshed continuously. Choose the interval from the per-key arrival rate, so that each early pane coalesces several records; below the knee the cost approaches per-element output without a meaningful gain in freshness. Use late firings whenever allowed lateness is non-zero and the consumer can overwrite, and coalesce them with a processing-time delay when late data arrives in bursts, such as when a fleet of mobile clients reconnects. Always keep the watermark trigger in the composition, so that the on-time pane exists and every window eventually fires.
+
+Do not use early or late firings for sinks that cannot change what they wrote: files written once into a data lake partition, messages that start irreversible actions such as payments, notifications or orders, or reports sent to external parties. For those, emit a single on-time pane and decide the late-data policy on the watermark side, by widening the bound or routing late records to a side output for reconciliation. Do not use accumulating mode for any output that feeds an additive consumer, whatever the current consumers are: the next team to subscribe to the topic will sum it. Do not reach for retractions in a pipeline whose consumers all overwrite by the same key, because they double the traffic for no gain; upserts are the retraction already. And do not use a processing-time trigger as the only trigger of an event-time window: results then depend on processing speed, which brings back the non-determinism that [event time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/) was chosen to remove.
+
+When a pipeline mixes needs, split the output rather than the computation. One windowed aggregation can feed a dashboard topic with accumulating early panes and an authoritative sink with final panes only, either by filtering on pane timing in Beam or by running a second emission path. That keeps one state, one watermark, and one definition of the window, and gives each consumer the contract it can apply.
+
+## Further Reading
+
+- Tyler Akidau, Robert Bradshaw, Craig Chambers, Slava Chernyak, Rafael J. Fernandez-Moctezuma, Reuven Lax, Sam McVeety, Daniel Mills, Frances Perry, Eric Schmidt, Sam Whittle, *The Dataflow Model: A Practical Approach to Balancing Correctness, Latency, and Cost in Massive-Scale, Unbounded, Out-of-Order Data Processing*, Proceedings of the VLDB Endowment, 2015.
+- Tyler Akidau, Slava Chernyak, Reuven Lax, *Streaming Systems: The What, Where, When, and How of Large-Scale Data Processing*, O'Reilly Media, 2018.
+- Edmon Begoli, Tyler Akidau, Fabian Hueske, Julian Hyde, Kathryn Knight, Kenneth Knowles, *One SQL to Rule Them All: An Efficient and Syntactically Idiomatic Approach to Management of Streams and Tables*, Proceedings of the ACM SIGMOD International Conference on Management of Data, 2019.
+- Apache Beam, *Beam Programming Guide*, sections on windowing and triggers, Beam documentation.
+- Apache Flink, *Dynamic Tables* and *Windows*, Flink documentation.
+- Hao Li, *KIP-825: Introduce a New API to Control When Aggregated Results Are Produced*, Apache Kafka Improvement Proposals.
