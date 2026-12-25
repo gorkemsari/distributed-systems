@@ -1,5 +1,322 @@
 ---
 title: "Apache Flink: Depth of Stateful Stream Processing"
-sidebar:
-  order: 6
+description: "How Flink partitions keyed state into key groups, stores it on heap, RocksDB, or remote storage, snapshots it, rescales it, and recovers from failures."
+lastUpdated: 2026-12-25
 ---
+
+Apache Flink is a distributed dataflow engine in which every operator keeps its state next to the computation that uses it: the running count for a key, the open session window, the buffered side of a join, and the timers that will fire later all live in the same process that receives that key's records. Durability does not come from writing each update to a database. It comes from periodic asynchronous snapshots of all operator state, taken consistently with the read positions of replayable sources, so that after a failure the engine restores the last snapshot and replays the input from the recorded positions. The program sees state as local variables scoped to the current key; the runtime makes those variables partitioned, larger than memory when needed, recoverable, and movable between machines.
+
+The mechanism exists because stateful computation over an unbounded stream has four requirements that a stateless worker pool plus an external database cannot meet together. State must be read and written at the rate of the input, often hundreds of thousands of updates per second per machine, which rules out a network round trip per record. It must survive process and machine loss without double counting. It must be consistent with the input: after recovery, every record is reflected in the state exactly once, no matter how many times it was physically processed. And it must be redistributable when the job changes parallelism, because a stream that grows needs more workers but cannot be restarted from the beginning of time.
+
+The core trade-off is locality against mobility. Co-locating state with computation gives memory-speed or local-disk-speed access and removes the database from the hot path, but every operation that moves work between machines (recovery, rescaling, rebalancing a hot key) must also move the state, and the time to do so grows with state size. A second trade-off sits on top of it: the checkpoint interval bounds how much input is replayed after a failure and, for transactional sinks, how long results stay invisible, while each checkpoint costs I/O and coordination. Flink 2.0 adds a third design point, disaggregated state on remote storage, which buys fast recovery and rescaling with an asynchronous execution model that hides remote-access latency.
+
+This page owns Flink's runtime, state model, state backends, savepoints, rescaling, and failure recovery. The snapshot algorithm itself, asynchronous barrier snapshotting with aligned and unaligned variants, is covered in [Distributed Snapshots](/distributed-systems/en/foundations/time-and-ordering/distributed-snapshots/). Event-time semantics, windows, watermarks, and triggers are covered in their own pages starting with [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/), and Flink's batch execution mode in [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/).
+
+## Runtime Architecture: From a Program to Running Subtasks
+
+A Flink program describes a graph of operators: sources, transformations, keyed aggregations, sinks. The client or the cluster's entry point translates it into a `JobGraph`, in which consecutive operators that exchange records one-to-one without repartitioning are fused into a single task. This fusion, called operator chaining, means a `map` followed by a `filter` runs as two function calls on the same thread with no serialization or buffer between them. A chain is broken wherever records must be redistributed (a `keyBy`, a `rebalance`, a change of parallelism) or where the user disables chaining to isolate a slow operator.
+
+The JobManager is the coordinating process. It contains three components with separate responsibilities. The Dispatcher accepts job submissions and starts one JobMaster per job. The ResourceManager owns task slots, the unit of resources a TaskManager offers, and requests new TaskManagers from Kubernetes or YARN when slots run out. The JobMaster expands the `JobGraph` into an `ExecutionGraph`, which has one execution vertex per parallel instance of each task, schedules those subtasks into slots, and runs the checkpoint coordinator. TaskManagers are the worker processes; each offers a configured number of slots and runs subtasks as threads.
+
+```mermaid
+flowchart LR
+    CL["Client or application entry point"] -->|"JobGraph"| DI["Dispatcher"]
+    DI --> JM["JobMaster: ExecutionGraph, scheduler, checkpoint coordinator"]
+    JM <-->|"slot requests"| RM["ResourceManager"]
+    RM -->|"start pods or containers"| K8["Kubernetes or YARN"]
+    JM -->|"deploy subtasks"| TM1["TaskManager 1: slots"]
+    JM -->|"deploy subtasks"| TM2["TaskManager 2: slots"]
+    TM1 <-->|"network buffers, credits"| TM2
+    TM1 -.->|"state snapshots"| DFS[("Checkpoint storage: S3, HDFS, GCS")]
+    TM2 -.->|"state snapshots"| DFS
+    JM -.->|"checkpoint metadata"| DFS
+    JM <-.->|"leader election, checkpoint pointer"| HA[("HA services: ZooKeeper or Kubernetes")]
+```
+*Flink's control plane (left and bottom) and data plane (TaskManagers). Solid lines carry control or records; dotted lines carry durability traffic.*
+
+Two properties of this layout drive most operational behavior. First, data moves directly between TaskManagers over long-lived TCP connections; the JobManager is not on the data path, so its failure does not stop records in flight, but it does stop checkpoints and scheduling, which is why it needs high availability. Second, durable state lives in two places: the bulk of each snapshot is written by TaskManagers to checkpoint storage, and only a small metadata file listing the handles is written by the JobMaster. The pointer to the latest completed checkpoint is kept in the HA service, so a new JobManager leader can find it after failover.
+
+Slot sharing places one subtask of each task in the same slot by default, so a slot holds a whole pipeline slice (source, keyed aggregation, sink) rather than one operator. A job whose most parallel operator runs at 32 then needs 32 slots regardless of how many operators it has, and a slow operator does not end up with less CPU than a cheap one merely because of placement. The cost is that resource isolation within a slot is only memory accounting for managed memory; CPU is shared by threads in the same JVM.
+
+### Credit-Based Flow Control and How Backpressure Propagates
+
+Records crossing a chain boundary are serialized into network buffers, fixed-size memory segments (32 KiB by default) taken from a pool each TaskManager reserves at startup. The producing subtask writes into a result partition with one subpartition per consumer; the consuming subtask reads through an input gate with one input channel per producer. A buffer is sent when it is full or when the buffer timeout expires, 100 ms by default, which bounds the latency added by batching at low throughput. Setting the timeout to zero flushes after every record, and throughput falls accordingly.
+
+Since Flink 1.5, transfer between TaskManagers uses credit-based flow control. Each input channel has a few exclusive buffers and may borrow floating buffers from a pool shared by its gate. The receiver announces credit, the number of buffers it can accept, and the sender transmits only that many, together with its backlog size so that the receiver can request floating buffers for channels with work waiting. Because many logical channels are multiplexed over one TCP connection between two TaskManagers, this per-channel credit is what keeps one blocked channel from stalling all the others on the same connection, which was the failure of the earlier design that relied on TCP flow control.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producer subtask
+    participant N as TCP connection
+    participant C as Consumer input channel
+    C->>N: Announce credit 2, exclusive buffers free
+    N->>P: Credit 2 for this channel
+    P->>C: Buffer 1 with backlog 5
+    P->>C: Buffer 2 with backlog 4
+    Note over P: Credit exhausted, channel waits, others on N continue
+    C->>C: Backlog seen, request floating buffers from gate pool
+    C->>N: Announce credit 3
+    N->>P: Credit 3
+    P->>C: Buffers 3 to 5
+    Note over C: Operator slow, buffers not recycled, no new credit
+    Note over P: Output buffers fill, producer blocks, upstream backpressured
+```
+*Credit-based flow control for one logical channel. Counts are illustrative; the shape is the point.*
+
+Steps 3 and 4 show why credits contain backpressure to the channel that needs it: the producer stops sending on this channel without blocking the shared connection. The last two notes show how backpressure travels upstream. When the consuming operator is slow, it does not recycle buffers, so no new credit is announced; the producer's output buffers for that subpartition fill, its thread blocks when it requests a new buffer, it stops reading its own inputs, and the condition propagates hop by hop until the source stops polling Kafka. The source's consumer lag then grows, which is the correct place for unprocessed data to accumulate, because Kafka stores it durably and Flink does not. The general principle is analyzed in [Backpressure](/distributed-systems/en/resilience/flow-control/backpressure/).
+
+Flink measures this per subtask with three metrics that add up to about 1,000 ms per second: `backPressuredTimeMsPerSecond` (blocked waiting for an output buffer), `idleTimeMsPerSecond` (waiting for input), and `busyTimeMsPerSecond` (doing work). The web UI labels a subtask OK, LOW, or HIGH at 10% and 50% back-pressured time. The bottleneck is the first operator downstream of a backpressured chain that is busy rather than backpressured.
+
+:::tip[Backpressured is a symptom; busy is the diagnosis]
+A HIGH backpressure label on the source says nothing about the source. Follow the graph downstream to the first task whose busy time is near 1,000 ms per second; that is the operator to profile or scale. If every subtask of that task is busy, add parallelism. If only one subtask is busy, adding parallelism will not help: the problem is key skew, covered under failure modes below.
+:::
+
+## Keyed State: Key Groups, State Backends, and Timers
+
+Flink distinguishes keyed state, which is scoped to the current key of a `keyBy` stream, from operator state, which is scoped to a parallel instance of an operator (a Kafka source's assigned partitions and offsets are the standard case). Keyed state comes in a few shapes: `ValueState` holds one value per key, `ListState` an appendable list, `MapState` a map whose entries are stored individually, and reducing and aggregating states fold each added value into an accumulator. When a function calls `state.value()`, the runtime reads the entry for the key of the record currently being processed; the program never addresses another key's state. That restriction is what makes the state partitionable.
+
+### Key Groups: Why State Survives Changes of Parallelism
+
+A naive design would assign key `k` to subtask `hash(k) mod parallelism` and store the state there. Changing the parallelism would then move almost every key, and each restored subtask would have to scan the full snapshot of every old subtask to find its keys. Flink instead inserts a fixed intermediate layer. Every key belongs to exactly one key group, computed as `murmur(hash(k)) mod maxParallelism`, and every key group belongs to exactly one subtask, computed as `keyGroup * parallelism / maxParallelism` with integer division. The second function assigns each subtask a contiguous range of key groups. Snapshots are written per key group, so a subtask restored with a different range reads exactly the key groups it now owns, as contiguous segments, from the old snapshot files.
+
+```mermaid
+flowchart LR
+    K["Record with key k"] -->|"murmur hash mod 128"| KG["Key group 77"]
+    subgraph P4["Parallelism 4: ranges of 32"]
+        S0["Subtask 0: KG 0-31"]
+        S1["Subtask 1: KG 32-63"]
+        S2["Subtask 2: KG 64-95"]
+        S3["Subtask 3: KG 96-127"]
+    end
+    subgraph P8["After rescale to 8: ranges of 16"]
+        T4["Subtask 4: KG 64-79"]
+        T5["Subtask 5: KG 80-95"]
+    end
+    KG --> S2
+    KG -.->|"same key group, new owner"| T4
+```
+*Two-level assignment with maximum parallelism 128. A key's key group never changes; only the range-to-subtask mapping does.*
+
+The correctness argument is short. The network partitioner that routes records after `keyBy` and the state backend that stores them use the same two functions, so the subtask that receives a record for key `k` is always the subtask that holds the state for `k`. Both functions depend only on the key, the maximum parallelism, and the current parallelism. A snapshot records state indexed by key group, and key group membership depends only on the key and the maximum parallelism. Therefore, as long as the maximum parallelism stays the same, any new parallelism produces a routing table and a state placement that agree, and no key's state is ever split across subtasks or lost between them. The diagram shows the consequence: key group 77 moves from subtask 2 to subtask 4, intact, and nothing else about it changes.
+
+Maximum parallelism is therefore the number of shards the state is cut into, permanently. It also caps the parallelism a keyed operator can ever run at. If not set, Flink derives it from the operator's parallelism as roughly 1.5 times the parallelism rounded up to a power of two, with a floor of 128 and a ceiling of 32,768. A job started at parallelism 10 gets 128; one started at parallelism 200 gets 512. Changing it later makes existing keyed state unrestorable, because every key's group would change.
+
+:::caution[Set maximum parallelism explicitly, once]
+Rely on the derived default and a later change to the job's initial parallelism can silently change the maximum parallelism, after which the savepoint no longer restores. Set it explicitly, per job or per operator, to a value that leaves room for growth: a few multiples of the largest parallelism you expect, chosen so that likely parallelisms divide it evenly. Very large values have a cost, since every key group carries per-group metadata in snapshots and timers, so 32,768 is not a free choice for a job that will run at 8.
+:::
+
+### Heap, RocksDB, and Disaggregated Backends
+
+A state backend decides where the working copy of keyed state lives and how it is snapshotted. Flink 2.x offers three, selected with `state.backend.type`.
+
+The `hashmap` backend, the default, keeps state as Java objects in hash tables on the JVM heap. Reads and writes are object references, with no serialization, which makes it the fastest backend per access. Its limits are the heap and the garbage collector: state of tens of gigabytes per TaskManager means long collection pauses, and a snapshot must serialize every object. To keep the synchronous part of a snapshot short, the heap backend uses copy-on-write structures, so the checkpoint thread serializes a consistent version while the task thread continues to modify the live one; memory use rises noticeably when many entries are updated while a checkpoint is being written.
+
+The `rocksdb` backend stores each key's state as serialized bytes in an embedded RocksDB instance on the TaskManager's local disk, one instance per subtask with a column family per declared state. RocksDB is a log-structured merge tree, so writes go to an in-memory memtable and are flushed to immutable sorted files (SST files) that background compaction merges; the read and write amplification this implies is analyzed in [LSM-Tree vs. B-Tree](/distributed-systems/en/data-management/storage-engines/lsm-tree-vs-b-tree/). Every access pays serialization and a native call, often an order of magnitude more CPU per access than the heap backend, in exchange for state limited by local disk rather than heap and no garbage-collection pressure from state. Its memtables and block cache are by default sized from Flink's managed memory, a fraction of TaskManager memory (`taskmanager.memory.managed.fraction`, 0.4 by default), so that RocksDB's native memory is bounded and accounted. RocksDB limits each key and value to 2^31 bytes; a `ListState` that keeps growing through merge operations can exceed it and fail only when read.
+
+The `forst` backend, added in Flink 2.0 and documented as experimental, stores SST files on remote storage such as S3 or HDFS with local disk as a cache. Because the primary copy is already in durable storage, a checkpoint does not have to upload state files, and recovery or rescaling does not have to download them before processing starts. Remote reads are slow, so ForSt is paired with an asynchronous state API in which a function issues state requests and continues with other records while they complete; the runtime preserves per-key ordering so that two records for the same key still see each other's updates in order. Mei and co-authors report up to 94% shorter checkpoints and up to 49 times faster recovery and rescaling than Flink 1.20 on their benchmarks. As of the 2.0 documentation, ForSt does not support canonical savepoints, full snapshots, or the changelog backend.
+
+| Backend | Working copy | Access cost | State size bound | Checkpoint upload | Restore or rescale | When to prefer |
+|---|---|---|---|---|---|---|
+| `hashmap` | Java objects on heap | Lowest: no serialization | Heap, practically a few GB to low tens of GB per TaskManager | Full serialization each time | Download and deserialize all owned state | Small or moderate state, latency-critical access, GC under control |
+| `rocksdb` | Serialized bytes in local LSM files | Serialization plus native call per access | Local disk | Incremental: new SST files only, if enabled | Download SST files, then process | Large state, long windows, many keys; the production default for big jobs |
+| `forst` (experimental) | SST files on remote storage, local cache | Remote latency hidden by async state API | Remote storage | Minimal, files already remote | Start against remote files, warm cache lazily | Very large state where recovery and rescale time dominate, after validating maturity |
+
+### Timers and State Time-to-Live
+
+Timers are part of keyed state. A function registers an event-time or processing-time timer for the current key and a timestamp; the runtime deduplicates by key and timestamp, so registering the same timer twice yields one firing, and stores timers in a priority queue per key group. Event-time timers fire when the operator's watermark passes their timestamp; processing-time timers fire from the wall clock. With RocksDB, timers are stored in RocksDB by default (`state.backend.rocksdb.timer-service.factory: rocksdb`); placing them on the heap is faster but makes them part of the synchronous snapshot work, and the documentation warns of checkpoint failures in combination with raw keyed state writes. Millions of timers are normal for session-like logic. What is not normal is a timer per record with distinct timestamps, which turns the timer queue into the dominant state.
+
+State that is never cleared grows forever, because keys keep arriving and nothing in the stream says a key is gone. State time-to-live (TTL) attaches an expiry to each entry, measured in processing time only, with options for whether reads or writes refresh it and whether expired-but-not-yet-removed values may be returned. Expiry is enforced lazily: an expired entry is filtered on read, but its bytes stay until a cleanup strategy removes them. The heap backend can clean a few entries incrementally on each access; RocksDB cleans during compaction through a compaction filter, so space is reclaimed only as fast as compaction visits the files; full-snapshot cleanup drops expired entries only from full snapshots, not from the working copy. TTL bounds state only if cleanup keeps up with expiry, which is a property to measure, not assume.
+
+## Snapshots in Practice: Incremental Checkpoints, Savepoints, and Rescaling
+
+The checkpoint coordinator in the JobMaster triggers checkpoint `n` at the configured interval. Sources record their positions and inject barrier `n`; each operator snapshots its state when the barrier passes it, in aligned or unaligned mode, and acknowledges with the handles of what it wrote; when every task has acknowledged, the coordinator writes the checkpoint metadata, registers it as complete, and notifies all tasks. The algorithm, its alignment modes, and the checkpoint timing parameters are analyzed in [Distributed Snapshots](/distributed-systems/en/foundations/time-and-ordering/distributed-snapshots/). What this page adds is what the snapshot of a state backend contains and how the system reuses it.
+
+### What a Checkpoint Writes
+
+Every snapshot has a synchronous phase, in which the task thread is paused while the backend fixes a consistent version of its state, and an asynchronous phase, in which another thread writes that version to checkpoint storage while processing continues. For the heap backend, the synchronous phase marks the copy-on-write version; for RocksDB, it flushes the memtable and creates a local RocksDB checkpoint, a directory of hard links to the current SST files, which takes milliseconds regardless of state size.
+
+With incremental checkpoints enabled (`execution.checkpointing.incremental: true`, off by default), the asynchronous phase uploads only SST files that no previous completed checkpoint has uploaded and refers to the rest by handle. A shared state registry in the JobMaster counts references to each uploaded file across retained checkpoints and deletes a file only when no retained checkpoint uses it. Incremental size is therefore not the logical change since the last checkpoint; it is the set of new files, which includes every file that compaction rewrote. A job that updates 1% of its keys per interval may upload far more than 1% of its state, because a compaction that merges a large level produces new files that contain mostly unchanged data. Incremental checkpoints also make restore depend on files written by many earlier checkpoints, which is why the first checkpoint after restoring in `NO_CLAIM` mode is forced to be full.
+
+The changelog state backend, available since the 1.15 release line and enabled with `state.changelog.enabled`, separates the two concerns further. Every state change is also appended to a durable changelog that is uploaded continuously; a checkpoint then needs only the changelog position plus the last materialized backend snapshot, which is refreshed periodically in the background. Checkpoints become small and frequent at the cost of writing every change twice and a longer restore, which must replay the changelog onto the materialized snapshot.
+
+### Savepoints and Program Evolution
+
+A savepoint uses the same snapshot mechanism but differs in ownership and purpose. Checkpoints are owned by Flink, retained according to configuration, and deleted as newer ones complete; their purpose is recovery of the same job. Savepoints are triggered by the operator, never deleted by Flink, and their purpose is to restart a changed job: new code, new parallelism, a new Flink version, or a different backend. The default canonical format is backend-independent and the most portable across versions; the native format, available since 1.15, is the backend's own files and is much faster to take and restore for large RocksDB state, with fewer compatibility guarantees. Stop-with-savepoint takes a savepoint and stops the job atomically, so no records are processed after the savepoint and sinks can commit their final transactions.
+
+```shell
+# Atomically take a savepoint and stop; default type is canonical
+bin/flink stop --type native --savepointPath s3://ckpt/savepoints <jobId>
+# Restart a changed job from it; NO_CLAIM (default) never deletes the savepoint
+bin/flink run -s s3://ckpt/savepoints/savepoint-ab12cd -claimMode NO_CLAIM job.jar
+# -n (allowNonRestoredState) skips state of removed operators: use only on purpose
+```
+
+State in a savepoint is mapped to the new program by operator ID. If the program does not set IDs with `uid(...)`, Flink generates them from the graph's structure, so inserting a stateless `map` upstream can change the generated IDs of every stateful operator downstream, and the restore then fails or, with `-n`, silently starts those operators with empty state. The rule is a stable `uid` on every operator, including those that look stateless. Within an operator, a state's serializer must be compatible with the one that wrote it: POJO and Avro types support adding and removing fields, while types that fall back to generic serialization through Kryo have no evolution guarantee, and the 2.0 release notes state that state compatibility between 1.x and 2.x is not guaranteed.
+
+### Rescaling Restored State
+
+Changing parallelism is a restore from a checkpoint or savepoint with a new parallelism. Keyed state is reassigned by key-group range as shown earlier. Operator state is redistributed according to how it was declared: list state is split into its elements and dealt round-robin to the new instances, union list state is sent in full to every instance so each can pick what it needs, and broadcast state is copied to every instance. The Kafka source does not rely on these for partition assignment in the current source interface; its split enumerator on the JobMaster reassigns partitions (splits) to the new readers, which restore their offsets from the snapshot.
+
+For RocksDB, rescaling is slower than a same-parallelism restore because the new subtask's range rarely matches one old instance. A subtask that takes over key groups from two old instances must download both sets of files and either open one and insert the other's keys or merge and clip them to its range, which is CPU- and I/O-heavy for large state. Flink's adaptive scheduler can rescale a running job when resources change, and the Kubernetes operator's autoscaler can choose parallelism from observed busy time and lag, but each rescale is still a stop, a restore with redistribution, and a replay from the last checkpoint.
+
+### Worked Example: Sizing a 100 GB Keyed Job
+
+Assume a fraud-feature job that keeps per-card aggregates over a sliding day: 400 million active keys at an average of 250 serialized bytes each, about 100 GB of logical state. Input is 200,000 events per second, each updating one key. The job runs at parallelism 32 with maximum parallelism 128 on the RocksDB backend with incremental checkpoints every 60 seconds. All numbers are illustrative.
+
+Each subtask owns `128 / 32 = 4` key groups and about 3.1 GB of logical state; with an assumed LSM space amplification of 1.3, each local RocksDB instance holds about 4 GB on disk. Assume that flushes and compactions produce about 6 GB of new SST files per minute across the job, roughly 190 MB per subtask per checkpoint. At an assumed 50 MB/s of upload bandwidth per subtask, the asynchronous phase takes about 4 seconds. A full checkpoint of the same job would upload 130 GB; at 32 subtasks times 50 MB/s, or 1.6 GB/s, that takes about 81 seconds and would not fit comfortably in a 60-second interval, which is why incremental checkpoints are the deciding setting for this job rather than a tuning detail.
+
+Recovery after a TaskManager loss has three parts. The restarted subtasks download their 4 GB each; at an assumed 100 MB/s per subtask that is about 40 seconds, plus an assumed 10 seconds of rescheduling. The sources then rewind to the last completed checkpoint, which in the worst case is one interval plus one checkpoint duration old, about 64 seconds. When processing resumes, the backlog is the replayed span plus the outage, `(64 + 50) * 200,000`, about 22.8 million events. If the job can process 400,000 events per second when not limited by input, the surplus of 200,000 per second drains that backlog in about 114 seconds. The end-to-end delay of results returns to normal about 164 seconds after the failure. Local recovery, which keeps a copy of the state on the TaskManager's disk, removes the download step when the same TaskManager is restarted, but not when the machine is gone; in 2.0 it is off by default (`execution.state-recovery.from-local`).
+
+Rescaling is where key groups dominate. The effective capacity of a keyed operator is set by its most loaded subtask, and with uniform load per key group the most loaded subtask owns `ceil(128 / p)` key groups. Speedup over one subtask is therefore `128 / ceil(128 / p)`, not `p`.
+
+```mermaid
+xychart-beta
+    title "Effective keyed parallelism with max parallelism 128 (uniform key groups)"
+    x-axis "Configured parallelism" [16, 24, 32, 40, 48, 64, 80, 96, 128]
+    y-axis "Effective parallelism" 0 --> 130
+    line [16, 24, 32, 40, 48, 64, 80, 96, 128]
+    line [16, 21.3, 32, 32, 42.7, 64, 64, 64, 128]
+```
+*Upper line: configured parallelism. Lower line: 128 divided by the key groups on the busiest subtask. Assumes equal load per key group, which real keys only approximate.*
+
+Going from 32 to 40 subtasks buys nothing: 128 key groups over 40 subtasks leaves some with 4, so the slowest subtask carries exactly the load it had before. Going to 48 buys 33%, not 50%: 32 subtasks get 3 key groups and 16 get 2. Going to 80 or 96 buys nothing over 64. If this job must grow beyond 64 smoothly, its maximum parallelism should have been set to a value such as 960, which 16, 24, 32, 48, 64, 80, 96, and 120 all divide, or to a much larger power of two, before the first savepoint, since it cannot be changed after.
+
+## Failure Recovery, High Availability, and End-to-End Guarantees
+
+Flink's failure model is crash-recovery of tasks plus replay. When a task fails, the JobMaster consults two policies. The restart strategy decides whether and when to restart: since Flink 1.19, a job with checkpointing enabled and no explicit strategy uses `exponential-delay`, starting at 1 second, multiplying by 1.5 with 10% jitter up to 1 minute, and resetting the backoff after an hour without failures; a job without checkpointing is not restarted. The failover strategy decides what to restart: with `region`, the scheduler restarts the pipelined region that contains the failed task, plus any regions that produced data it needs and regions that consume its output. In a streaming job all exchanges are pipelined, so a graph whose tasks are joined by an all-to-all exchange such as `keyBy` is one region and every failure restarts the whole job; the region strategy pays off in batch jobs and in streaming jobs made of pipelines connected only one-to-one, which form one region per parallel slice.
+
+Every restarted task restores its state from the latest completed checkpoint, and every source rewinds to that checkpoint's positions. The resulting guarantee is exactly-once state: each input record's effect is in the restored state once, because records before the barrier are in the snapshot and records after it are replayed. It is not exactly-once output. Records emitted between the checkpoint and the failure were already sent to the sink and will be emitted again.
+
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED
+    CREATED --> RUNNING: slots allocated, subtasks deployed
+    RUNNING --> FAILING: task failure or lost TaskManager
+    FAILING --> RESTARTING: restart strategy allows another attempt
+    RESTARTING --> RUNNING: restore latest completed checkpoint, rewind sources
+    FAILING --> FAILED: restart strategy exhausted
+    RUNNING --> CANCELLING: user cancel
+    CANCELLING --> CANCELED
+    RUNNING --> FINISHED: bounded input fully processed
+    RUNNING --> SUSPENDED: JobManager loses leadership
+    SUSPENDED --> RUNNING: new leader recovers job from HA store
+    FAILED --> [*]
+    CANCELED --> [*]
+    FINISHED --> [*]
+```
+*Job status transitions relevant to recovery. INITIALIZING and RECONCILING are omitted.*
+
+The loop through FAILING and RESTARTING is the normal recovery path, and it is also the path of a restart loop: with the default unlimited attempts, a deterministic failure keeps the job cycling there forever while reporting itself as alive. SUSPENDED is the JobManager failover path. With HA configured through ZooKeeper or Kubernetes, standby JobManagers take part in leader election (the mechanism is covered in [Failover and Leader Election](/distributed-systems/en/data-management/replication/failover-leader-election/)); a new leader reads the job graph and the pointer to the latest completed checkpoint from the HA store and resumes the job from it. Without HA, losing the JobManager loses the job, though not its checkpoints, which remain in storage and can be used to start it again by hand.
+
+End-to-end exactly-once output requires the sink to join the checkpoint. Flink's two-phase-commit sinks write records during the checkpoint interval into a transaction, pre-commit it when the barrier arrives, and commit it only after the coordinator's notification that checkpoint `n` is complete; after a crash, transactions recorded in the restored checkpoint are committed again, which the external system must treat idempotently. The Kafka sink implements this with Kafka transactions, whose mechanics are in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/), and the general protocol and its blocking window are in [Two-Phase Commit](/distributed-systems/en/coordination/distributed-transactions/two-phase-commit/). Two consequences follow. Results become visible to `read_committed` consumers only at checkpoint completion, so the checkpoint interval is now an output-latency floor. And a sink that cannot participate in transactions or idempotent upserts gives at-least-once output regardless of how Flink is configured; the categories are compared in [Delivery Semantics](/distributed-systems/en/communication/async-messaging/delivery-semantics/).
+
+The configuration below shows the settings this page discusses, with illustrative values for a large RocksDB job; the checkpoint timing keys themselves are discussed on the snapshot page.
+
+```yaml
+state.backend.type: rocksdb
+execution.checkpointing.incremental: true
+execution.checkpointing.interval: 60 s
+execution.checkpointing.dir: s3://ckpt/checkpoints
+# Fixed for the life of the state; 16, 24, 32, 48, 64, 80, 96 all divide it
+pipeline.max-parallelism: 960
+# Opt in: reuse local state copies when the same TaskManager restarts
+execution.state-recovery.from-local: true
+# Bound restarts explicitly instead of looping forever on a poison record
+restart-strategy.type: exponential-delay
+restart-strategy.exponential-delay.max-backoff: 2 min
+restart-strategy.exponential-delay.attempts-before-reset-backoff: 20
+high-availability.type: kubernetes
+high-availability.storageDir: s3://ckpt/ha
+```
+
+The values are illustrative, not recommendations. The keys follow the Flink 2.x documentation; several were renamed during the 1.x line (the checkpoint directory was `state.checkpoints.dir`), and an unknown key is ignored rather than rejected, so check each against the release in use. A maximum parallelism of 960 instead of a power of two is chosen for its many divisors, so that most parallelisms the job may run at give every subtask the same number of key groups.
+
+## Failure Modes in Production
+
+Most Flink incidents are not crashes of Flink itself. They are interactions between state size, key distribution, external systems, and the restart loop.
+
+### Unbounded State Growth
+
+Trigger: keyed state with no TTL or explicit cleanup, over a key space that keeps growing (user IDs, session IDs, request IDs used as keys for deduplication). Symptoms: checkpoint size rising week over week, local disk usage rising on TaskManagers, restore and rescale time rising with it, and eventually disk-full failures or checkpoint timeouts. Detection: checkpointed size per checkpoint and per operator in the checkpoint history, RocksDB size metrics if enabled (`state.backend.rocksdb.metrics.*`), local disk utilization. Mitigation: TTL on every state whose keys can go idle, timers that clear state at the end of a business lifecycle, and for deduplication, a TTL matched to the source's retention. Recovery: a savepoint, a code change adding TTL, and a restore; with RocksDB, space is reclaimed only as compaction runs, so disk usage falls gradually rather than at once.
+
+### Key Skew and the Single Busy Subtask
+
+Trigger: one key, or a few keys hashing into the same key group, receives a large share of traffic. Symptoms: one subtask at nearly 1,000 ms busy time while its siblings idle, backpressure upstream, rising source lag, and alignment time growing at that operator because its barriers wait behind its backlog. Detection: per-subtask busy time and records-in rate for the keyed operator; a subtask whose state size is much larger than its siblings. Mitigation: pre-aggregate before the `keyBy` (a local combine per subtask), split hot keys with a salt and merge in a second stage, or route the hot key to a dedicated path. Adding parallelism does not help, because a key never leaves its key group; the general analysis is in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/).
+
+### Restart Loops on a Poison Record
+
+Trigger: a record that deterministically throws in an operator, such as a malformed payload or a value that breaks a parser. Every restart rewinds to the last checkpoint, replays the same record, and fails again. Symptoms: job status cycling between RUNNING and RESTARTING, checkpoints no longer completing because the job never runs long enough, source lag growing, and the same exception in every attempt. Detection: the `numRestarts` metric increasing, the age of the last completed checkpoint, repeated identical exceptions in the JobManager's exception history. Mitigation: catch deserialization and parsing errors in user code and send bad records to a side output written to a dead-letter topic; set an attempt limit so that a loop becomes a page to a human instead of an invisible cycle. Recovery: deploy the fixed code from the last checkpoint or savepoint; skipping the record by moving source offsets by hand loses the guarantee for that span and should be recorded.
+
+### Exactly-Once Sink Transactions Expire During an Outage
+
+Trigger: the job is down, or cannot complete a checkpoint, for longer than the Kafka producer's transaction timeout. The Kafka broker aborts transactions that have been open longer than their timeout, and it caps the timeout a producer may request at `transaction.max.timeout.ms`, 15 minutes by default.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant F as Flink job
+    participant CK as Checkpoint storage
+    participant K as Kafka brokers
+    F->>K: Write records of interval n in transaction Tn
+    F->>K: Pre-commit Tn at barrier n
+    F->>CK: Checkpoint n completes, Tn recorded as to-commit
+    Note over F: TaskManager lost before commit of Tn is sent
+    rect rgb(70, 40, 40)
+    Note over F,K: Job down or restart looping longer than the transaction timeout
+    K->>K: Transaction coordinator aborts Tn on timeout
+    end
+    F->>CK: Restore checkpoint n
+    F->>K: Commit Tn again
+    K-->>F: Transaction no longer exists
+    Note over F,K: Records of interval n never committed, offsets already past them
+```
+*A checkpoint completed but its transaction expired before the commit reached Kafka. Timings are illustrative.*
+
+Step 3 is what makes this dangerous: checkpoint `n` recorded the source offsets after interval `n` and the obligation to commit `Tn`. When the restored job commits `Tn` in step 6, the broker has already aborted it in step 4. The source resumes after interval `n`, so interval `n`'s output is never written. Detection: commit errors or warnings in the sink after a long outage; a gap in downstream sequence numbers; consumer-side counts below source counts for the outage window. Mitigation: set the producer transaction timeout well above the longest outage you intend to survive, raise the broker cap to allow it, and alert when the job has been down or has not completed a checkpoint for a fraction of that timeout.
+
+:::danger[A long outage can turn exactly-once into silent loss]
+Exactly-once Kafka output depends on every pre-committed transaction surviving until Flink commits it. If an outage outlasts the transaction timeout, the broker discards committed-in-Flink but not-yet-committed-in-Kafka data, and the restored job does not rewrite it. Size the timeout against realistic recovery time, including restart loops and the time for a human to respond, not against the checkpoint interval.
+:::
+
+### Savepoint That Does Not Restore
+
+Trigger: an operator without a stable `uid` is moved by a code change, a state's type changes incompatibly, the maximum parallelism changes, or the job moves from 1.x to 2.x. Symptoms: the job fails at startup with an error that state cannot be mapped to any operator, or a serializer-compatibility exception for one state. Detection: run the restore in a staging environment against a copy of the production savepoint before every deploy. Mitigation: explicit IDs, schema-evolving serializers instead of generic Kryo serialization, and the State Processor API to read, transform, and rewrite a savepoint offline when a migration is unavoidable. The `-n` flag converts a mapping failure into empty state for the unmapped operator; it is the right tool for an operator that was deliberately removed and the wrong one for an error message nobody understood.
+
+### Memory Overrun of RocksDB Containers
+
+Trigger: RocksDB memory not bounded by managed memory (managed memory disabled, or many states and column families each with their own write buffers), or other native allocations growing. Symptoms: TaskManager containers killed by Kubernetes or the kernel for exceeding their memory limit, with no Java `OutOfMemoryError` and a healthy-looking heap. Detection: container restarts with reason OOMKilled, resident memory above the configured process size. Mitigation: keep `state.backend.rocksdb.memory.managed` enabled, size managed memory to the state's working set, reduce the number of declared states, and leave JVM overhead headroom for native libraries.
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Unbounded state growth | Slower checkpoints and recovery over weeks | Checkpointed size trend, local disk usage | TTL, lifecycle timers, savepoint and redeploy |
+| Key skew | One busy subtask, rising lag | Per-subtask busy time and state size | Local pre-aggregation, key salting, hot-key path |
+| Poison-record restart loop | Job alive but not progressing | `numRestarts`, age of last checkpoint | Dead-letter side output, bounded attempts |
+| Expired sink transactions | Missing output after long outage | Sink commit errors, downstream gaps | Transaction timeout above worst outage, outage alerts |
+| Unrestorable savepoint | Deploy fails at startup | Restore test in staging | Stable `uid`, evolvable serializers, State Processor API |
+| RocksDB memory overrun | Containers OOMKilled, heap healthy | Container restarts, RSS vs limit | Managed memory on, fewer states, overhead headroom |
+
+## When Flink Fits and When It Does Not
+
+Flink is the right engine when the computation is stateful per key over an unbounded stream, the state is too large or too hot for a remote database on the per-record path, and correctness under failure matters: fraud and risk features over long windows, sessionization, stream joins between event streams and changelogs, complex event processing, and continuously maintained materialized views from change data capture. It fits when event-time correctness with watermarks matters more than the simplicity of processing-time logic, and when latency targets are in the tens of milliseconds to seconds, below a micro-batch interval but above what a per-record transaction to an external store would allow.
+
+| Engine | Execution model | State location and recovery | Rescaling | When to prefer |
+|---|---|---|---|---|
+| Apache Flink | Long-running cluster, record-at-a-time pipelined dataflow | Local heap or RocksDB, or remote with ForSt; global consistent snapshots | Restore with key-group redistribution, or adaptive scheduler | Large keyed state, event-time logic, multiple sources and sinks, SQL and DataStream on one engine |
+| Kafka Streams | Library inside the application, per-partition tasks | Local RocksDB backed by compacted changelog topics, standby replicas | Consumer group rebalance moves tasks and changelogs | Kafka-in, Kafka-out processing owned by an application team, no separate cluster |
+| Spark Structured Streaming | Micro-batches on the Spark engine | State store per partition, checkpointed per batch | Fixed state partitioning set at first run | Teams already on Spark, latency of seconds acceptable, shared code with batch jobs |
+| Database or stream-native SQL views | Incremental view maintenance in a database-like system | Inside the system's storage | Managed by the system | Materialized views queried directly, where operational simplicity outweighs control |
+
+Do not use Flink for stateless transformation and routing between topics, where a consumer group of plain services or Kafka Streams has the same guarantees with far less to operate. Do not use it when the team cannot operate a stateful distributed system with savepoint discipline, HA, checkpoint storage, and on-call knowledge of its metrics; a managed offering moves the cluster work but not the state, key, and upgrade discipline described above. Do not use it when the state must be queried by other services with database semantics, because Flink's state is private to the job; write results to a store built for serving. Do not use it for request-response workloads that need a reply to each request, and do not adopt it for latency below the millisecond range, where network buffering and the buffer timeout already dominate. For small Kafka-to-Kafka jobs embedded in a service, [Kafka Streams vs. ksqlDB](/distributed-systems/en/case-studies/apache-kafka/kafka-streams-ksqldb/) covers the library alternative, and [From Hadoop to Apache Spark](/distributed-systems/en/data-processing/batch-processing/hadoop-to-spark/) covers the engine whose micro-batch model is the main alternative for teams already on Spark.
+
+:::note[Machine learning pipelines on Flink]
+Flink is often the feature-computation layer for online machine learning, computing aggregates that a model reads at inference time. Feature stores, model serving, and online inference are covered by the companion [AI Systems Architecture Handbook](https://gorkemsari.github.io/ai-systems-architecture/en/); this page covers only the streaming engine underneath.
+:::
+
+## Further Reading
+
+- Paris Carbone, Asterios Katsifodimos, Stephan Ewen, Volker Markl, Seif Haridi, and Kostas Tzoumas, *Apache Flink: Stream and Batch Processing in a Single Engine*, IEEE Data Engineering Bulletin, 2015.
+- Paris Carbone, Stephan Ewen, Gyula Fóra, Seif Haridi, Stefan Richter, and Kostas Tzoumas, *State Management in Apache Flink: Consistent Stateful Distributed Stream Processing*, PVLDB, 2017.
+- Yuan Mei, Zhaoqian Lan, Lei Huang, Yanfei Lei, Han Yin, Rui Xia, Kaitian Hu, Paris Carbone, Vasiliki Kalavri, and Feng Wang, *Disaggregated State Management in Apache Flink 2.0*, PVLDB, 2025.
+- Apache Flink documentation, *State Backends*, *Savepoints*, *Task Failure Recovery*, and *Monitoring Back Pressure*, Apache Software Foundation (current release).
+- Apache Flink, *Release Notes - Flink 2.0*, Apache Software Foundation, 2025.

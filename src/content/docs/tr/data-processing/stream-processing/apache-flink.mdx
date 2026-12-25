@@ -1,6 +1,322 @@
 ---
 title: "Apache Flink: Durumlu Akış İşlemenin Derinliği"
-description: ""
-sidebar:
-  order: 6
+description: "Flink'in keyed state'i key group'lara nasıl böldüğü; heap, RocksDB veya uzak depoda nasıl tuttuğu, snapshot'ını aldığı, yeniden ölçeklediği ve hatadan döndüğü."
+lastUpdated: 2026-12-25
 ---
+
+Apache Flink, her operatörün state'ini onu kullanan hesaplamanın hemen yanında tuttuğu dağıtık bir dataflow motorudur: bir anahtarın sayacı, açık bir oturum penceresi, bir join'in tamponlanmış tarafı ve ileride ateşlenecek timer'lar, o anahtarın kayıtlarını alan sürecin içinde yaşar. Kalıcılık her güncellemeyi bir veritabanına yazmaktan gelmez. Bütün operatör state'inin, yeniden oynatılabilir (replayable) kaynakların okuma konumlarıyla tutarlı biçimde alınan periyodik ve asenkron snapshot'larından gelir; bir hatadan sonra motor son snapshot'ı geri yükler ve girdiyi kaydedilmiş konumlardan yeniden oynatır. Program state'i, o anki anahtara bağlı yerel değişkenler olarak görür; runtime ise bu değişkenleri partition'lara böler, gerektiğinde bellekten büyük tutar, kurtarılabilir ve makineler arasında taşınabilir hale getirir.
+
+Bu mekanizma, sınırsız (unbounded) bir akış üzerindeki durumlu hesaplamanın dört gereksinimi olduğu için vardır ve durumsuz bir worker havuzu ile harici bir veritabanının ikilisi bunları aynı anda karşılayamaz. State, girdinin hızında okunup yazılmalıdır; bu çoğu zaman makine başına saniyede yüz binlerce güncelleme demektir ve kayıt başına bir ağ gidiş-dönüşünü dışarıda bırakır. Süreç ve makine kayıplarından çift sayım olmadan sağ çıkmalıdır. Girdiyle tutarlı olmalıdır: kurtarmadan sonra her kayıt, fiziksel olarak kaç kez işlenmiş olursa olsun, state'e tam bir kez yansımış olmalıdır. Ve iş paralelliğini değiştirdiğinde yeniden dağıtılabilmelidir; büyüyen bir akış daha fazla worker ister, ama zamanın başlangıcından yeniden başlatılamaz.
+
+Asıl denge, yerellik ile taşınabilirlik arasındadır. State'i hesaplamayla aynı yere koymak bellek hızında veya yerel disk hızında erişim sağlar ve veritabanını sıcak yoldan çıkarır; ama işi makineler arasında taşıyan her işlem (kurtarma, yeniden ölçekleme, sıcak bir anahtarı dengeleme) state'i de taşımak zorundadır ve bunun süresi state boyutuyla büyür. Bunun üzerine ikinci bir denge biner: checkpoint aralığı, bir hatadan sonra yeniden oynatılan girdi miktarını ve transactional sink'lerde sonuçların ne kadar süre görünmez kalacağını sınırlar; her checkpoint ise G/Ç ve koordinasyon maliyeti getirir. Flink 2.0 üçüncü bir tasarım noktası ekler: uzak depoda ayrıştırılmış (disaggregated) state. Bu tasarım hızlı kurtarma ve yeniden ölçekleme satın alır, karşılığında uzak erişim gecikmesini gizleyen asenkron bir yürütme modeli ister.
+
+Bu sayfa Flink'in runtime'ının, state modelinin, state backend'lerinin, savepoint'lerin, yeniden ölçeklemenin ve hata kurtarmanın sahibidir. Snapshot algoritmasının kendisi, yani hizalı (aligned) ve hizasız (unaligned) varyantlarıyla asenkron bariyer snapshot'lama, [Dağıtık Snapshot'lar](/distributed-systems/tr/foundations/time-and-ordering/distributed-snapshots/) sayfasında ele alınır. Olay zamanı semantiği, pencereler, watermark'lar ve tetikleyiciler [Olay Zamanı ve İşleme Zamanı](/distributed-systems/tr/data-processing/stream-processing/event-time-vs-processing-time/) ile başlayan kendi sayfalarında, Flink'in batch yürütme modu ise [Sınırlı ve Sınırsız Veri](/distributed-systems/tr/data-processing/stream-processing/bounded-vs-unbounded/) sayfasında işlenir.
+
+## Runtime Mimarisi: Programdan Çalışan Subtask'lara
+
+Bir Flink programı bir operatör grafiği tanımlar: kaynaklar, dönüşümler, anahtarlı toplamalar, sink'ler. İstemci ya da kümenin giriş noktası bunu bir `JobGraph`'a çevirir; bu grafikte, kayıtları yeniden bölümleme yapmadan bire bir aktaran ardışık operatörler tek bir task içinde birleştirilir. Operator chaining denen bu birleştirme, bir `map`'in ardından gelen bir `filter`'ın aynı thread üzerinde iki fonksiyon çağrısı olarak, aralarında serileştirme ya da tampon olmadan çalışması demektir. Zincir, kayıtların yeniden dağıtılması gereken her yerde (bir `keyBy`, bir `rebalance`, bir paralellik değişimi) ya da kullanıcı yavaş bir operatörü yalıtmak için zincirlemeyi kapattığında kırılır.
+
+JobManager koordinasyon sürecidir ve sorumlulukları ayrı üç bileşen içerir. Dispatcher iş gönderimlerini kabul eder ve her iş için bir JobMaster başlatır. ResourceManager, bir TaskManager'ın sunduğu kaynak birimi olan task slot'larının sahibidir ve slot'lar tükendiğinde Kubernetes'ten ya da YARN'dan yeni TaskManager'lar ister. JobMaster, `JobGraph`'ı her task'ın her paralel örneği için bir yürütme düğümü içeren bir `ExecutionGraph`'a genişletir, bu subtask'ları slot'lara yerleştirir ve checkpoint koordinatörünü çalıştırır. TaskManager'lar worker süreçlerdir; her biri yapılandırılmış sayıda slot sunar ve subtask'ları thread olarak çalıştırır.
+
+```mermaid
+flowchart LR
+    CL["Client or application entry point"] -->|"JobGraph"| DI["Dispatcher"]
+    DI --> JM["JobMaster: ExecutionGraph, scheduler, checkpoint coordinator"]
+    JM <-->|"slot requests"| RM["ResourceManager"]
+    RM -->|"start pods or containers"| K8["Kubernetes or YARN"]
+    JM -->|"deploy subtasks"| TM1["TaskManager 1: slots"]
+    JM -->|"deploy subtasks"| TM2["TaskManager 2: slots"]
+    TM1 <-->|"network buffers, credits"| TM2
+    TM1 -.->|"state snapshots"| DFS[("Checkpoint storage: S3, HDFS, GCS")]
+    TM2 -.->|"state snapshots"| DFS
+    JM -.->|"checkpoint metadata"| DFS
+    JM <-.->|"leader election, checkpoint pointer"| HA[("HA services: ZooKeeper or Kubernetes")]
+```
+*Flink'in kontrol düzlemi (sol ve alt) ve veri düzlemi (TaskManager'lar). Düz çizgiler kontrol mesajı veya kayıt taşır; noktalı çizgiler kalıcılık trafiği taşır.*
+
+Bu yerleşimin iki özelliği operasyonel davranışın çoğunu belirler. Birincisi, veri TaskManager'lar arasında uzun ömürlü TCP bağlantıları üzerinden doğrudan akar; JobManager veri yolunda değildir. Bu yüzden onun çökmesi yoldaki kayıtları durdurmaz, ama checkpoint'leri ve zamanlamayı durdurur; yüksek erişilebilirlik (HA) gerektirmesinin nedeni budur. İkincisi, kalıcı state iki yerde yaşar: her snapshot'ın büyük kısmını TaskManager'lar checkpoint deposuna yazar, JobMaster ise yalnızca handle'ları listeleyen küçük bir metadata dosyası yazar. Son tamamlanmış checkpoint'e işaret eden pointer HA servisinde tutulur; böylece yeni bir JobManager leader'ı failover'dan sonra onu bulabilir.
+
+Slot paylaşımı varsayılan olarak her task'ın bir subtask'ını aynı slot'a yerleştirir; dolayısıyla bir slot tek bir operatörü değil, bir pipeline diliminin tamamını (kaynak, anahtarlı toplama, sink) taşır. En paralel operatörü 32'de çalışan bir iş, kaç operatörü olursa olsun 32 slot'a ihtiyaç duyar ve yavaş bir operatör, yalnızca yerleşim yüzünden ucuz bir operatörden daha az CPU almaz. Bedeli şudur: bir slot içindeki kaynak yalıtımı yalnızca managed memory için bellek muhasebesinden ibarettir; CPU aynı JVM'deki thread'ler arasında paylaşılır.
+
+### Kredi Tabanlı Akış Kontrolü ve Backpressure'ın Yayılması
+
+Bir zincir sınırını geçen kayıtlar, her TaskManager'ın açılışta ayırdığı bir havuzdan alınan sabit boyutlu bellek segmentleri olan ağ tamponlarına (network buffer, varsayılan 32 KiB) serileştirilir. Üretici subtask, her consumer için bir subpartition içeren bir result partition'a yazar; tüketici subtask ise her üretici için bir input channel içeren bir input gate üzerinden okur. Bir tampon dolduğunda ya da varsayılanı 100 ms olan buffer timeout dolduğunda gönderilir; bu süre, düşük throughput'ta toplu gönderimin eklediği gecikmeyi sınırlar. Timeout'u sıfıra çekmek her kayıttan sonra flush demektir ve throughput buna göre düşer.
+
+Flink 1.5'ten bu yana TaskManager'lar arası aktarım kredi tabanlı akış kontrolü (credit-based flow control) kullanır. Her input channel'ın birkaç özel (exclusive) tamponu vardır ve gate'inin paylaşılan havuzundan yüzer (floating) tampon ödünç alabilir. Alıcı, kabul edebileceği tampon sayısı olan krediyi duyurur; gönderici yalnızca o kadar tampon iletir ve yanında backlog boyutunu da gönderir, böylece alıcı bekleyen işi olan kanallar için yüzer tampon isteyebilir. İki TaskManager arasındaki tek bir TCP bağlantısı üzerinde çok sayıda mantıksal kanal çoğullandığı için, aynı bağlantıdaki diğer kanalların tek bir tıkanmış kanal yüzünden durmasını engelleyen şey bu kanal başına kredidir; TCP akış kontrolüne dayanan önceki tasarımın başarısız olduğu nokta tam olarak buydu.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producer subtask
+    participant N as TCP connection
+    participant C as Consumer input channel
+    C->>N: Announce credit 2, exclusive buffers free
+    N->>P: Credit 2 for this channel
+    P->>C: Buffer 1 with backlog 5
+    P->>C: Buffer 2 with backlog 4
+    Note over P: Credit exhausted, channel waits, others on N continue
+    C->>C: Backlog seen, request floating buffers from gate pool
+    C->>N: Announce credit 3
+    N->>P: Credit 3
+    P->>C: Buffers 3 to 5
+    Note over C: Operator slow, buffers not recycled, no new credit
+    Note over P: Output buffers fill, producer blocks, upstream backpressured
+```
+*Tek bir mantıksal kanal için kredi tabanlı akış kontrolü. Sayılar örnek amaçlıdır; önemli olan şekildir.*
+
+3. ve 4. adımlar, kredilerin backpressure'ı neden yalnızca ona ihtiyaç duyan kanalla sınırladığını gösterir: üretici, paylaşılan bağlantıyı tıkamadan bu kanalda göndermeyi bırakır. Son iki not ise backpressure'ın yukarı akışa nasıl ilerlediğini gösterir. Tüketen operatör yavaşsa tamponları geri vermez ve yeni kredi duyurulmaz; üreticinin o subpartition için çıktı tamponları dolar, yeni tampon istediğinde thread'i bloklanır, kendi girdilerini okumayı bırakır ve durum kaynak Kafka'yı yoklamayı bırakana kadar adım adım yayılır. Bunun sonucunda kaynağın consumer lag'i büyür; işlenmemiş verinin birikmesi gereken doğru yer de burasıdır, çünkü Kafka onu kalıcı olarak saklar, Flink saklamaz. Genel ilke [Backpressure](/distributed-systems/tr/resilience/flow-control/backpressure/) sayfasında incelenir.
+
+Flink bunu subtask başına, saniyede toplam yaklaşık 1.000 ms eden üç metrikle ölçer: `backPressuredTimeMsPerSecond` (bir çıktı tamponu beklerken bloklu), `idleTimeMsPerSecond` (girdi beklerken) ve `busyTimeMsPerSecond` (iş yaparken). Web arayüzü bir subtask'ı, backpressure altında geçen zamanın %10 ve %50 eşiklerine göre OK, LOW veya HIGH olarak etiketler. Darboğaz, backpressure altındaki bir zincirin aşağı akışında backpressure altında değil de meşgul (busy) olan ilk operatördür.
+
+:::tip[Backpressure belirtidir; busy teşhistir]
+Kaynak üzerindeki HIGH backpressure etiketi kaynak hakkında hiçbir şey söylemez. Grafiği aşağı akış yönünde, busy süresi saniyede 1.000 ms'ye yakın olan ilk task'a kadar izleyin; profillenecek ya da ölçeklenecek operatör odur. O task'ın her subtask'ı meşgulse paralellik ekleyin. Yalnızca bir subtask meşgulse paralellik eklemek işe yaramaz: sorun aşağıda hata modları altında ele alınan anahtar dengesizliğidir (key skew).
+:::
+
+## Keyed State: Key Group'lar, State Backend'leri ve Timer'lar
+
+Flink, bir `keyBy` akışının o anki anahtarına bağlı olan keyed state ile bir operatörün paralel örneğine bağlı olan operator state'i birbirinden ayırır (bir Kafka kaynağına atanmış partition'lar ve offset'ler standart örnektir). Keyed state birkaç biçimde gelir: `ValueState` anahtar başına tek bir değer, `ListState` sonuna eklenebilen bir liste, `MapState` girdileri tek tek saklanan bir map tutar; reducing ve aggregating state'ler ise eklenen her değeri bir akümülatöre katlar. Bir fonksiyon `state.value()` çağırdığında runtime, o anda işlenmekte olan kaydın anahtarına ait girdiyi okur; program hiçbir zaman başka bir anahtarın state'ine erişmez. State'i bölümlenebilir kılan şey bu kısıtlamadır.
+
+### Key Group'lar: State Paralellik Değişikliklerinden Nasıl Sağ Çıkar
+
+Saf bir tasarım, `k` anahtarını `hash(k) mod parallelism` subtask'ına atayıp state'i orada saklardı. O zaman paralelliği değiştirmek neredeyse her anahtarı taşır ve geri yüklenen her subtask, kendi anahtarlarını bulmak için her eski subtask'ın tam snapshot'ını taramak zorunda kalırdı. Flink bunun yerine sabit bir ara katman ekler. Her anahtar tam olarak bir key group'a aittir ve bu `murmur(hash(k)) mod maxParallelism` ile hesaplanır; her key group da tam olarak bir subtask'a aittir ve bu, tamsayı bölmesiyle `keyGroup * parallelism / maxParallelism` olarak hesaplanır. İkinci fonksiyon her subtask'a ardışık bir key group aralığı atar. Snapshot'lar key group başına yazılır; böylece farklı bir aralıkla geri yüklenen bir subtask, eski snapshot dosyalarından yalnızca artık sahibi olduğu key group'ları, ardışık segmentler halinde okur.
+
+```mermaid
+flowchart LR
+    K["Record with key k"] -->|"murmur hash mod 128"| KG["Key group 77"]
+    subgraph P4["Parallelism 4: ranges of 32"]
+        S0["Subtask 0: KG 0-31"]
+        S1["Subtask 1: KG 32-63"]
+        S2["Subtask 2: KG 64-95"]
+        S3["Subtask 3: KG 96-127"]
+    end
+    subgraph P8["After rescale to 8: ranges of 16"]
+        T4["Subtask 4: KG 64-79"]
+        T5["Subtask 5: KG 80-95"]
+    end
+    KG --> S2
+    KG -.->|"same key group, new owner"| T4
+```
+*Maksimum paralellik 128 iken iki seviyeli atama. Bir anahtarın key group'u hiç değişmez; değişen yalnızca aralıktan subtask'a eşlemedir.*
+
+Doğruluk argümanı kısadır. `keyBy`'dan sonra kayıtları yönlendiren ağ partitioner'ı ile onları saklayan state backend aynı iki fonksiyonu kullanır; dolayısıyla `k` anahtarı için bir kayıt alan subtask, her zaman `k`'nin state'ini tutan subtask'tır. İki fonksiyon da yalnızca anahtara, maksimum paralelliğe ve o anki paralelliğe bağlıdır. Bir snapshot state'i key group'a göre indeksli kaydeder ve key group üyeliği yalnızca anahtara ve maksimum paralelliğe bağlıdır. Bu nedenle maksimum paralellik aynı kaldığı sürece her yeni paralellik, birbiriyle uyuşan bir yönlendirme tablosu ve state yerleşimi üretir; hiçbir anahtarın state'i subtask'lar arasında bölünmez ya da aralarında kaybolmaz. Diyagram bunun sonucunu gösterir: key group 77, subtask 2'den subtask 4'e bütün halinde taşınır ve onunla ilgili başka hiçbir şey değişmez.
+
+Dolayısıyla maksimum paralellik, state'in kalıcı olarak kesildiği shard sayısıdır. Aynı zamanda anahtarlı bir operatörün ulaşabileceği paralelliğin üst sınırıdır. Ayarlanmazsa Flink onu operatörün paralelliğinden türetir: kabaca paralelliğin 1,5 katı, ikinin kuvvetine yuvarlanmış, alt sınırı 128 ve üst sınırı 32.768 olan bir değer. Paralellik 10 ile başlatılan bir iş 128, paralellik 200 ile başlatılan bir iş 512 alır. Sonradan değiştirmek mevcut keyed state'i geri yüklenemez hale getirir, çünkü her anahtarın key group'u değişir.
+
+:::caution[Maksimum paralelliği açıkça ve bir kez ayarlayın]
+Türetilmiş varsayılana güvenirseniz, işin başlangıç paralelliğinde sonradan yapılan bir değişiklik maksimum paralelliği sessizce değiştirebilir ve ardından savepoint geri yüklenmez. Onu iş başına veya operatör başına, büyümeye yer bırakan bir değere açıkça ayarlayın: beklediğiniz en büyük paralelliğin birkaç katı, olası paralelliklerin tam böleceği şekilde seçilmiş bir değer. Çok büyük değerlerin de maliyeti vardır, çünkü her key group snapshot'larda ve timer'larda key group başına metadata taşır; bu yüzden 8'de çalışacak bir iş için 32.768 bedava bir seçim değildir.
+:::
+
+### Heap, RocksDB ve Ayrıştırılmış Backend'ler
+
+Bir state backend, keyed state'in çalışan kopyasının nerede yaşadığına ve snapshot'ının nasıl alındığına karar verir. Flink 2.x, `state.backend.type` ile seçilen üç backend sunar.
+
+Varsayılan olan `hashmap` backend'i, state'i JVM heap'inde hash tablolarında Java nesneleri olarak tutar. Okuma ve yazmalar nesne referanslarıdır, serileştirme yoktur; bu da onu erişim başına en hızlı backend yapar. Sınırları heap ve çöp toplayıcıdır: TaskManager başına onlarca gigabaytlık state uzun toplama duraklamaları demektir ve bir snapshot her nesneyi serileştirmek zorundadır. Snapshot'ın senkron kısmını kısa tutmak için heap backend'i copy-on-write yapılar kullanır; checkpoint thread'i tutarlı bir sürümü serileştirirken task thread'i canlı sürümü değiştirmeye devam eder. Bir checkpoint yazılırken çok sayıda girdi güncellenirse bellek kullanımı belirgin biçimde artar.
+
+`rocksdb` backend'i her anahtarın state'ini TaskManager'ın yerel diskindeki gömülü bir RocksDB örneğinde serileştirilmiş baytlar olarak saklar; subtask başına bir örnek ve tanımlanan her state için bir column family vardır. RocksDB bir log-structured merge ağacıdır: yazmalar bellekteki bir memtable'a gider ve arka plan compaction'ının birleştirdiği değişmez sıralı dosyalara (SST dosyaları) flush edilir; bunun getirdiği okuma ve yazma çoğaltması [LSM-Tree ve B-Tree](/distributed-systems/tr/data-management/storage-engines/lsm-tree-vs-b-tree/) sayfasında incelenir. Her erişim serileştirme ve bir native çağrı maliyeti öder, bu da çoğu zaman heap backend'ine göre erişim başına bir büyüklük mertebesi daha fazla CPU demektir; karşılığında state heap ile değil yerel diskle sınırlanır ve state kaynaklı çöp toplama baskısı ortadan kalkar. Memtable'ları ve block cache'i varsayılan olarak Flink'in managed memory'sinden, yani TaskManager belleğinin bir oranından (`taskmanager.memory.managed.fraction`, varsayılan 0,4) boyutlandırılır; böylece RocksDB'nin native belleği sınırlı ve hesaba katılmış olur. RocksDB her anahtar ve değeri 2^31 baytla sınırlar; merge işlemleriyle büyümeye devam eden bir `ListState` bu sınırı aşabilir ve bu ancak okunduğunda hata verir.
+
+Flink 2.0 ile gelen ve dokümantasyonda deneysel olarak belirtilen `forst` backend'i, SST dosyalarını S3 veya HDFS gibi uzak depolarda saklar ve yerel diski önbellek olarak kullanır. Birincil kopya zaten kalıcı depoda olduğundan, bir checkpoint'in state dosyalarını yüklemesi, kurtarma ya da yeniden ölçeklemenin de işlemeye başlamadan önce onları indirmesi gerekmez. Uzak okumalar yavaş olduğundan ForSt, bir fonksiyonun state isteklerini gönderip bunlar tamamlanırken başka kayıtlarla devam ettiği asenkron bir state API'siyle eşleştirilir; runtime anahtar başına sıralamayı korur, böylece aynı anahtara ait iki kayıt birbirinin güncellemelerini yine sırayla görür. Mei ve arkadaşları, kendi benchmark'larında Flink 1.20'ye göre %94'e varan oranda daha kısa checkpoint'ler ve 49 kata varan oranda daha hızlı kurtarma ve yeniden ölçekleme raporlar. 2.0 dokümantasyonu itibarıyla ForSt; canonical savepoint'leri, tam snapshot'ları ve changelog backend'ini desteklemez.
+
+| Backend | Çalışan kopya | Erişim maliyeti | State boyutu sınırı | Checkpoint yüklemesi | Geri yükleme veya yeniden ölçekleme | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|---|
+| `hashmap` | Heap'te Java nesneleri | En düşük: serileştirme yok | Heap; pratikte TaskManager başına birkaç GB ile birkaç on GB arası | Her seferinde tam serileştirme | Sahip olunan tüm state'i indir ve deserialize et | Küçük veya orta state, gecikmeye kritik erişim, GC kontrol altında |
+| `rocksdb` | Yerel LSM dosyalarında serileştirilmiş baytlar | Erişim başına serileştirme ve native çağrı | Yerel disk | Etkinse artımlı: yalnızca yeni SST dosyaları | SST dosyalarını indir, sonra işle | Büyük state, uzun pencereler, çok sayıda anahtar; büyük işler için üretim varsayılanı |
+| `forst` (deneysel) | Uzak depoda SST dosyaları, yerel önbellek | Uzak gecikme asenkron state API ile gizlenir | Uzak depo | Asgari, dosyalar zaten uzakta | Uzak dosyalarla başla, önbelleği tembelce ısıt | Kurtarma ve yeniden ölçekleme süresinin baskın olduğu çok büyük state, olgunluk doğrulandıktan sonra |
+
+### Timer'lar ve State Yaşam Süresi
+
+Timer'lar keyed state'in parçasıdır. Bir fonksiyon o anki anahtar ve bir zaman damgası için olay zamanı ya da işleme zamanı timer'ı kaydeder; runtime anahtar ve zaman damgasına göre tekilleştirir, yani aynı timer'ı iki kez kaydetmek tek bir ateşleme üretir, ve timer'ları key group başına bir öncelik kuyruğunda saklar. Olay zamanı timer'ları operatörün watermark'ı zaman damgalarını geçtiğinde, işleme zamanı timer'ları ise duvar saatiyle ateşlenir. RocksDB ile timer'lar varsayılan olarak RocksDB'de saklanır (`state.backend.rocksdb.timer-service.factory: rocksdb`); onları heap'e koymak daha hızlıdır ama senkron snapshot işinin parçası yapar ve dokümantasyon, ham (raw) keyed state yazımlarıyla birlikte checkpoint hatalarına karşı uyarır. Oturuma benzer mantıklarda milyonlarca timer olağandır. Olağan olmayan, farklı zaman damgalarıyla kayıt başına bir timer'dır; bu, timer kuyruğunu baskın state'e dönüştürür.
+
+Hiç temizlenmeyen state sonsuza kadar büyür, çünkü anahtarlar gelmeye devam eder ve akıştaki hiçbir şey bir anahtarın bittiğini söylemez. State yaşam süresi (TTL), her girdiye yalnızca işleme zamanıyla ölçülen bir son kullanma süresi ekler; okumaların mı yazmaların mı bu süreyi yenileyeceğine ve süresi dolmuş ama henüz silinmemiş değerlerin döndürülüp döndürülemeyeceğine dair seçenekler vardır. Süre dolumu tembel biçimde uygulanır: süresi dolmuş bir girdi okumada filtrelenir, ama baytları bir temizleme stratejisi onları silene kadar kalır. Heap backend'i her erişimde birkaç girdiyi artımlı olarak temizleyebilir; RocksDB bir compaction filter aracılığıyla compaction sırasında temizler, dolayısıyla alan ancak compaction dosyaları ziyaret ettikçe geri kazanılır; tam snapshot temizliği ise süresi dolmuş girdileri çalışan kopyadan değil, yalnızca tam snapshot'lardan düşürür. TTL, state'i ancak temizlik süre dolumuna yetişirse sınırlar ve bu varsayılacak değil ölçülecek bir özelliktir.
+
+## Pratikte Snapshot'lar: Artımlı Checkpoint'ler, Savepoint'ler ve Yeniden Ölçekleme
+
+JobMaster'daki checkpoint koordinatörü, yapılandırılmış aralıkla `n` numaralı checkpoint'i tetikler. Kaynaklar konumlarını kaydeder ve `n` bariyerini akışa enjekte eder; her operatör bariyer kendisinden geçtiğinde, hizalı ya da hizasız modda, state'inin snapshot'ını alır ve yazdıklarının handle'larıyla onay verir; her task onay verdiğinde koordinatör checkpoint metadata'sını yazar, checkpoint'i tamamlanmış olarak kaydeder ve tüm task'ları bilgilendirir. Algoritma, hizalama modları ve checkpoint zamanlama parametreleri [Dağıtık Snapshot'lar](/distributed-systems/tr/foundations/time-and-ordering/distributed-snapshots/) sayfasında incelenir. Bu sayfanın eklediği şey, bir state backend'inin snapshot'ının neyi içerdiği ve sistemin onu nasıl yeniden kullandığıdır.
+
+### Bir Checkpoint Neyi Yazar
+
+Her snapshot'ın iki aşaması vardır. Senkron aşamada task thread'i durdurulur ve backend state'inin tutarlı bir sürümünü sabitler; asenkron aşamada başka bir thread bu sürümü checkpoint deposuna yazarken işleme devam eder. Heap backend'inde senkron aşama copy-on-write sürümünü işaretler; RocksDB'de ise memtable'ı flush eder ve mevcut SST dosyalarına hard link'lerden oluşan bir dizin olan yerel bir RocksDB checkpoint'i oluşturur; bu, state boyutundan bağımsız olarak milisaniyeler sürer.
+
+Artımlı checkpoint'ler etkinleştirildiğinde (`execution.checkpointing.incremental: true`, varsayılan kapalı) asenkron aşama yalnızca daha önce tamamlanmış hiçbir checkpoint'in yüklemediği SST dosyalarını yükler ve geri kalanlara handle ile atıfta bulunur. JobMaster'daki paylaşılan bir state kaydı (shared state registry), saklanan checkpoint'ler boyunca yüklenmiş her dosyaya yapılan referansları sayar ve bir dosyayı ancak saklanan hiçbir checkpoint onu kullanmadığında siler. Dolayısıyla artımlı boyut, son checkpoint'ten bu yana olan mantıksal değişiklik değildir; compaction'ın yeniden yazdığı her dosya dahil, yeni dosyaların kümesidir. Her aralıkta anahtarlarının %1'ini güncelleyen bir iş, state'inin %1'inden çok daha fazlasını yükleyebilir, çünkü büyük bir seviyeyi birleştiren bir compaction çoğunlukla değişmemiş veri içeren yeni dosyalar üretir. Artımlı checkpoint'ler ayrıca geri yüklemeyi birçok eski checkpoint'in yazdığı dosyalara bağımlı kılar; `NO_CLAIM` modunda geri yüklemeden sonraki ilk checkpoint'in tam olmaya zorlanmasının nedeni budur.
+
+1.15 sürüm serisinden bu yana mevcut olan ve `state.changelog.enabled` ile etkinleştirilen changelog state backend'i, iki kaygıyı daha da ayırır. Her state değişikliği ayrıca sürekli yüklenen kalıcı bir changelog'a eklenir; bir checkpoint'in ihtiyacı bu durumda yalnızca changelog konumu ile arka planda periyodik olarak yenilenen son materialize edilmiş backend snapshot'ıdır. Checkpoint'ler küçük ve sık hale gelir; bedeli her değişikliği iki kez yazmak ve changelog'u materialize edilmiş snapshot üzerine yeniden oynatması gereken daha uzun bir geri yüklemedir.
+
+### Savepoint'ler ve Programın Evrimi
+
+Bir savepoint aynı snapshot mekanizmasını kullanır ama sahiplik ve amaç bakımından farklıdır. Checkpoint'lerin sahibi Flink'tir; yapılandırmaya göre saklanır ve yenileri tamamlandıkça silinir; amaçları aynı işin kurtarılmasıdır. Savepoint'leri operatör tetikler, Flink onları hiçbir zaman silmez ve amaçları değişmiş bir işi yeniden başlatmaktır: yeni kod, yeni paralellik, yeni bir Flink sürümü ya da farklı bir backend. Varsayılan canonical format backend'den bağımsızdır ve sürümler arasında en taşınabilir olandır; 1.15'ten beri mevcut olan native format ise backend'in kendi dosyalarıdır, büyük RocksDB state'i için alınması ve geri yüklenmesi çok daha hızlıdır ama daha az uyumluluk garantisi sunar. Stop-with-savepoint, bir savepoint alıp işi atomik olarak durdurur; böylece savepoint'ten sonra hiçbir kayıt işlenmez ve sink'ler son transaction'larını commit edebilir.
+
+```shell
+# Atomically take a savepoint and stop; default type is canonical
+bin/flink stop --type native --savepointPath s3://ckpt/savepoints <jobId>
+# Restart a changed job from it; NO_CLAIM (default) never deletes the savepoint
+bin/flink run -s s3://ckpt/savepoints/savepoint-ab12cd -claimMode NO_CLAIM job.jar
+# -n (allowNonRestoredState) skips state of removed operators: use only on purpose
+```
+
+Bir savepoint'teki state, yeni programa operatör ID'siyle eşlenir. Program ID'leri `uid(...)` ile ayarlamazsa Flink onları grafiğin yapısından üretir; bu yüzden yukarı akışa durumsuz bir `map` eklemek, aşağı akıştaki her durumlu operatörün üretilmiş ID'sini değiştirebilir ve geri yükleme ya başarısız olur ya da `-n` ile bu operatörleri sessizce boş state'le başlatır. Kural, durumsuz görünenler dahil her operatöre kararlı bir `uid` vermektir. Bir operatör içinde, bir state'in serializer'ı onu yazan serializer ile uyumlu olmalıdır: POJO ve Avro tipleri alan ekleme ve çıkarmayı destekler, Kryo üzerinden genel serileştirmeye düşen tiplerin ise hiçbir evrim garantisi yoktur; 2.0 sürüm notları da 1.x ile 2.x arasında state uyumluluğunun garanti edilmediğini belirtir.
+
+### Geri Yüklenen State'in Yeniden Ölçeklenmesi
+
+Paralelliği değiştirmek, bir checkpoint'ten veya savepoint'ten yeni bir paralellikle geri yüklemektir. Keyed state, daha önce gösterildiği gibi key group aralığına göre yeniden atanır. Operator state ise nasıl tanımlandığına göre yeniden dağıtılır: list state elemanlarına ayrılır ve yeni örneklere sırayla dağıtılır, union list state her örneğe bütünüyle gönderilir ve her biri ihtiyacını seçer, broadcast state ise her örneğe kopyalanır. Kafka kaynağı, güncel kaynak arayüzünde partition ataması için bunlara dayanmaz; JobMaster'daki split enumerator'ı partition'ları (split'leri) yeni okuyuculara yeniden atar, onlar da offset'lerini snapshot'tan geri yükler.
+
+RocksDB'de yeniden ölçekleme, aynı paralellikle geri yüklemeden daha yavaştır, çünkü yeni subtask'ın aralığı nadiren tek bir eski örnekle örtüşür. İki eski örnekten key group devralan bir subtask, her iki dosya kümesini de indirmeli ve ya birini açıp diğerinin anahtarlarını içine eklemeli ya da onları birleştirip kendi aralığına kırpmalıdır; bu, büyük state için CPU ve G/Ç açısından ağır bir iştir. Flink'in adaptive scheduler'ı kaynaklar değiştiğinde çalışan bir işi yeniden ölçekleyebilir, Kubernetes operatörünün autoscaler'ı da gözlenen busy süresinden ve lag'den paralellik seçebilir; ama her yeniden ölçekleme yine bir durdurma, yeniden dağıtımla bir geri yükleme ve son checkpoint'ten bir yeniden oynatmadır.
+
+### Örnek Hesap: 100 GB'lık Anahtarlı Bir İşin Boyutlandırılması
+
+Kart başına bir günlük kayan toplamlar tutan bir dolandırıcılık özellik işi varsayalım: ortalama 250 serileştirilmiş bayt boyutunda 400 milyon aktif anahtar, yaklaşık 100 GB mantıksal state. Girdi saniyede 200.000 olaydır ve her olay bir anahtarı günceller. İş, RocksDB backend'i üzerinde, maksimum paralellik 128 ve paralellik 32 ile, her 60 saniyede bir artımlı checkpoint alarak çalışır. Tüm sayılar örnek amaçlıdır.
+
+Her subtask `128 / 32 = 4` key group'a ve yaklaşık 3,1 GB mantıksal state'e sahiptir; varsayılan 1,3'lük bir LSM alan çoğaltmasıyla her yerel RocksDB örneği diskte yaklaşık 4 GB tutar. Flush'ların ve compaction'ların iş genelinde dakikada yaklaşık 6 GB yeni SST dosyası ürettiğini, yani checkpoint başına subtask başına kabaca 190 MB ürettiğini varsayalım. Subtask başına varsayılan 50 MB/s yükleme bant genişliğiyle asenkron aşama yaklaşık 4 saniye sürer. Aynı işin tam bir checkpoint'i 130 GB yüklerdi; 32 subtask çarpı 50 MB/s, yani 1,6 GB/s ile bu yaklaşık 81 saniye sürer ve 60 saniyelik bir aralığa rahatça sığmaz. Bu iş için artımlı checkpoint'lerin bir ince ayar değil belirleyici ayar olmasının nedeni budur.
+
+Bir TaskManager kaybından sonra kurtarmanın üç parçası vardır. Yeniden başlatılan subtask'lar her biri 4 GB'ını indirir; subtask başına varsayılan 100 MB/s ile bu yaklaşık 40 saniyedir, buna varsayılan 10 saniyelik yeniden zamanlama eklenir. Ardından kaynaklar son tamamlanmış checkpoint'e geri sarılır; bu checkpoint en kötü durumda bir aralık artı bir checkpoint süresi, yani yaklaşık 64 saniye eskidir. İşleme yeniden başladığında birikmiş iş, yeniden oynatılan aralık artı kesinti kadardır: `(64 + 50) * 200,000`, yaklaşık 22,8 milyon olay. İş, girdiyle sınırlı olmadığında saniyede 400.000 olay işleyebiliyorsa, saniyede 200.000'lik fazlalık bu birikimi yaklaşık 114 saniyede eritir. Sonuçların uçtan uca gecikmesi, hatadan yaklaşık 164 saniye sonra normale döner. State'in bir kopyasını TaskManager'ın diskinde tutan yerel kurtarma (local recovery), aynı TaskManager yeniden başlatıldığında indirme adımını ortadan kaldırır, ama makine gittiğinde kaldırmaz; 2.0'da varsayılan olarak kapalıdır (`execution.state-recovery.from-local`).
+
+Key group'ların baskın olduğu yer yeniden ölçeklemedir. Anahtarlı bir operatörün etkin kapasitesini en yüklü subtask'ı belirler; key group başına yük eşitse en yüklü subtask `ceil(128 / p)` key group'a sahiptir. Dolayısıyla tek bir subtask'a göre hızlanma `p` değil, `128 / ceil(128 / p)`'dir.
+
+```mermaid
+xychart-beta
+    title "Effective keyed parallelism with max parallelism 128 (uniform key groups)"
+    x-axis "Configured parallelism" [16, 24, 32, 40, 48, 64, 80, 96, 128]
+    y-axis "Effective parallelism" 0 --> 130
+    line [16, 24, 32, 40, 48, 64, 80, 96, 128]
+    line [16, 21.3, 32, 32, 42.7, 64, 64, 64, 128]
+```
+*Üst çizgi: yapılandırılmış paralellik. Alt çizgi: 128'in en meşgul subtask'taki key group sayısına bölümü. Key group başına eşit yük varsayılır; gerçek anahtarlar buna yalnızca yaklaşır.*
+
+32'den 40 subtask'a çıkmak hiçbir şey kazandırmaz: 40 subtask'a dağıtılan 128 key group bazılarına 4 tane bırakır, dolayısıyla en yavaş subtask önceki yükünün aynısını taşır. 48'e çıkmak %50 değil %33 kazandırır: 32 subtask 3, 16 subtask 2 key group alır. 80'e veya 96'ya çıkmak 64'e göre hiçbir şey kazandırmaz. Bu iş 64'ün ötesine sorunsuzca büyümek zorundaysa, maksimum paralelliği ilk savepoint'ten önce 960 gibi bir değere (16, 24, 32, 48, 64, 80, 96 ve 120'nin hepsi tam böler) ya da çok daha büyük bir ikinin kuvvetine ayarlanmalıydı, çünkü sonradan değiştirilemez.
+
+## Hata Kurtarma, Yüksek Erişilebilirlik ve Uçtan Uca Garantiler
+
+Flink'in hata modeli, task'ların çökme-kurtarma (crash-recovery) modeli artı yeniden oynatmadır. Bir task başarısız olduğunda JobMaster iki politikaya başvurur. Yeniden başlatma stratejisi (restart strategy) yeniden başlatılıp başlatılmayacağına ve ne zaman başlatılacağına karar verir: Flink 1.19'dan bu yana checkpoint'i etkin olan ve açık bir strateji tanımlamayan bir iş `exponential-delay` kullanır; 1 saniyeden başlar, %10 jitter ile 1,5 katına çıkarak 1 dakikaya kadar uzar ve bir saat hatasız geçtiğinde backoff'u sıfırlar. Checkpoint'i olmayan bir iş yeniden başlatılmaz. Failover stratejisi neyin yeniden başlatılacağına karar verir: `region` ile zamanlayıcı başarısız task'ı içeren pipelined bölgeyi, ayrıca onun ihtiyaç duyduğu veriyi üreten bölgeleri ve çıktısını tüketen bölgeleri yeniden başlatır. Bir streaming işinde tüm veri alışverişleri pipelined'dır; dolayısıyla task'ları `keyBy` gibi herkesten herkese (all-to-all) bir alışverişle bağlanan bir grafik tek bir bölgedir ve her hata tüm işi yeniden başlatır. Region stratejisinin karşılığı batch işlerde ve yalnızca bire bir bağlantılarla kurulmuş, her paralel dilimi ayrı bir bölge oluşturan pipeline'lardan oluşan streaming işlerinde alınır.
+
+Yeniden başlatılan her task state'ini son tamamlanmış checkpoint'ten geri yükler ve her kaynak o checkpoint'in konumlarına geri sarılır. Ortaya çıkan garanti exactly-once state'tir: her girdi kaydının etkisi geri yüklenen state'te bir kez bulunur, çünkü bariyerden önceki kayıtlar snapshot'tadır, sonrakiler ise yeniden oynatılır. Bu exactly-once çıktı değildir. Checkpoint ile hata arasında üretilen kayıtlar zaten sink'e gönderilmiştir ve yeniden üretilecektir.
+
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED
+    CREATED --> RUNNING: slots allocated, subtasks deployed
+    RUNNING --> FAILING: task failure or lost TaskManager
+    FAILING --> RESTARTING: restart strategy allows another attempt
+    RESTARTING --> RUNNING: restore latest completed checkpoint, rewind sources
+    FAILING --> FAILED: restart strategy exhausted
+    RUNNING --> CANCELLING: user cancel
+    CANCELLING --> CANCELED
+    RUNNING --> FINISHED: bounded input fully processed
+    RUNNING --> SUSPENDED: JobManager loses leadership
+    SUSPENDED --> RUNNING: new leader recovers job from HA store
+    FAILED --> [*]
+    CANCELED --> [*]
+    FINISHED --> [*]
+```
+*Kurtarmayla ilgili iş durumu geçişleri. INITIALIZING ve RECONCILING gösterilmemiştir.*
+
+FAILING ve RESTARTING üzerinden geçen döngü normal kurtarma yoludur ve aynı zamanda bir yeniden başlatma döngüsünün de yoludur: varsayılan sınırsız deneme sayısıyla deterministik bir hata, işi kendini canlı olarak raporlarken orada sonsuza dek döndürür. SUSPENDED, JobManager failover yoludur. HA, ZooKeeper veya Kubernetes üzerinden yapılandırıldığında yedek JobManager'lar leader seçimine katılır (mekanizma [Failover ve Leader Seçimi](/distributed-systems/tr/data-management/replication/failover-leader-election/) sayfasında ele alınır); yeni leader iş grafiğini ve son tamamlanmış checkpoint'in pointer'ını HA deposundan okur ve işi oradan sürdürür. HA olmadan JobManager'ı kaybetmek işi kaybettirir, ama checkpoint'lerini kaybettirmez; onlar depoda kalır ve işi elle yeniden başlatmak için kullanılabilir.
+
+Uçtan uca exactly-once çıktı, sink'in checkpoint'e katılmasını gerektirir. Flink'in iki aşamalı commit sink'leri, checkpoint aralığı boyunca kayıtları bir transaction'a yazar, bariyer geldiğinde onu pre-commit eder ve ancak koordinatör `n` checkpoint'inin tamamlandığını bildirdikten sonra commit eder; bir çöküşten sonra geri yüklenen checkpoint'te kayıtlı transaction'lar yeniden commit edilir ve harici sistem bunu idempotent biçimde ele almalıdır. Kafka sink'i bunu, mekaniği [Exactly-Once Semantiği](/distributed-systems/tr/case-studies/apache-kafka/exactly-once-semantics/) sayfasında anlatılan Kafka transaction'larıyla uygular; genel protokol ve bloklama penceresi ise [İki Aşamalı Commit](/distributed-systems/tr/coordination/distributed-transactions/two-phase-commit/) sayfasındadır. Bundan iki sonuç çıkar. Sonuçlar `read_committed` consumer'lara ancak checkpoint tamamlandığında görünür olur; dolayısıyla checkpoint aralığı artık çıktı gecikmesinin alt sınırıdır. Ve transaction'lara ya da idempotent upsert'lere katılamayan bir sink, Flink nasıl yapılandırılırsa yapılandırılsın at-least-once çıktı verir; bu kategoriler [Teslimat Semantiği](/distributed-systems/tr/communication/async-messaging/delivery-semantics/) sayfasında karşılaştırılır.
+
+Aşağıdaki yapılandırma bu sayfada tartışılan ayarları, büyük bir RocksDB işi için örnek değerlerle gösterir; checkpoint zamanlama anahtarlarının kendisi snapshot sayfasında tartışılır.
+
+```yaml
+state.backend.type: rocksdb
+execution.checkpointing.incremental: true
+execution.checkpointing.interval: 60 s
+execution.checkpointing.dir: s3://ckpt/checkpoints
+# Fixed for the life of the state; 16, 24, 32, 48, 64, 80, 96 all divide it
+pipeline.max-parallelism: 960
+# Opt in: reuse local state copies when the same TaskManager restarts
+execution.state-recovery.from-local: true
+# Bound restarts explicitly instead of looping forever on a poison record
+restart-strategy.type: exponential-delay
+restart-strategy.exponential-delay.max-backoff: 2 min
+restart-strategy.exponential-delay.attempts-before-reset-backoff: 20
+high-availability.type: kubernetes
+high-availability.storageDir: s3://ckpt/ha
+```
+
+Değerler örnek amaçlıdır, öneri değildir. Anahtarlar Flink 2.x dokümantasyonunu izler; bunların birçoğu 1.x serisi boyunca yeniden adlandırıldı (checkpoint dizini `state.checkpoints.dir` idi) ve bilinmeyen bir anahtar reddedilmez, yok sayılır; bu yüzden her birini kullanılan sürüme göre kontrol edin. İkinin kuvveti yerine 960'lık bir maksimum paralellik, çok sayıda böleni olduğu için seçilmiştir; böylece işin çalışabileceği paralelliklerin çoğunda her subtask aynı sayıda key group alır.
+
+## Üretimdeki Hata Modları
+
+Flink olaylarının çoğu Flink'in kendisinin çökmesi değildir. State boyutu, anahtar dağılımı, harici sistemler ve yeniden başlatma döngüsü arasındaki etkileşimlerdir.
+
+### Sınırsız State Büyümesi
+
+Tetikleyici: sürekli büyüyen bir anahtar uzayı (kullanıcı ID'leri, oturum ID'leri, tekilleştirme için anahtar olarak kullanılan istek ID'leri) üzerinde TTL'i ya da açık temizliği olmayan keyed state. Belirtiler: checkpoint boyutunun haftadan haftaya artması, TaskManager'larda yerel disk kullanımının artması, geri yükleme ve yeniden ölçekleme süresinin de onunla birlikte uzaması ve sonunda disk dolu hataları ya da checkpoint zaman aşımları. Tespit: checkpoint geçmişinde checkpoint başına ve operatör başına checkpoint edilen boyut, etkinse RocksDB boyut metrikleri (`state.backend.rocksdb.metrics.*`), yerel disk kullanımı. Hafifletme: anahtarları boşta kalabilecek her state'te TTL, bir iş yaşam döngüsünün sonunda state'i temizleyen timer'lar ve tekilleştirme için kaynağın saklama süresine eşlenmiş bir TTL. Kurtarma: bir savepoint, TTL ekleyen bir kod değişikliği ve geri yükleme; RocksDB'de alan ancak compaction çalıştıkça geri kazanılır, dolayısıyla disk kullanımı birden değil kademeli olarak düşer.
+
+### Anahtar Dengesizliği ve Tek Meşgul Subtask
+
+Tetikleyici: tek bir anahtar ya da aynı key group'a düşen birkaç anahtar, trafiğin büyük bir payını alır. Belirtiler: kardeşleri boşta beklerken tek bir subtask'ın neredeyse 1.000 ms busy süresinde olması, yukarı akışta backpressure, artan kaynak lag'i ve bariyerleri birikmiş işinin arkasında beklediği için o operatörde uzayan hizalama süresi. Tespit: anahtarlı operatör için subtask başına busy süresi ve gelen kayıt hızı; state boyutu kardeşlerinden çok daha büyük olan bir subtask. Hafifletme: `keyBy`'dan önce ön toplama (subtask başına yerel birleştirme), sıcak anahtarları bir tuzla (salt) bölüp ikinci aşamada birleştirme ya da sıcak anahtarı ayrılmış bir yola yönlendirme. Paralellik eklemek işe yaramaz, çünkü bir anahtar asla key group'unu terk etmez; genel analiz [Dengesizlik ve Sıcak Nokta Sorunları](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasındadır.
+
+### Zehirli Kayıtta Yeniden Başlatma Döngüleri
+
+Tetikleyici: bir operatörde deterministik olarak exception fırlatan bir kayıt; bozuk bir payload ya da bir parser'ı kıran bir değer gibi. Her yeniden başlatma son checkpoint'e geri sarar, aynı kaydı yeniden oynatır ve yeniden başarısız olur. Belirtiler: iş durumunun RUNNING ile RESTARTING arasında dönmesi, iş hiçbir zaman yeterince uzun çalışmadığı için checkpoint'lerin artık tamamlanmaması, kaynak lag'inin büyümesi ve her denemede aynı exception. Tespit: artan `numRestarts` metriği, son tamamlanmış checkpoint'in yaşı, JobManager'ın exception geçmişinde tekrarlanan aynı exception'lar. Hafifletme: kullanıcı kodunda deserialization ve ayrıştırma hatalarını yakalayıp bozuk kayıtları bir dead-letter topic'ine yazılan bir side output'a göndermek; bir döngünün görünmez bir çevrim yerine bir insana giden bir alarm haline gelmesi için deneme sınırı koymak. Kurtarma: düzeltilmiş kodu son checkpoint'ten veya savepoint'ten deploy etmek; kaynak offset'lerini elle kaydırarak kaydı atlamak o aralık için garantiyi kaybettirir ve kayıt altına alınmalıdır.
+
+### Kesinti Sırasında Exactly-Once Sink Transaction'larının Süresinin Dolması
+
+Tetikleyici: iş, Kafka producer'ının transaction timeout'undan daha uzun süre kapalı kalır ya da bir checkpoint tamamlayamaz. Kafka broker'ı timeout'undan uzun süre açık kalan transaction'ları iptal eder ve bir producer'ın isteyebileceği timeout'u, varsayılanı 15 dakika olan `transaction.max.timeout.ms` ile sınırlar.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant F as Flink job
+    participant CK as Checkpoint storage
+    participant K as Kafka brokers
+    F->>K: Write records of interval n in transaction Tn
+    F->>K: Pre-commit Tn at barrier n
+    F->>CK: Checkpoint n completes, Tn recorded as to-commit
+    Note over F: TaskManager lost before commit of Tn is sent
+    rect rgb(70, 40, 40)
+    Note over F,K: Job down or restart looping longer than the transaction timeout
+    K->>K: Transaction coordinator aborts Tn on timeout
+    end
+    F->>CK: Restore checkpoint n
+    F->>K: Commit Tn again
+    K-->>F: Transaction no longer exists
+    Note over F,K: Records of interval n never committed, offsets already past them
+```
+*Bir checkpoint tamamlanmış, ama transaction'ının süresi commit Kafka'ya ulaşmadan dolmuş. Zamanlamalar örnek amaçlıdır.*
+
+Bunu tehlikeli kılan 3. adımdır: `n` checkpoint'i, `n` aralığından sonraki kaynak offset'lerini ve `Tn`'i commit etme yükümlülüğünü kaydetmiştir. Geri yüklenen iş 6. adımda `Tn`'i commit ettiğinde broker onu 4. adımda zaten iptal etmiştir. Kaynak `n` aralığından sonrasından devam eder, dolayısıyla `n` aralığının çıktısı hiçbir zaman yazılmaz. Tespit: uzun bir kesintiden sonra sink'te commit hataları veya uyarıları; aşağı akış sıra numaralarında bir boşluk; kesinti penceresi için consumer tarafındaki sayıların kaynak sayılarının altında kalması. Hafifletme: producer transaction timeout'unu atlatmayı hedeflediğiniz en uzun kesintinin çok üstüne ayarlamak, buna izin vermek için broker sınırını yükseltmek ve iş bu timeout'un bir kesri kadar süre kapalı kaldığında ya da checkpoint tamamlamadığında alarm üretmek.
+
+:::danger[Uzun bir kesinti exactly-once'ı sessiz kayba çevirebilir]
+Exactly-once Kafka çıktısı, pre-commit edilmiş her transaction'ın Flink onu commit edene kadar hayatta kalmasına bağlıdır. Bir kesinti transaction timeout'undan uzun sürerse broker, Flink'te commit edilmiş ama Kafka'da henüz commit edilmemiş veriyi atar ve geri yüklenen iş onu yeniden yazmaz. Timeout'u checkpoint aralığına göre değil; yeniden başlatma döngüleri ve bir insanın müdahale süresi dahil gerçekçi kurtarma süresine göre boyutlandırın.
+:::
+
+### Geri Yüklenmeyen Savepoint
+
+Tetikleyici: kararlı bir `uid`'i olmayan bir operatörün bir kod değişikliğiyle yerinin değişmesi, bir state'in tipinin uyumsuz biçimde değişmesi, maksimum paralelliğin değişmesi ya da işin 1.x'ten 2.x'e geçmesi. Belirtiler: iş, state'in hiçbir operatöre eşlenemediğini söyleyen bir hatayla ya da bir state için serializer uyumluluk exception'ıyla açılışta başarısız olur. Tespit: her deploy'dan önce geri yüklemeyi, üretim savepoint'inin bir kopyasına karşı bir staging ortamında çalıştırmak. Hafifletme: açık ID'ler, genel Kryo serileştirmesi yerine şema evrimini destekleyen serializer'lar ve bir migrasyon kaçınılmaz olduğunda bir savepoint'i çevrimdışı okumak, dönüştürmek ve yeniden yazmak için State Processor API. `-n` bayrağı bir eşleme hatasını, eşlenmeyen operatör için boş state'e çevirir; kasıtlı olarak kaldırılmış bir operatör için doğru araçtır, kimsenin anlamadığı bir hata mesajı için yanlış araçtır.
+
+### RocksDB Container'larında Bellek Aşımı
+
+Tetikleyici: RocksDB belleğinin managed memory ile sınırlanmaması (managed memory kapalı ya da her biri kendi yazma tamponlarına sahip çok sayıda state ve column family) veya diğer native ayırmaların büyümesi. Belirtiler: TaskManager container'larının, ortada Java `OutOfMemoryError` olmadan ve heap sağlıklı görünürken, bellek sınırlarını aştıkları için Kubernetes ya da çekirdek tarafından öldürülmesi. Tespit: OOMKilled nedeniyle container yeniden başlatmaları, yapılandırılmış süreç boyutunun üstünde resident bellek. Hafifletme: `state.backend.rocksdb.memory.managed`'i etkin tutmak, managed memory'yi state'in çalışma kümesine göre boyutlandırmak, tanımlanan state sayısını azaltmak ve native kütüphaneler için JVM overhead payı bırakmak.
+
+| Hata | Dışarıdan belirti | Tespit sinyali | Hafifletme |
+|---|---|---|---|
+| Sınırsız state büyümesi | Haftalar içinde yavaşlayan checkpoint ve kurtarma | Checkpoint edilen boyut eğilimi, yerel disk kullanımı | TTL, yaşam döngüsü timer'ları, savepoint ve yeniden deploy |
+| Anahtar dengesizliği | Tek meşgul subtask, artan lag | Subtask başına busy süresi ve state boyutu | Yerel ön toplama, anahtar tuzlama, sıcak anahtar yolu |
+| Zehirli kayıt döngüsü | İş canlı ama ilerlemiyor | `numRestarts`, son checkpoint'in yaşı | Dead-letter side output, sınırlı deneme |
+| Süresi dolan sink transaction'ları | Uzun kesintiden sonra eksik çıktı | Sink commit hataları, aşağı akış boşlukları | En kötü kesintinin üstünde transaction timeout, kesinti alarmları |
+| Geri yüklenmeyen savepoint | Deploy açılışta başarısız | Staging'de geri yükleme testi | Kararlı `uid`, evrimleşebilir serializer'lar, State Processor API |
+| RocksDB bellek aşımı | Container'lar OOMKilled, heap sağlıklı | Container yeniden başlatmaları, RSS ve sınır | Managed memory açık, daha az state, overhead payı |
+
+## Flink Ne Zaman Uyar, Ne Zaman Uymaz
+
+Flink; hesaplama sınırsız bir akış üzerinde anahtar başına durumluysa, state kayıt başına yolda uzak bir veritabanı için fazla büyük ya da fazla sıcaksa ve hata altında doğruluk önemliyse doğru motordur: uzun pencereler üzerinde dolandırıcılık ve risk özellikleri, oturumlaştırma, olay akışları ile changelog'lar arasında akış join'leri, karmaşık olay işleme (CEP) ve change data capture'dan sürekli güncellenen materialize view'lar. Watermark'larla olay zamanı doğruluğu işleme zamanı mantığının basitliğinden daha önemliyse ve gecikme hedefleri onlarca milisaniye ile saniyeler arasındaysa, yani bir mikro-batch aralığının altında ama harici bir depoya kayıt başına transaction'ın izin vereceğinin üstündeyse uyar.
+
+| Motor | Yürütme modeli | State konumu ve kurtarma | Yeniden ölçekleme | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Apache Flink | Uzun ömürlü küme, kayıt kayıt pipelined dataflow | Yerel heap veya RocksDB ya da ForSt ile uzak; global tutarlı snapshot'lar | Key group yeniden dağıtımıyla geri yükleme veya adaptive scheduler | Büyük keyed state, olay zamanı mantığı, çoklu kaynak ve sink, tek motorda SQL ve DataStream |
+| Kafka Streams | Uygulama içinde kütüphane, partition başına task'lar | Sıkıştırılmış changelog topic'leriyle desteklenen yerel RocksDB, standby replikalar | Consumer group rebalance task'ları ve changelog'ları taşır | Bir uygulama ekibine ait, ayrı küme gerektirmeyen Kafka'dan Kafka'ya işleme |
+| Spark Structured Streaming | Spark motorunda mikro-batch'ler | Partition başına state store, batch başına checkpoint | İlk çalıştırmada belirlenen sabit state bölümlemesi | Zaten Spark kullanan ekipler, saniyeler düzeyinde kabul edilebilir gecikme, batch işleriyle ortak kod |
+| Veritabanı veya akış-yerel SQL view'ları | Veritabanı benzeri bir sistemde artımlı view bakımı | Sistemin kendi deposunda | Sistem tarafından yönetilir | Doğrudan sorgulanan materialize view'lar, operasyonel sadeliğin kontrolden ağır bastığı durumlar |
+
+Topic'ler arasında durumsuz dönüşüm ve yönlendirme için Flink kullanmayın; orada sıradan servislerden oluşan bir consumer group ya da Kafka Streams, işletilecek çok daha az şeyle aynı garantileri verir. Ekip; savepoint disiplini, HA, checkpoint deposu ve metriklerine dair nöbet bilgisiyle durumlu bir dağıtık sistemi işletemiyorsa kullanmayın; yönetilen bir hizmet küme işini taşır ama yukarıda anlatılan state, anahtar ve yükseltme disiplinini taşımaz. State'in diğer servisler tarafından veritabanı semantiğiyle sorgulanması gerekiyorsa kullanmayın, çünkü Flink'in state'i işe özeldir; sonuçları sunum için kurulmuş bir depoya yazın. Her isteğe yanıt gerektiren istek-yanıt iş yükleri için kullanmayın ve ağ tamponlamasının ve buffer timeout'unun zaten baskın olduğu milisaniye altı gecikme için benimsemeyin. Bir servise gömülü küçük Kafka'dan Kafka'ya işler için kütüphane alternatifi [Kafka Streams ve ksqlDB](/distributed-systems/tr/case-studies/apache-kafka/kafka-streams-ksqldb/) sayfasında, zaten Spark kullanan ekipler için ana alternatif olan mikro-batch modelli motor ise [Hadoop'tan Apache Spark'a](/distributed-systems/tr/data-processing/batch-processing/hadoop-to-spark/) sayfasında ele alınır.
+
+:::note[Flink üzerinde makine öğrenmesi pipeline'ları]
+Flink çoğu zaman çevrimiçi makine öğrenmesinin özellik hesaplama katmanıdır ve bir modelin çıkarım anında okuduğu toplamları hesaplar. Feature store'lar, model sunumu ve çevrimiçi çıkarım, eşlik eden [AI Systems Architecture Handbook](https://gorkemsari.github.io/ai-systems-architecture/tr/) kitabında ele alınır; bu sayfa yalnızca altta yatan akış motorunu kapsar.
+:::
+
+## Further Reading
+
+- Paris Carbone, Asterios Katsifodimos, Stephan Ewen, Volker Markl, Seif Haridi, and Kostas Tzoumas, *Apache Flink: Stream and Batch Processing in a Single Engine*, IEEE Data Engineering Bulletin, 2015.
+- Paris Carbone, Stephan Ewen, Gyula Fóra, Seif Haridi, Stefan Richter, and Kostas Tzoumas, *State Management in Apache Flink: Consistent Stateful Distributed Stream Processing*, PVLDB, 2017.
+- Yuan Mei, Zhaoqian Lan, Lei Huang, Yanfei Lei, Han Yin, Rui Xia, Kaitian Hu, Paris Carbone, Vasiliki Kalavri, and Feng Wang, *Disaggregated State Management in Apache Flink 2.0*, PVLDB, 2025.
+- Apache Flink documentation, *State Backends*, *Savepoints*, *Task Failure Recovery*, and *Monitoring Back Pressure*, Apache Software Foundation (current release).
+- Apache Flink, *Release Notes - Flink 2.0*, Apache Software Foundation, 2025.
