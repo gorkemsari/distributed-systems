@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 105 / 346 done.
+Progress: 106 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -115,7 +115,7 @@ Progress: 105 / 346 done.
 | 103 | done | topic | deep | `data-processing/stream-processing/watermarks` | Watermarks: The Art of Managing Late Data | 2026-12-23, 6811 words |
 | 104 | done | topic | deep | `data-processing/stream-processing/triggers-accumulation` | Triggers and Accumulation Modes | 2026-12-24, 6635 words |
 | 105 | done | topic | deep | `data-processing/stream-processing/apache-flink` | Apache Flink: Depth of Stateful Stream Processing | 2026-12-25, 6135 words |
-| 106 | todo | chapter-overview | - | `data-processing/stream-processing` | Stream Processing |  |
+| 106 | done | chapter-overview | - | `data-processing/stream-processing` | Stream Processing | 2026-12-26, 1798 words |
 | 107 | todo | topic | - | `data-processing/hybrid-architectures/commit-log-abstraction` | The Commit Log Abstraction: The Core Idea Behind Kafka/Pulsar |  |
 | 108 | todo | topic | - | `data-processing/hybrid-architectures/lambda-architecture` | Lambda Architecture: The Complexity of Batch + Speed Layers |  |
 | 109 | todo | topic | - | `data-processing/hybrid-architectures/kappa-architecture` | Kappa Architecture: Everything Is a Stream |  |
