@@ -1,5 +1,289 @@
 ---
 title: "The Commit Log Abstraction: The Core Idea Behind Kafka/Pulsar"
-sidebar:
-  order: 1
+description: "Why an append-only, totally ordered, replayable log can be the system of record, how derived state stays deterministic, and where position semantics break."
+lastUpdated: 2026-12-27
 ---
+
+A commit log is an append-only sequence of immutable records in which every record has a position, the order of positions is the only order the system defines, and records are kept according to a retention policy rather than deleted when someone reads them. Its interface has three operations: append a record and learn its position, read forward from any retained position, and discard a prefix. Kafka partitions, Pulsar topics, Kinesis shards, the Raft log inside etcd, and the shared logs of research systems such as Corfu and Delos all offer that interface. As an architectural idea, though, the commit log means more than a storage format: it is the claim that the log, not any database, is the authoritative record of what happened, and that every other store (the operational database, the cache, the search index, the warehouse) is a view computed by reading the log in order.
+
+The problem it solves appears as soon as one fact has to exist in more than one system. An order placed in a service must reach the orders table, invalidate a cache, update a search index, feed fraud scoring, and land in the warehouse. If the service writes each of these itself, a crash between two writes leaves the systems disagreeing, and two concurrent writers can apply their updates in different orders in different systems, so even without crashes the copies diverge permanently. If each consumer instead pulls from each source through a dedicated pipeline, the number of pipelines grows with the product of sources and consumers, each pipeline has its own idea of ordering and its own failure handling, and no two consumers can say whether they reflect the same moment. A log in the middle replaces both with one rule: write the fact once, in one order, and let every consumer derive its state by applying that order deterministically.
+
+The core trade-off is that agreement between systems is bought with a single ordering point and with staleness. Every record in a log passes through whatever assigns its position, so one log's throughput is bounded by one sequencer or one leader, and scaling past that bound means partitioning the log into many logs, which gives up a total order across them. Every view is behind the log by its consumer lag, so the system is consistent in the sense that all views pass through the same states, not in the sense that they show the same state at the same instant. And because records are immutable and kept by policy, the log carries costs a database does not: storage that grows with history, schemas that every past record still uses, and deletion that has to be designed rather than issued.
+
+```mermaid
+flowchart LR
+    subgraph DW["Dual writes: each writer updates every system"]
+        S1["Order service"] --> D1[("Orders DB")]
+        S1 --> C1[("Cache")]
+        S1 --> I1[("Search index")]
+    end
+    subgraph LG["Log in the middle: one order, many derived views"]
+        S2["Order service"] -->|"append, get position"| L[["Commit log"]]
+        L -->|"read from position"| D2[("Orders DB view")]
+        L -->|"read from position"| C2[("Cache")]
+        L -->|"read from position"| I2[("Search index")]
+        L -->|"replay from 0"| W2[("Warehouse backfill")]
+    end
+```
+*The same three copies maintained by dual writes and by a shared log. In the second design no consumer talks to another, and each holds a state labeled by the last position it applied.*
+
+In the dual-write design, the order in which the cache and the index receive two concurrent updates depends on thread scheduling in the writer, so there is no reference against which a divergence can even be detected. In the log design every view applies the same sequence, a new consumer such as the warehouse backfill starts at the oldest retained position and catches up without involving the writer, and a crashed consumer resumes from its own last position. The cost is visible in the picture: everything now depends on one component, and every view is only as fresh as its reader.
+
+## The Contract: Positions, Immutability, and the Committed Prefix
+
+The abstraction is useful only because its guarantees are narrow and exact. A log that keeps them can be reasoned about with simple arithmetic on positions; a log that bends any of them invalidates every derived view at once.
+
+### What the Log Guarantees
+
+The first guarantee is a total order within one log. Every committed record has exactly one position, positions increase in append order, and every reader that reads two records sees them in that order. The second is immutability: once a record is committed, the bytes at its position never change. The third is durability of the committed prefix: a record that the log has declared committed survives the failures the log is configured to tolerate. The fourth, which is often left implicit and is the one most often broken in production, is position stability: a position names one record for the lifetime of the log, so "the record at position 1,042" means the same thing to a consumer today and to a consumer next month. Together these four give the log its defining property, which can be stated as a prefix invariant: at any moment, everything any reader has seen is a prefix of one sequence, and that sequence only grows at the tail and shrinks at the head.
+
+The commit point is what separates the committed prefix from the tail that might still be lost. Records appended but not yet replicated to enough copies are invisible to readers; in Kafka the boundary is the high watermark, explained with its edge cases in [Kafka Architecture](/distributed-systems/en/communication/async-messaging/kafka-architecture/), and in Pulsar it is the last entry confirmed by an ack quorum of bookies, covered in [Pulsar vs. Kafka](/distributed-systems/en/communication/async-messaging/pulsar-vs-kafka/). The reason readers must not see the tail is the fourth guarantee: if a reader consumed a record that was later lost and the position reassigned to a different record, the reader's state would include a fact the log no longer contains, and nothing in the positions would reveal it.
+
+### What It Does Not Guarantee
+
+The log defines no order between two logs. Two Kafka partitions, two Kinesis shards, or two Pulsar partitions are independent sequences, and a record at position 900 in one is neither before nor after a record at position 400 in the other. The log does not guarantee that positions are dense: Kafka offsets skip values where compaction removed records and where transaction control markers sit, Kinesis sequence numbers are unique per partition key within a shard and generally grow over time rather than counting records, and Pulsar message IDs are pairs of ledger and entry identifiers. Code that computes "number of records" by subtracting positions is only correct on logs that promise density.
+
+It does not guarantee anything about consumers. Whether a view has applied a record, applied it once, or applied it at all is the consumer's business; the log only stores the position the consumer chose to record. Delivery semantics on top of the log are covered in [At-Least-Once, At-Most-Once, and Exactly-Once Semantics](/distributed-systems/en/communication/async-messaging/delivery-semantics/). It does not guarantee unbounded history: retention discards the head, and from then on the log can no longer reconstruct views from scratch. And it does not order records by any timestamp they carry. Position order is arrival order at the sequencer; event time is a field the producer wrote, and the gap between the two is the subject of [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/).
+
+:::note[A commit log, a WAL, a consensus log, and an event store]
+A database write-ahead log (WAL) is a node-local recovery structure in the engine's private format, discarded after checkpoints; see [Write-Ahead Log](/distributed-systems/en/data-management/storage-engines/write-ahead-log/). A consensus log is the replicated sequence that keeps replicas of one state machine identical; see [Total Order Broadcast and State Machine Replication](/distributed-systems/en/coordination/consensus-algorithms/total-order-broadcast-smr/). An event store is a domain-level log of one aggregate's events with optimistic concurrency on append; see [Event Store Design](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-store-design/). The commit log of this page is the infrastructure-level shared log read by many independent consumers. The same storage can play several of these roles, but the guarantees each role needs differ.
+:::
+
+## Derived State as a Deterministic Fold
+
+The log is the source of truth only if the views computed from it are functions of the log and nothing else. That requirement has a precise form, and most of the operational discipline around logs follows from it.
+
+### Why Replay Reproduces the Same State
+
+Treat a consumer as a function `apply(state, record)` that returns a new state. Starting from an initial state `s0`, the consumer's state after reading the first `n` records is `s_n = apply(s_(n-1), r_n)`, a left fold of `apply` over the prefix. If `apply` is deterministic, meaning its output depends only on its two inputs, then induction on `n` shows that any two consumers running the same `apply` on the same prefix hold the same state: they agree on `s0`, and if they agree on `s_(n-1)` they receive the same `r_n` (the total order guarantee) with the same bytes (immutability), so they agree on `s_n`. Nothing about timing, crash history, or the number of times a consumer restarted enters the argument. A consumer that crashes after applying record 500 and resumes from a recorded position of 480 reaches `s_500` again provided it also restored the state as of 480, which is why consumers persist state and position together. This is the same reasoning that makes replicated state machines work; the difference is that here the "replicas" are different kinds of systems running different `apply` functions over one log.
+
+A view's state is therefore fully described by a pair: the identity of its `apply` function (code and configuration version) and the position it has reached. The pair is what makes three otherwise hard operations routine. A view can be rebuilt by resetting it to `s0` and replaying. A view can be validated by building a second copy from the same log and comparing them at the same position. And a new version of a view can be built beside the old one and switched over once it catches up, the reprocessing strategy developed in [Kappa Architecture](/distributed-systems/en/data-processing/hybrid-architectures/kappa-architecture/).
+
+The same fold explains the duality between tables and streams. A table is the fold of a stream of changes; a stream of changes is what you get by recording every update a table makes, in commit order. A database exposes that stream through its replication log, and [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) turns it into a commit log for other consumers. If only the latest value per key matters, the log can drop superseded records without changing the fold's result, which is the mechanism of [Log Compaction](/distributed-systems/en/data-processing/hybrid-architectures/log-compaction/).
+
+### What Breaks Determinism
+
+`apply` stops being a function of `(state, record)` whenever it reads anything else. Reading the wall clock makes the result depend on when the record was processed: a rule such as "flag orders older than 24 hours" gives different answers live and during a replay a week later. Generating random identifiers or UUIDs during processing assigns different keys on every rebuild. Calling a mutable external service to enrich a record (a price lookup, a customer tier) returns today's value during replay rather than the value at the record's time. Iterating over an unordered hash map to emit outputs produces a different output order under a different runtime. Each of these is invisible while the view runs live and only shows up when someone rebuilds it or compares two copies.
+
+The remedies all move the varying input into the log. Timestamps come from the record, not the clock. Identifiers are derived from the record's key and position. Enrichment data is itself consumed from a log and joined by event time, so its history is replayable too; joining a stream against a changing table is covered in [Stream Join Challenges](/distributed-systems/en/case-studies/realtime-analytics/stream-join-challenges/). Code changes are not a determinism bug: a new `apply` applied to the same log produces a different but reproducible state, which is the point of reprocessing, as long as the version is recorded with the state.
+
+### Positions as Version Numbers and Read Tokens
+
+Because a view's state is labeled by a position, positions act as a logical clock shared by every consumer of one log. A writer that appends a record receives its position in the acknowledgment. If it hands that position back to its client, the client can later ask any view "answer only once you have applied position `p`", which gives read-your-writes across systems that never communicate with each other. Position-ordered logs are a concrete instance of the ordering ideas in [Lamport Timestamps](/distributed-systems/en/foundations/time-and-ordering/lamport-timestamps/), with the difference that a single sequencer makes the order total and not just consistent with causality.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Client
+    participant S as Order service
+    participant L as Commit log partition 7
+    participant V as Search view
+    U->>S: Place order 81
+    S->>L: Append OrderPlaced(81)
+    L-->>S: Committed at position 1042
+    S-->>U: 201 Created, token p7 at 1042
+    U->>V: Search my orders, min position p7 at 1042
+    alt View applied position is 1042 or later
+        V-->>U: Results include order 81
+    else View applied position is 1037
+        Note over V: Wait until applied position reaches 1042, bounded by a timeout
+        V-->>U: Results include order 81, or retryable "not yet" after the timeout
+    end
+```
+*Read-your-writes across independent systems using the log position as a token. The view never contacts the writer; it only compares two numbers in one log.*
+
+Step 3 is the essential one: the position is assigned by the log, after commit, so it is valid for every reader. In steps 5 and 6 the view decides locally, by comparing its applied position with the token, whether it can answer. The `else` branch shows what the guarantee costs: if the view is lagging, the client waits for the lag or receives a retryable answer, so the latency of a consistent read is bounded below by consumer lag. The token is only meaningful within one log. With a partitioned topic, a client that wrote to several partitions must carry one position per partition, and a view that consumes several partitions must compare each. The general treatment of session guarantees and their cost is in [Replication Lag Problems](/distributed-systems/en/data-management/replication/replication-lag/).
+
+:::tip[Store the position with the state, in the same write]
+A view that writes its state to one store and its consumed position to another will, after a crash between the two writes, either reapply records or skip them. Store the position in the same transaction as the state change (a row in the view's own database, a field in the same document, the same checkpoint in a stream processor). Then the view's state is always exactly `s_p` for its recorded `p`, which makes replays idempotent and makes position tokens truthful.
+:::
+
+## Where the Order Comes From: Sequencers, Partitions, and Shared Logs
+
+Every implementation must answer two questions: what assigns positions, and what stores the records. The answers determine throughput, failure behavior, and how far one log can scale.
+
+```mermaid
+flowchart TB
+    subgraph KF["Leader per partition: Kafka, Raft"]
+        KP["Producer"] --> KL["Partition leader assigns offset and stores"]
+        KL --> KR["Followers fetch and copy"]
+    end
+    subgraph CO["Sequencer plus storage: Corfu"]
+        CP["Client"] -->|"1 get next position"| CS["Sequencer counter"]
+        CP -->|"2 write at position"| CU["Storage units, chain replicated"]
+    end
+    subgraph VL["Chained segments: Pulsar, Delos"]
+        VP["Writer"] --> VA["Active segment, single writer"]
+        VA -.->|"sealed on failover or reconfig"| VN["Next segment appended to chain"]
+        VM[("Metadata store holds the chain")] --- VA
+    end
+```
+*Three ways to assign positions. The first couples ordering and storage in one node per partition; the second separates them; the third makes the log a chain of independently stored segments.*
+
+In the first design, used by Kafka and by every Raft-based system, one replica of each partition is the leader: it assigns the next position and writes the record, and followers copy it. Ordering is free because a single process appends, and the ordering point and the storage point are the same machine, so the throughput of one partition is the throughput of one leader's network and disk. Scaling comes only from more partitions. The second design, introduced by Corfu, separates the two: a sequencer hands out positions as a network-attached counter, and clients write records directly to the storage unit that owns that position, replicated by chain replication. The sequencer does almost no work per record, so one log can absorb far more writes than one storage node could, but a client that obtains a position and then crashes leaves a hole, and Corfu needs an explicit fill operation that lets readers mark an abandoned position as junk so the log can advance past it. The third design, used by Pulsar's managed ledgers over BookKeeper and by Meta's Delos, builds one logical log from a chain of segments. Each segment has a single writer and is stored by a quorum of storage nodes; on failover or reconfiguration the active segment is sealed so no further appends can succeed, and a new segment is added to the chain recorded in a metadata store. Delos calls the segments loglets and uses sealing to swap one loglet implementation for another under a running production database, without the application seeing anything but a log.
+
+### Partitioning Trades the Total Order for Throughput
+
+A single log is bounded by its ordering point, so every production system that ingests at scale partitions the data into many independent logs and routes records by key. The total order survives only per partition. That is sufficient for any view whose state for one key depends only on records with that key: an order's status, a customer's balance, an aggregate keyed by the partition key. It is insufficient for anything that relates records with different keys, and the failure is subtle. A consumer reading two partitions can observe a state that never existed in any order the producers lived through. If a service reads a payment from partition 3 and, because of it, appends a shipment to partition 9, a view that consumes partition 9 faster than partition 3 shows the shipment without the payment. The position vector `(p3, p9)` it has reached is not a consistent cut in the sense of [Distributed Snapshots](/distributed-systems/en/foundations/time-and-ordering/distributed-snapshots/), because a cause is missing from it.
+
+The remedies are to choose a partition key so that causally related records share a partition, to carry the causing position inside the effect record so the view can wait for it, or to use one partition for the related stream and accept its throughput. Kafka transactions make writes to several partitions atomic and hide aborted ones from `read_committed` consumers, as explained in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/), but they do not create an order between partitions. Raising the partition count later does not move existing records; it changes which partition future records of a key go to, so per-key order holds within the old partition and within the new one but not across the moment of the change, a hazard discussed with partition planning in [Message Queue vs. Event Streaming](/distributed-systems/en/communication/async-messaging/message-queue-vs-event-streaming/).
+
+### How Real Systems Implement the Abstraction
+
+| System | Ordering point | Unit of total order | Position form | History kept by | When to prefer |
+|---|---|---|---|---|---|
+| Kafka | Partition leader | Partition | Offset, increasing, not dense | Time or size retention, compaction, tiered storage | High-throughput keyed streams read by many groups |
+| Pulsar over BookKeeper | Topic owner broker, single writer per ledger | Partition, as a chain of ledgers | Ledger ID plus entry ID | Retention and backlog policy, tiered offload | Frequent rebalancing, many topics, decoupled storage scaling |
+| Kinesis Data Streams | Shard | Shard | Sequence number, increasing per key, not dense | Configurable retention window | Managed AWS ingestion without broker operations |
+| etcd | Raft leader | Whole key space | Revision, one counter for the cluster | Revision compaction | Small, strongly consistent metadata with watch-from-revision |
+| Corfu, Tango | Sequencer | Whole log | Dense position | Explicit prefix trim | Research and specialized systems needing one global order |
+| Delos | Active loglet | Whole log | Dense position across loglets | Trim after snapshot | Control-plane databases that must swap storage live |
+
+The table hides one distinction that matters operationally: who owns history. Kafka keeps a partition's retained records on the brokers that host it, which is why moving a partition copies its data; tiered storage, declared production-ready in Kafka 3.9, keeps only a recent suffix on brokers and the rest in object storage, so long retention no longer multiplies broker disk. Pulsar's brokers keep no history at all; the chain of ledgers lives in BookKeeper and older ledgers can be offloaded. etcd shows the abstraction in miniature: every change to the key space increments a single cluster-wide revision, a client can watch from any revision that has not been compacted, and once compaction removes old revisions, a watcher that asks for them receives an error rather than a silently shortened history, the same contract a log consumer needs. The storage path of Kafka itself, segment files, sparse indexes, and zero-copy reads, is covered in [Disk-Based Persistence and Zero-Copy Optimization](/distributed-systems/en/case-studies/apache-kafka/disk-persistence-zero-copy/).
+
+## Worked Example: Integration Cost, Single-Order Budget, and Rebuild Time
+
+Assume a commerce platform with six source services and nine consuming systems, an average write rate of 20,000 records per second, 1 KB average record size, replication factor 3, and 30 days of retention. All numbers in this section are illustrative.
+
+### Pipelines and Ordering
+
+Point-to-point integration needs a pipeline for every source-consumer pair that exchanges data; in the worst case that is `6 * 9 = 54` pipelines, each with its own offset tracking, retry policy, and notion of order. Through a shared log it is `6 + 9 = 15` connections, and every consumer reads one order per partition. The saving is not the line count; it is that the fifteen connections share one failure model and one way to resume.
+
+Suppose the product team asks for a single global order across all records, so that every view applies every record in exactly the same sequence. At 20,000 records per second, one log must accept 20 MB/s at one ordering point, and, more restrictive, each view must apply records one at a time in that order, leaving a budget of `1 / 20,000 s = 50 microseconds` per record. A view whose sink takes 2 ms per unbatched write can apply 500 records per second, 2.5% of the input rate, and will fall behind without limit. With batching into one transaction per 1,000 records at an assumed 20 ms per batch, it reaches 50,000 records per second and keeps up, but only while no single batch stalls. With 48 partitions keyed by customer, each view instance needs only `20,000 / 48 = 417` records per second per partition, a budget of 2.4 ms per record that unbatched writes almost meet and batched writes meet with a wide margin. The global order costs a factor of 48 in per-record headroom, which is why it should be requested only for the streams that need it.
+
+### Storage and Rebuild
+
+The log ingests `20 MB/s * 86,400 s = 1.728 TB` per day of logical data, 5.18 TB per day with three replicas. Thirty days of retention holds 51.8 TB of logical data and 155.5 TB of replicated broker storage; with tiered storage keeping one day locally, broker disks hold about 5.2 TB and object storage the rest.
+
+Now a new search index must be built from the full retained history. Assume each consumer instance applies 15 MB/s, limited by the index's write path, and parallelism equals the partition count. While the rebuild runs, live traffic continues to arrive at 20 MB/s, so the rebuild gains on the head at `P * 15 - 20` MB/s for `P` partitions. With 48 partitions that is 700 MB/s and the rebuild takes `51.8 TB / 700 MB/s = 74,000 s`, about 20.6 hours. With 12 partitions it is 160 MB/s and 90 hours. If the index needs only the latest document per order and a compacted topic holds 50 million keys at 1 KB, the same rebuild reads 50 GB and finishes in about 71 seconds at 700 MB/s.
+
+```mermaid
+xychart-beta
+    title "Time to rebuild a view from 30 days of history (illustrative)"
+    x-axis "Partitions = consumer parallelism" [6, 12, 24, 48, 96]
+    y-axis "Hours" 0 --> 220
+    bar [205.7, 90, 42.4, 20.6, 10.1]
+```
+*Rebuild time for 51.8 TB at 15 MB/s per consumer while 20 MB/s of live traffic keeps arriving. Throughput figures are assumptions.*
+
+Three conclusions follow. Rebuild time is set by partition count and by the slowest sink, not by the log, so the partition count chosen for today's write rate also sets the recovery time of every derived view. The curve flattens at the left because live ingest consumes a growing share of a small cluster's replay rate: at six partitions, 22% of the replay capacity only keeps pace with new writes. And retention is a recovery-point decision for derived data: a view whose source log keeps 30 days can be rebuilt from scratch only if it needs no more than 30 days, and a view that needs all history must read from a compacted topic, from tiered storage with unlimited retention, or from a snapshot plus the log after it.
+
+## Running a Log as the System of Record
+
+The log becomes the system of record through configuration and discipline, not through the product chosen. The settings below are Kafka's; the same decisions exist in every implementation under different names.
+
+| Decision | Kafka setting | Effect | Guidance for a system-of-record topic |
+|---|---|---|---|
+| How long history lives | `retention.ms`, `retention.bytes` | Records older or beyond size are deleted by whole segment | `-1` (unlimited) if any view must rebuild from scratch; otherwise at least the longest rebuild plus outage margin |
+| Keep only latest per key | `cleanup.policy=compact` | Fold result preserved for key-value views, history lost | Use for entity state; keep a separate full-history topic if audits or reprocessing need every change |
+| What a commit means | `acks`, `min.insync.replicas`, replication factor | How many copies exist before a position is issued | `acks=all`, RF 3, `min.insync.replicas=2` |
+| Position stability on failure | `unclean.leader.election.enable` | Whether an out-of-sync replica may lead and truncate history | `false`, the default; never enable on such topics |
+| Cost of long history | `remote.storage.enable`, `local.retention.ms` | Older segments move to object storage | Enable when retention is long relative to broker disk |
+| Parallelism and order | Partition count, partitioner key | Unit of order and maximum consumer parallelism | Key by the entity whose records must stay ordered; size from rebuild time as well as throughput |
+
+```shell
+# A system-of-record topic: no time-based deletion, older segments in object storage.
+# The broker must enable remote.log.storage.system.enable and load a RemoteStorageManager plugin.
+kafka-topics.sh --bootstrap-server "$BOOTSTRAP" --create --topic orders.events.v1 \
+  --partitions 48 --replication-factor 3 \
+  --config retention.ms=-1 \
+  --config min.insync.replicas=2 \
+  --config unclean.leader.election.enable=false \
+  --config remote.storage.enable=true \
+  --config local.retention.ms=86400000
+```
+
+Two disciplines matter as much as the settings. Writes must go to the log first, or come out of the source database's own commit order through change data capture; a service that commits to its database and then publishes to the log has rebuilt dual writes with an extra hop. And every record format must stay readable for as long as the log retains records in it, because a replay reads the oldest format first; compatibility rules and registries are covered in [Schema Evolution and Schema Registry](/distributed-systems/en/communication/async-messaging/schema-evolution-registry/) and, for event-sourced systems, in [Event Versioning and Schema Evolution](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-versioning/). Deletion requests for personal data collide with immutability: the workable designs are a compacted topic where a tombstone removes the key's history, or encrypting each subject's records with a per-subject key and deleting the key, and both must be designed before the first record is written.
+
+### Comparing Integration Designs
+
+| Design | Source of truth | Order between copies | Replay and new consumers | Main cost | When to prefer |
+|---|---|---|---|---|---|
+| Dual writes from the application | None; each store is its own | Undefined under concurrency | None | Silent divergence after crashes and races | Never for data that must agree; acceptable only for best-effort caches with TTL |
+| Point-to-point ETL or API sync | Each source | Per pipeline | Per pipeline, often full re-export | Pipelines grow as sources times consumers | Two or three systems, low change rate, batch freshness acceptable |
+| Shared operational database | The database | Database transaction order | Readers query current state only | One schema and one scaling limit for everyone | One team, one store, no independent views |
+| Commit log as system of record | The log | Per partition, identical for every view | Any retained position | Retention storage, schema longevity, lag | Many independent views, rebuilds, and audit of the order of facts |
+| Message queue | The producer's store | Weak; per-message delivery | Not after acknowledgment | No history, no replay | Work distribution where each message has one consumer |
+
+## Failure Modes and Operations
+
+The failures specific to the abstraction are those where the log keeps working and the views silently stop being the function of the log they claim to be. Failures of a particular broker, such as lost acknowledged writes or offline partitions, are covered on the system pages linked above.
+
+### Position Reuse After Truncation
+
+Trigger: the log reassigns positions that consumers have already seen. The classic cause is an unclean leader election in Kafka, where an out-of-sync replica becomes leader with a shorter log, the old leader's suffix is truncated, and new records are appended at the same offsets. Other causes are deleting and recreating a topic under the same name, restoring a log from a backup taken before the latest records, and failing over to a mirrored cluster, where offsets are local to each cluster and MirrorMaker 2 must translate consumer positions rather than copy them.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producer
+    participant A as Old leader
+    participant B as Out-of-sync replica
+    participant V as Ledger view
+    P->>A: Append records, offsets 1000 to 1099
+    A-->>V: View reads 1000 to 1099 and commits position 1100
+    Note over A,B: B stopped fetching at offset 999
+    rect rgb(70, 40, 40)
+    Note over A: A fails
+    B->>B: Unclean election, B leads with log end 1000
+    P->>B: New records appended at offsets 1000 to 1149
+    end
+    V->>B: Fetch from 1100
+    B-->>V: Records 1100 to 1149
+    Note over V: New records 1000 to 1099 never applied. Old 1000 to 1099 applied but no longer in the log
+```
+*An illustrative timeline of position reuse. The view's position looks valid and its lag looks normal, but its state is no longer the fold of any prefix of the log.*
+
+Step 2 records a position that step 6 silently invalidates. When the view fetches in step 7, the offset it asks for exists, so the broker returns data without error, and the view's state now contains 100 records the log has lost and lacks 100 records the log has. A view that deduplicates by `(partition, offset)` makes it worse, because it rejects new records whose positions it has seen. If the new log is shorter than the committed position, the consumer instead gets an out-of-range error and resets according to its `auto.offset.reset` policy, which is either a silent skip to the end or a full replay. Detection: unclean election metrics on the brokers (`UncleanLeaderElectionsPerSec`), consumers that log a reset or out-of-range error, and periodic reconciliation that compares a checksum of the view with a checksum recomputed from the log over the same range. Mitigation is preventive: keep unclean election disabled, require `min.insync.replicas` of at least two, never reuse topic names for different data, and translate rather than copy positions across clusters. Recovery is a rebuild of affected views from a position before the divergence.
+
+:::danger[A reused position corrupts views silently]
+Every view, deduplication store, and read token assumes that a position names one record forever. When a log truncates committed history and reuses positions, nothing fails loudly: consumers keep reading valid offsets and report normal lag while their state stops matching the log. Treat any unclean election, topic recreation, or restore on a system-of-record log as an incident that requires rebuilding every derived view from a position before the event.
+:::
+
+### Nondeterministic Consumers
+
+Trigger: `apply` reads the clock, random numbers, or a mutable external service. Symptoms: a rebuilt view disagrees with the live view it replaces; two replicas of one view, built from the same log, report different aggregates. Detection: run a shadow rebuild periodically on a sample of partitions and diff its state against the live view at the same position; differences that cluster on time-based rules or enrichment fields point to the cause. Mitigation: move time, identifiers, and reference data into records or into logs that are joined by event time. Recovery: fix `apply`, rebuild, and switch views at a known position.
+
+### Dual Writes Disguised as Log Writes
+
+Trigger: a service commits to its own database and then publishes the event, or publishes and then commits. A crash or timeout between the two leaves the log missing a fact the database has, or holding one it does not. Symptoms: rare, permanent mismatches between the source of record and every view, uncorrelated with load. Detection: reconciliation of counts or checksums per key range between the source database and the views. Mitigation: make the log the only write path, or produce the log from the database's commit order via change data capture or the [Outbox Pattern](/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/). Recovery: repair individual records from the authoritative side, then fix the write path.
+
+:::caution[Publishing after commit is not the log pattern]
+"Save to the database, then send to Kafka" is the most common design that claims to use a commit log and does not. The database and the log have separate commit points, so their orders can differ under concurrent writers and either can miss a record after a crash. If the database must remain the system of record, derive the log from its commit order; if the log is the system of record, the service's database is just another view.
+:::
+
+### History Truncated Before It Was Needed
+
+Trigger: retention removes records that a rebuild, a new consumer, or a bug fix requires. The case of a lagging consumer overtaken by retention is covered in [Message Queue vs. Event Streaming](/distributed-systems/en/communication/async-messaging/message-queue-vs-event-streaming/); the case specific to the log-as-truth design is the rebuild that cannot happen, because the log no longer holds the start. Symptoms: a reprocessing plan that assumes a full replay finds that the earliest offset is days or weeks after the first record the view depends on. Detection: track, per topic, the log start offset's timestamp against the oldest data each view depends on, and alert when the margin falls below the measured rebuild time. Mitigation: unlimited retention with tiered storage for system-of-record topics, compacted companions for entity state, and periodic view snapshots tagged with their position so a rebuild can start from a snapshot instead of from zero.
+
+### Ordering Hot Spots and Cross-Partition Causality
+
+Trigger: a stream that requires one order is placed in one partition, or a key that dominates traffic sits behind one ordering point. Symptoms: lag grows on one partition while the others are idle; adding consumers changes nothing. Detection: per-partition consumer lag and per-partition byte rate. Mitigation: narrow the order requirement to the key that actually needs it, or split the stream; skewed keys are covered in [Skew and Hot-Spot Problems](/distributed-systems/en/data-management/data-partitioning/skew-hot-spots/). The related correctness failure, a view that shows an effect before its cause because the two live in different partitions, presents as rare referential gaps that heal by themselves; detection is counting records whose referenced position has not yet been applied, and mitigation is the co-partitioning or causal-position technique described earlier.
+
+### Summary of Failure Signatures
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Position reuse | Views drift from the log with normal lag | Unclean election metric, offset resets, view-versus-log checksums | Disable unclean election, never reuse names, translate positions across clusters, rebuild |
+| Nondeterministic consumer | Rebuilt view differs from live view | Shadow rebuild diff at the same position | Take time, IDs, and reference data from the log |
+| Disguised dual write | Rare permanent mismatches with the source | Source-versus-view reconciliation | Log-first writes, CDC, outbox |
+| History truncated | Rebuild impossible from the log | Log start timestamp versus view dependency horizon | Unlimited or tiered retention, compacted companions, position-tagged snapshots |
+| Ordering hot spot | One partition lags, others idle | Per-partition lag and byte rate | Narrow the order requirement, split keys |
+| Cross-partition causality | Effects visible before causes | Count of records waiting on an unapplied causal position | Co-partition related keys, carry causal positions |
+
+## When the Log Should Be the Source of Truth
+
+Make the log the system of record when several independently owned systems must hold consistent derivatives of the same facts, when views must be rebuilt or new views added without touching producers, when the order of facts is itself valuable for audit and debugging, and when the consistency the consumers need can be expressed per key or per partition. It also fits when the producers' own database is already a log in disguise, such as a ledger or a stream of state transitions, in which case [Event Sourcing](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-sourcing/) applies the same idea at the level of a domain model.
+
+Use the log only as a transport, with a database as the source of truth and the log derived from it, when the system must answer arbitrary queries on current state with transactional semantics, when most writes are in-place updates of a few hot rows, or when the team cannot commit to keeping every retained record readable. Do not adopt it at all when one service with one database has no independent views to feed, because the log adds a component, a lag, and a schema discipline that buy nothing. Do not use it where a single global order is required at more than one ordering point's throughput; either the requirement narrows to a key or the design needs a different mechanism. Do not use it as a work queue for slow, independently failing tasks, where per-message acknowledgment fits better. And do not adopt it where personal data must be erasable unless erasure is designed in from the first record, because immutability is the abstraction's strength and the reason deletion is hard.
+
+The log's relatives are often confused with it. Lambda and Kappa architectures, in [Lambda Architecture](/distributed-systems/en/data-processing/hybrid-architectures/lambda-architecture/) and [Kappa Architecture](/distributed-systems/en/data-processing/hybrid-architectures/kappa-architecture/), are designs that use the log for batch and streaming views. Consensus is how a replicated log decides its order under failures, covered in [Raft](/distributed-systems/en/coordination/consensus-algorithms/raft/). And log-structured storage engines share the word but not the abstraction: an LSM-tree orders data by key, while a commit log orders it by arrival.
+
+## Further Reading
+
+- Jay Kreps, *The Log: What Every Software Engineer Should Know About Real-Time Data's Unifying Abstraction*, LinkedIn Engineering blog, 2013.
+- Jay Kreps, Neha Narkhede, and Jun Rao, *Kafka: a Distributed Messaging System for Log Processing*, NetDB Workshop, 2011.
+- Mahesh Balakrishnan, Dahlia Malkhi, Vijayan Prabhakaran, Ted Wobber, Michael Wei, and John D. Davis, *CORFU: A Shared Log Design for Flash Clusters*, USENIX NSDI, 2012.
+- Mahesh Balakrishnan, Dahlia Malkhi, Ted Wobber, Ming Wu, Vijayan Prabhakaran, Michael Wei, John D. Davis, Sriram Rao, Tao Zou, and Aviad Zuck, *Tango: Distributed Data Structures over a Shared Log*, ACM SOSP, 2013.
+- Mahesh Balakrishnan et al., *Virtual Consensus in Delos*, USENIX OSDI, 2020.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017.

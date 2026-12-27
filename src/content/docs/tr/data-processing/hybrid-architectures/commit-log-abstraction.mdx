@@ -1,6 +1,289 @@
 ---
 title: "Commit Log Soyutlaması: Kafka/Pulsar'ın Temel Fikri"
-description: ""
-sidebar:
-  order: 1
+description: "Sıralı ve yeniden oynatılabilir bir log'un nasıl tek doğruluk kaynağı olduğu, türetilmiş state'in deterministik kalışı ve konum anlamının bozulduğu yerler."
+lastUpdated: 2026-12-27
 ---
+
+Commit log, değiştirilemez kayıtlardan oluşan, yalnızca sonuna ekleme yapılan (append-only) bir dizidir: her kaydın bir konumu (position) vardır, sistemin tanımladığı tek sıra bu konumların sırasıdır ve kayıtlar biri onları okuduğunda değil, bir saklama (retention) politikasına göre silinir. Arayüzü üç işlemden oluşur: bir kayıt ekleyip konumunu öğrenmek, saklanan herhangi bir konumdan ileriye doğru okumak ve bir ön eki (prefix) atmak. Kafka partition'ları, Pulsar topic'leri, Kinesis shard'ları, etcd'nin içindeki Raft log'u ve Corfu ile Delos gibi araştırma sistemlerinin paylaşımlı log'ları bu arayüzü sunar. Mimari bir fikir olarak commit log ise bir depolama biçiminden fazlasını ifade eder: neyin olduğunun yetkili kaydının herhangi bir veritabanı değil log olduğu, diğer her deponun (operasyonel veritabanı, cache, arama indeksi, veri ambarı) log'u sırayla okuyarak hesaplanan bir görünüm (view) olduğu iddiasıdır.
+
+Çözdüğü problem, tek bir olgunun birden fazla sistemde var olması gerektiği anda ortaya çıkar. Bir serviste verilen sipariş, sipariş tablosuna ulaşmalı, bir cache girdisini geçersiz kılmalı, bir arama indeksini güncellemeli, sahtekârlık skorlamasını beslemeli ve veri ambarına düşmelidir. Servis bunların her birini kendisi yazarsa, iki yazma arasındaki bir çökme sistemleri birbiriyle çelişik bırakır; eşzamanlı iki yazıcı da güncellemelerini farklı sistemlere farklı sırayla uygulayabilir, yani çökme olmasa bile kopyalar kalıcı olarak ayrışır. Her tüketici bunun yerine her kaynaktan kendine ait bir pipeline ile veri çekerse, pipeline sayısı kaynak sayısı ile tüketici sayısının çarpımıyla büyür; her pipeline'ın kendi sıralama anlayışı ve kendi hata yönetimi olur ve iki tüketicinin aynı anı yansıtıp yansıtmadığını kimse söyleyemez. Ortaya konan bir log ikisinin de yerine tek bir kural koyar: olguyu bir kez, tek bir sırayla yaz ve her tüketicinin state'ini bu sırayı deterministik biçimde uygulayarak türetmesine izin ver.
+
+Asıl denge şudur: sistemler arasındaki uyum, tek bir sıralama noktası ve bayatlık (staleness) karşılığında satın alınır. Bir log'daki her kayıt, konumunu atayan bileşenden geçer; bu yüzden tek bir log'un throughput'u tek bir sequencer'a veya tek bir leader'a bağlıdır ve bu sınırın ötesine geçmek, log'u birçok log'a bölmek, yani aralarındaki toplam sırayı (total order) bırakmak demektir. Her görünüm log'un consumer lag'i kadar gerisindedir; dolayısıyla sistem, bütün görünümlerin aynı durumlardan geçmesi anlamında tutarlıdır, aynı anda aynı durumu göstermesi anlamında değil. Kayıtlar değiştirilemez olduğu ve politikaya göre saklandığı için log, bir veritabanının taşımadığı maliyetler de taşır: geçmişle birlikte büyüyen depolama, geçmişteki her kaydın hâlâ kullandığı şemalar ve tek bir komutla yapılamayıp tasarlanması gereken silme.
+
+```mermaid
+flowchart LR
+    subgraph DW["Dual writes: each writer updates every system"]
+        S1["Order service"] --> D1[("Orders DB")]
+        S1 --> C1[("Cache")]
+        S1 --> I1[("Search index")]
+    end
+    subgraph LG["Log in the middle: one order, many derived views"]
+        S2["Order service"] -->|"append, get position"| L[["Commit log"]]
+        L -->|"read from position"| D2[("Orders DB view")]
+        L -->|"read from position"| C2[("Cache")]
+        L -->|"read from position"| I2[("Search index")]
+        L -->|"replay from 0"| W2[("Warehouse backfill")]
+    end
+```
+*Aynı üç kopyanın dual write ile ve paylaşımlı bir log ile korunması. İkinci tasarımda hiçbir tüketici diğeriyle konuşmaz ve her biri, uyguladığı son konumla etiketlenmiş bir state tutar.*
+
+Dual write tasarımında, cache'in ve indeksin eşzamanlı iki güncellemeyi hangi sırayla alacağı yazıcıdaki thread zamanlamasına bağlıdır; dolayısıyla bir ayrışmanın tespit edilebileceği bir referans bile yoktur. Log tasarımında her görünüm aynı diziyi uygular; veri ambarı backfill'i gibi yeni bir tüketici saklanan en eski konumdan başlar ve yazıcıyı hiç işe karıştırmadan yetişir; çöken bir tüketici de kendi son konumundan devam eder. Maliyet resimde görünür: artık her şey tek bir bileşene bağlıdır ve her görünüm ancak okuyucusu kadar tazedir.
+
+## Sözleşme: Konumlar, Değişmezlik ve Commit Edilmiş Ön Ek
+
+Soyutlama, garantileri dar ve kesin olduğu için işe yarar. Bunları koruyan bir log, konumlar üzerinde basit aritmetikle düşünülebilir; herhangi birini esneten bir log ise bütün türetilmiş görünümleri aynı anda geçersiz kılar.
+
+### Log'un Garanti Ettikleri
+
+İlk garanti, tek bir log içinde toplam sıradır. Commit edilmiş her kaydın tam olarak bir konumu vardır, konumlar ekleme sırasıyla artar ve iki kaydı okuyan her okuyucu onları bu sırayla görür. İkincisi değişmezliktir (immutability): bir kayıt commit edildikten sonra konumundaki byte'lar asla değişmez. Üçüncüsü commit edilmiş ön ekin dayanıklılığıdır: log'un commit edildiğini ilan ettiği bir kayıt, log'un tolere edecek şekilde yapılandırıldığı hatalardan sağ çıkar. Çoğu zaman örtük bırakılan ve production'da en sık bozulan dördüncüsü konum kararlılığıdır: bir konum, log'un ömrü boyunca tek bir kaydı adlandırır; "1.042 numaralı konumdaki kayıt" bugünkü bir tüketici için de bir ay sonraki bir tüketici için de aynı şeydir. Bu dördü birlikte log'a tanımlayıcı özelliğini verir ve bu özellik bir ön ek değişmezi (prefix invariant) olarak ifade edilebilir: herhangi bir anda, herhangi bir okuyucunun gördüğü her şey tek bir dizinin ön ekidir ve bu dizi yalnızca sonundan büyür, yalnızca başından kısalır.
+
+Commit noktası, commit edilmiş ön eki henüz kaybolabilecek kuyruktan (tail) ayıran sınırdır. Eklenmiş ama yeterli kopyaya henüz replike edilmemiş kayıtlar okuyuculara görünmez; Kafka'da bu sınır high watermark'tır ve uç durumlarıyla birlikte [Kafka Mimarisi](/distributed-systems/tr/communication/async-messaging/kafka-architecture/) sayfasında açıklanır, Pulsar'da ise bir ack quorum'undaki bookie'lerin onayladığı son entry'dir ve [Pulsar ve Kafka](/distributed-systems/tr/communication/async-messaging/pulsar-vs-kafka/) sayfasında ele alınır. Okuyucuların kuyruğu görmemesi gerekmesinin sebebi dördüncü garantidir: bir okuyucu daha sonra kaybolan bir kaydı tüketmiş ve o konum başka bir kayda yeniden atanmışsa, okuyucunun state'i log'un artık içermediği bir olguyu içerir ve konumlardaki hiçbir şey bunu açığa çıkarmaz.
+
+### Garanti Etmedikleri
+
+Log, iki log arasında hiçbir sıra tanımlamaz. İki Kafka partition'ı, iki Kinesis shard'ı veya iki Pulsar partition'ı bağımsız dizilerdir; birindeki 900 numaralı konumdaki kayıt, diğerindeki 400 numaralı konumdaki kayıttan ne öncedir ne sonra. Log, konumların ardışık (dense) olduğunu da garanti etmez: Kafka offset'leri compaction'ın kayıt sildiği ve transaction kontrol işaretçilerinin bulunduğu yerlerde değer atlar; Kinesis sıra numaraları bir shard içinde partition key başına benzersizdir ve kayıt saymak yerine genellikle zamanla büyür; Pulsar mesaj kimlikleri ise ledger ve entry kimliklerinden oluşan çiftlerdir. Konumları birbirinden çıkararak "kayıt sayısı" hesaplayan kod, yalnızca ardışıklık vaat eden log'larda doğrudur.
+
+Log tüketiciler hakkında hiçbir şey garanti etmez. Bir görünümün bir kaydı uygulayıp uygulamadığı, bir kez mi uyguladığı, hiç uygulamadığı tüketicinin işidir; log yalnızca tüketicinin kaydetmeyi seçtiği konumu saklar. Log üzerindeki teslim semantiği [En Az Bir Kez, En Fazla Bir Kez ve Tam Olarak Bir Kez Semantiği](/distributed-systems/tr/communication/async-messaging/delivery-semantics/) sayfasında ele alınır. Sınırsız geçmiş de garanti edilmez: retention baştaki kayıtları atar ve o andan sonra log görünümleri sıfırdan yeniden kuramaz. Son olarak log, kayıtları taşıdıkları herhangi bir zaman damgasına göre sıralamaz. Konum sırası, sequencer'a varış sırasıdır; event time ise üreticinin yazdığı bir alandır ve ikisi arasındaki fark [Event Time ve Processing Time](/distributed-systems/tr/data-processing/stream-processing/event-time-vs-processing-time/) sayfasının konusudur.
+
+:::note[Commit log, WAL, consensus log ve event store]
+Bir veritabanının write-ahead log'u (WAL), motorun kendi iç biçimindeki, checkpoint'lerden sonra atılan, düğüme yerel bir kurtarma yapısıdır; bkz. [Write-Ahead Log](/distributed-systems/tr/data-management/storage-engines/write-ahead-log/). Consensus log, tek bir durum makinesinin replikalarını özdeş tutan replike edilmiş dizidir; bkz. [Total Order Broadcast ve State Machine Replication](/distributed-systems/tr/coordination/consensus-algorithms/total-order-broadcast-smr/). Event store, tek bir aggregate'in olaylarını tutan ve eklemede iyimser eşzamanlılık denetimi uygulayan alan düzeyinde bir log'dur; bkz. [Event Store Tasarımı](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-store-design/). Bu sayfanın commit log'u ise birçok bağımsız tüketicinin okuduğu altyapı düzeyindeki paylaşımlı log'dur. Aynı depolama bu rollerin birkaçını üstlenebilir, ama her rolün ihtiyaç duyduğu garantiler farklıdır.
+:::
+
+## Deterministik Bir Fold Olarak Türetilmiş State
+
+Log ancak ondan hesaplanan görünümler log'un ve yalnızca log'un fonksiyonuysa doğruluk kaynağı olur. Bu gereksinimin kesin bir biçimi vardır ve log'lar etrafındaki operasyonel disiplinin büyük kısmı ondan çıkar.
+
+### Yeniden Oynatma Neden Aynı State'i Üretir
+
+Bir tüketiciyi, yeni bir state döndüren bir `apply(state, record)` fonksiyonu olarak düşünün. Başlangıç state'i `s0` iken, ilk `n` kaydı okuduktan sonraki state `s_n = apply(s_(n-1), r_n)` olur; yani `apply`'ın ön ek üzerindeki bir sol fold'u (left fold). `apply` deterministikse, yani çıktısı yalnızca iki girdisine bağlıysa, `n` üzerinde tümevarım şunu gösterir: aynı ön ek üzerinde aynı `apply`'ı çalıştıran iki tüketici aynı state'i tutar. `s0` üzerinde anlaşırlar; `s_(n-1)` üzerinde anlaşıyorlarsa aynı `r_n`'i (toplam sıra garantisi) aynı byte'larla (değişmezlik) alırlar, dolayısıyla `s_n` üzerinde de anlaşırlar. Zamanlama, çökme geçmişi veya tüketicinin kaç kez yeniden başladığı argümana hiç girmez. 500 numaralı kaydı uyguladıktan sonra çöken ve kaydedilmiş 480 konumundan devam eden bir tüketici, 480 anındaki state'i de geri yüklediyse yeniden `s_500`'e ulaşır; tüketicilerin state'i ve konumu birlikte kalıcılaştırmasının sebebi budur. Bu, replike durum makinelerini çalıştıran akıl yürütmenin aynısıdır; fark, buradaki "replikaların" tek bir log üzerinde farklı `apply` fonksiyonları çalıştıran farklı türden sistemler olmasıdır.
+
+Dolayısıyla bir görünümün state'i bir çiftle tam olarak tarif edilir: `apply` fonksiyonunun kimliği (kod ve yapılandırma sürümü) ve ulaştığı konum. Bu çift, aksi halde zor olan üç işlemi sıradan hale getirir. Bir görünüm `s0`'a sıfırlanıp yeniden oynatılarak baştan kurulabilir. Bir görünüm, aynı log'dan ikinci bir kopya kurulup ikisi aynı konumda karşılaştırılarak doğrulanabilir. Ve bir görünümün yeni sürümü eskisinin yanında kurulup yetiştiğinde ona geçilebilir; bu yeniden işleme stratejisi [Kappa Mimarisi](/distributed-systems/tr/data-processing/hybrid-architectures/kappa-architecture/) sayfasında geliştirilir.
+
+Aynı fold, tablolar ile akışlar arasındaki ikiliği (duality) de açıklar. Bir tablo, bir değişiklik akışının fold'udur; bir değişiklik akışı ise bir tablonun yaptığı her güncellemenin commit sırasıyla kaydedilmesiyle elde edilen şeydir. Bir veritabanı bu akışı replikasyon log'u aracılığıyla dışarı verir ve [Değişiklik Verisi Yakalama (CDC)](/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) onu diğer tüketiciler için bir commit log'a dönüştürür. Anahtar başına yalnızca en son değer önemliyse, log fold'un sonucunu değiştirmeden geçersizleşmiş kayıtları atabilir; bu da [Log Compaction](/distributed-systems/tr/data-processing/hybrid-architectures/log-compaction/) mekanizmasıdır.
+
+### Determinizmi Ne Bozar
+
+`apply`, başka herhangi bir şeyi okuduğu anda `(state, record)`'un fonksiyonu olmaktan çıkar. Duvar saatini okumak, sonucu kaydın ne zaman işlendiğine bağlar: "24 saatten eski siparişleri işaretle" gibi bir kural canlı akışta ve bir hafta sonraki yeniden oynatmada farklı cevaplar verir. İşleme sırasında rastgele kimlikler veya UUID'ler üretmek, her yeniden kurulumda farklı anahtarlar atar. Bir kaydı zenginleştirmek için değişebilen bir harici servisi çağırmak (fiyat sorgusu, müşteri seviyesi), yeniden oynatmada kaydın zamanındaki değeri değil bugünün değerini döndürür. Çıktı üretmek için sırasız bir hash map üzerinde dolaşmak, farklı bir runtime altında farklı bir çıktı sırası üretir. Bunların her biri görünüm canlı çalışırken görünmezdir; yalnızca biri onu yeniden kurduğunda veya iki kopyayı karşılaştırdığında ortaya çıkar.
+
+Çarelerin hepsi değişen girdiyi log'un içine taşır. Zaman damgaları saatten değil kayıttan gelir. Kimlikler kaydın anahtarından ve konumundan türetilir. Zenginleştirme verisi de bir log'dan tüketilir ve event time'a göre join edilir, böylece onun geçmişi de yeniden oynatılabilir olur; bir akışı değişen bir tabloyla join etmek [Stream Join Zorlukları](/distributed-systems/tr/case-studies/realtime-analytics/stream-join-challenges/) sayfasında ele alınır. Kod değişiklikleri bir determinizm hatası değildir: aynı log'a uygulanan yeni bir `apply`, farklı ama yeniden üretilebilir bir state üretir; sürüm state'le birlikte kaydedildiği sürece yeniden işlemenin amacı zaten budur.
+
+### Sürüm Numarası ve Okuma Jetonu Olarak Konumlar
+
+Bir görünümün state'i bir konumla etiketlendiği için, konumlar tek bir log'un bütün tüketicilerinin paylaştığı mantıksal bir saat gibi davranır. Kayıt ekleyen bir yazıcı, onayın içinde kaydın konumunu alır. Bu konumu istemcisine geri verirse, istemci daha sonra herhangi bir görünüme "yalnızca `p` konumunu uyguladıktan sonra cevap ver" diyebilir; bu da birbiriyle hiç iletişim kurmayan sistemler arasında read-your-writes sağlar. Konuma göre sıralı log'lar, [Lamport Zaman Damgaları](/distributed-systems/tr/foundations/time-and-ordering/lamport-timestamps/) sayfasındaki sıralama fikirlerinin somut bir örneğidir; farkı, tek bir sequencer'ın sırayı yalnızca nedensellikle tutarlı değil, toplam hale getirmesidir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Client
+    participant S as Order service
+    participant L as Commit log partition 7
+    participant V as Search view
+    U->>S: Place order 81
+    S->>L: Append OrderPlaced(81)
+    L-->>S: Committed at position 1042
+    S-->>U: 201 Created, token p7 at 1042
+    U->>V: Search my orders, min position p7 at 1042
+    alt View applied position is 1042 or later
+        V-->>U: Results include order 81
+    else View applied position is 1037
+        Note over V: Wait until applied position reaches 1042, bounded by a timeout
+        V-->>U: Results include order 81, or retryable "not yet" after the timeout
+    end
+```
+*Log konumunu jeton olarak kullanarak bağımsız sistemler arasında read-your-writes. Görünüm yazıcıyla hiç temas kurmaz; yalnızca tek bir log'daki iki sayıyı karşılaştırır.*
+
+Asıl adım 3'tür: konum log tarafından, commit'ten sonra atanır, bu yüzden her okuyucu için geçerlidir. 5. ve 6. adımlarda görünüm, uyguladığı konumu jetonla karşılaştırarak cevap verip veremeyeceğine yerel olarak karar verir. `else` dalı garantinin bedelini gösterir: görünüm geride kalıyorsa istemci lag kadar bekler veya yeniden denenebilir bir cevap alır; yani tutarlı bir okumanın gecikmesi aşağıdan consumer lag ile sınırlıdır. Jeton yalnızca tek bir log içinde anlamlıdır. Partition'lı bir topic'te birden fazla partition'a yazmış bir istemci partition başına bir konum taşımak zorundadır; birden fazla partition tüketen bir görünüm de her birini karşılaştırmalıdır. Oturum garantilerinin ve maliyetlerinin genel ele alınışı [Replikasyon Gecikmesi Problemleri](/distributed-systems/tr/data-management/replication/replication-lag/) sayfasındadır.
+
+:::tip[Konumu state ile aynı yazmada saklayın]
+State'ini bir depoya, tükettiği konumu başka bir depoya yazan bir görünüm, iki yazma arasındaki bir çökmeden sonra ya kayıtları yeniden uygular ya da atlar. Konumu state değişikliğiyle aynı transaction'da saklayın (görünümün kendi veritabanında bir satır, aynı dokümanda bir alan, bir stream processor'da aynı checkpoint). O zaman görünümün state'i, kaydedilmiş `p` için her zaman tam olarak `s_p` olur; bu da yeniden oynatmaları idempotent, konum jetonlarını da doğru kılar.
+:::
+
+## Sıra Nereden Gelir: Sequencer'lar, Partition'lar ve Paylaşımlı Log'lar
+
+Her uygulama iki soruyu cevaplamak zorundadır: konumları ne atar ve kayıtları ne saklar. Cevaplar throughput'u, hata davranışını ve tek bir log'un ne kadar ölçeklenebileceğini belirler.
+
+```mermaid
+flowchart TB
+    subgraph KF["Leader per partition: Kafka, Raft"]
+        KP["Producer"] --> KL["Partition leader assigns offset and stores"]
+        KL --> KR["Followers fetch and copy"]
+    end
+    subgraph CO["Sequencer plus storage: Corfu"]
+        CP["Client"] -->|"1 get next position"| CS["Sequencer counter"]
+        CP -->|"2 write at position"| CU["Storage units, chain replicated"]
+    end
+    subgraph VL["Chained segments: Pulsar, Delos"]
+        VP["Writer"] --> VA["Active segment, single writer"]
+        VA -.->|"sealed on failover or reconfig"| VN["Next segment appended to chain"]
+        VM[("Metadata store holds the chain")] --- VA
+    end
+```
+*Konum atamanın üç yolu. Birincisi sıralamayı ve depolamayı partition başına tek bir düğümde birleştirir; ikincisi bunları ayırır; üçüncüsü log'u bağımsız olarak saklanan segment'lerden oluşan bir zincir haline getirir.*
+
+Kafka'nın ve Raft tabanlı her sistemin kullandığı ilk tasarımda, her partition'ın bir replikası leader'dır: bir sonraki konumu atar ve kaydı yazar; follower'lar onu kopyalar. Sıralama bedavadır, çünkü tek bir süreç ekleme yapar; sıralama noktası ile depolama noktası aynı makinedir, dolayısıyla bir partition'ın throughput'u tek bir leader'ın ağının ve diskinin throughput'udur. Ölçeklenme yalnızca daha fazla partition'dan gelir. Corfu'nun getirdiği ikinci tasarım ikisini ayırır: bir sequencer, ağa bağlı bir sayaç olarak konum dağıtır; istemciler de kayıtları doğrudan o konumun sahibi olan, chain replication ile replike edilen depolama birimine yazar. Sequencer kayıt başına neredeyse hiç iş yapmaz, bu yüzden tek bir log, tek bir depolama düğümünün kaldırabileceğinden çok daha fazla yazma alabilir; ama konum alıp sonra çöken bir istemci bir boşluk (hole) bırakır ve Corfu, okuyucuların terk edilmiş bir konumu çöp olarak işaretleyip log'un onun ötesine ilerlemesini sağlayan açık bir fill işlemine ihtiyaç duyar. Pulsar'ın BookKeeper üzerindeki managed ledger'larının ve Meta'nın Delos'unun kullandığı üçüncü tasarım, tek bir mantıksal log'u segment'lerden oluşan bir zincirle kurar. Her segment'in tek bir yazıcısı vardır ve bir depolama düğümleri quorum'unda saklanır; failover veya yeniden yapılandırma sırasında aktif segment mühürlenir (seal), böylece artık hiçbir ekleme başarılı olamaz ve bir metadata deposunda kayıtlı zincire yeni bir segment eklenir. Delos segment'lere loglet der ve mühürlemeyi, çalışan bir production veritabanının altında bir loglet uygulamasını başkasıyla değiştirmek için kullanır; uygulama bu sırada bir log'dan başka bir şey görmez.
+
+### Partition'lama Toplam Sırayı Throughput'a Takas Eder
+
+Tek bir log sıralama noktasıyla sınırlıdır; bu yüzden ölçekli veri alan her production sistemi veriyi birçok bağımsız log'a böler ve kayıtları anahtara göre yönlendirir. Toplam sıra yalnızca partition başına korunur. Bu, bir anahtarın state'inin yalnızca o anahtarı taşıyan kayıtlara bağlı olduğu her görünüm için yeterlidir: bir siparişin durumu, bir müşterinin bakiyesi, partition anahtarına göre gruplanmış bir toplam. Farklı anahtarlı kayıtları ilişkilendiren her şey için ise yetersizdir ve hata sinsidir. İki partition okuyan bir tüketici, üreticilerin yaşadığı hiçbir sırada var olmamış bir durumu gözlemleyebilir. Bir servis partition 3'ten bir ödemeyi okuyup bu yüzden partition 9'a bir sevkiyat eklerse, partition 9'u partition 3'ten hızlı tüketen bir görünüm sevkiyatı ödeme olmadan gösterir. Ulaştığı `(p3, p9)` konum vektörü, [Dağıtık Snapshot'lar](/distributed-systems/tr/foundations/time-and-ordering/distributed-snapshots/) sayfasındaki anlamıyla tutarlı bir kesit (consistent cut) değildir, çünkü bir nedeni eksiktir.
+
+Çareler şunlardır: nedensel olarak ilişkili kayıtların aynı partition'ı paylaşacağı bir partition anahtarı seçmek, nedenin konumunu sonuç kaydının içinde taşıyıp görünümün onu beklemesini sağlamak veya ilişkili akış için tek bir partition kullanıp onun throughput'unu kabul etmek. Kafka transaction'ları birden fazla partition'a yapılan yazmaları atomik kılar ve iptal edilenleri `read_committed` tüketicilerinden gizler; bu [Tam Olarak Bir Kez Semantiği](/distributed-systems/tr/case-studies/apache-kafka/exactly-once-semantics/) sayfasında açıklanır. Ama partition'lar arasında bir sıra yaratmaz. Partition sayısını sonradan artırmak mevcut kayıtları taşımaz; bir anahtarın gelecekteki kayıtlarının hangi partition'a gideceğini değiştirir. Böylece anahtar başına sıra eski partition'ın içinde ve yeni partition'ın içinde korunur ama değişim anının ötesinde korunmaz; bu tehlike partition planlamasıyla birlikte [Mesaj Kuyruğu ve Event Streaming](/distributed-systems/tr/communication/async-messaging/message-queue-vs-event-streaming/) sayfasında tartışılır.
+
+### Gerçek Sistemler Soyutlamayı Nasıl Uygular
+
+| Sistem | Sıralama noktası | Toplam sıranın birimi | Konum biçimi | Geçmişi tutan | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Kafka | Partition leader'ı | Partition | Offset, artan, ardışık değil | Zaman veya boyut retention'ı, compaction, tiered storage | Birçok grubun okuduğu yüksek throughput'lu anahtarlı akışlar |
+| BookKeeper üzerinde Pulsar | Topic'in sahibi broker, ledger başına tek yazıcı | Ledger zinciri olarak partition | Ledger ID artı entry ID | Retention ve backlog politikası, tiered offload | Sık yeniden dengeleme, çok sayıda topic, ayrık depolama ölçeklemesi |
+| Kinesis Data Streams | Shard | Shard | Sıra numarası, anahtar başına artan, ardışık değil | Yapılandırılabilir retention penceresi | Broker işletmeden yönetilen AWS veri alımı |
+| etcd | Raft leader'ı | Bütün anahtar uzayı | Revision, küme için tek sayaç | Revision compaction | Revision'dan itibaren watch ile küçük, güçlü tutarlı metadata |
+| Corfu, Tango | Sequencer | Bütün log | Ardışık konum | Açık ön ek kırpma | Tek bir global sıraya ihtiyaç duyan araştırma ve özel sistemler |
+| Delos | Aktif loglet | Bütün log | Loglet'ler boyunca ardışık konum | Snapshot sonrası kırpma | Depolamayı canlıyken değiştirmesi gereken control plane veritabanları |
+
+Tablo operasyonel açıdan önemli bir ayrımı gizler: geçmişin sahibi kim. Kafka bir partition'ın saklanan kayıtlarını onu barındıran broker'larda tutar; bir partition'ı taşımanın verisini kopyalamak anlamına gelmesinin sebebi budur. Kafka 3.9'da production'a hazır ilan edilen tiered storage, broker'larda yalnızca yakın tarihli bir son eki tutar, gerisini object storage'a koyar; böylece uzun retention artık broker diskini katlamaz. Pulsar'ın broker'ları ise hiç geçmiş tutmaz; ledger zinciri BookKeeper'da yaşar ve eski ledger'lar dışarı aktarılabilir (offload). etcd soyutlamayı küçük ölçekte gösterir: anahtar uzayındaki her değişiklik küme çapındaki tek bir revision'ı artırır, bir istemci compaction'a uğramamış herhangi bir revision'dan itibaren watch yapabilir ve compaction eski revision'ları sildiğinde, onları isteyen bir izleyici sessizce kısaltılmış bir geçmiş yerine bir hata alır; bu, bir log tüketicisinin ihtiyaç duyduğu sözleşmenin aynısıdır. Kafka'nın kendi depolama yolu, yani segment dosyaları, seyrek (sparse) indeksler ve zero-copy okumalar, [Disk Tabanlı Kalıcılık ve Sıfır Kopyalama Optimizasyonu](/distributed-systems/tr/case-studies/apache-kafka/disk-persistence-zero-copy/) sayfasında ele alınır.
+
+## Örnek Hesap: Entegrasyon Maliyeti, Tek Sıra Bütçesi ve Yeniden Kurma Süresi
+
+Altı kaynak servisi ve dokuz tüketen sistemi olan bir e-ticaret platformu varsayın: ortalama yazma hızı saniyede 20.000 kayıt, ortalama kayıt boyutu 1 KB, replication factor 3 ve 30 günlük retention. Bu bölümdeki bütün sayılar örnek amaçlıdır.
+
+### Pipeline'lar ve Sıralama
+
+Noktadan noktaya entegrasyon, veri alışverişi yapan her kaynak-tüketici çifti için bir pipeline gerektirir; en kötü durumda bu `6 * 9 = 54` pipeline eder ve her birinin kendi offset takibi, yeniden deneme politikası ve sıra anlayışı olur. Paylaşımlı bir log üzerinden ise `6 + 9 = 15` bağlantı yeterlidir ve her tüketici partition başına tek bir sıra okur. Kazanç satır sayısında değildir; on beş bağlantının tek bir hata modelini ve tek bir devam etme biçimini paylaşmasındadır.
+
+Ürün ekibinin bütün kayıtlar üzerinde tek bir global sıra istediğini, yani her görünümün her kaydı tam olarak aynı sırayla uygulamasını istediğini varsayın. Saniyede 20.000 kayıtta tek bir log, tek bir sıralama noktasında 20 MB/s kabul etmek zorundadır; daha kısıtlayıcı olanı, her görünüm kayıtları bu sırayla tek tek uygulamak zorundadır ve kayıt başına `1 / 20.000 s = 50 mikrosaniye` bütçe kalır. Batch'lenmemiş yazma başına 2 ms harcayan bir sink'e sahip görünüm saniyede 500 kayıt uygulayabilir; bu girdi hızının %2,5'idir ve görünüm sınırsızca geride kalır. Batch başına 20 ms varsayımıyla 1.000 kaydı bir transaction'da toplarsa saniyede 50.000 kayda ulaşır ve yetişir, ama yalnızca hiçbir batch takılmadığı sürece. Müşteriye göre anahtarlanmış 48 partition ile her görünüm örneği partition başına saniyede yalnızca `20.000 / 48 = 417` kayıt işlemek zorundadır; bu, kayıt başına 2,4 ms'lik bir bütçedir, batch'lenmemiş yazmalar bunu neredeyse karşılar, batch'li yazmalar ise geniş bir payla karşılar. Global sıra, kayıt başına payda 48 katlık bir maliyet getirir; bu yüzden yalnızca gerçekten ihtiyaç duyan akışlar için istenmelidir.
+
+### Depolama ve Yeniden Kurma
+
+Log günde `20 MB/s * 86.400 s = 1,728 TB` mantıksal veri alır; üç replikayla bu günde 5,18 TB eder. Otuz günlük retention 51,8 TB mantıksal veri ve 155,5 TB replike broker depolaması tutar; tiered storage bir günü yerelde tutarsa broker diskleri yaklaşık 5,2 TB, object storage ise geri kalanını tutar.
+
+Şimdi yeni bir arama indeksinin saklanan geçmişin tamamından kurulması gerektiğini düşünün. Her tüketici örneğinin indeksin yazma yoluyla sınırlı olarak 15 MB/s uyguladığını ve paralelliğin partition sayısına eşit olduğunu varsayın. Yeniden kurma sürerken canlı trafik 20 MB/s ile gelmeye devam eder; dolayısıyla `P` partition için yeniden kurma, log'un başına `P * 15 - 20` MB/s hızla yaklaşır. 48 partition ile bu 700 MB/s'dir ve yeniden kurma `51,8 TB / 700 MB/s = 74.000 s`, yani yaklaşık 20,6 saat sürer. 12 partition ile 160 MB/s ve 90 saattir. İndeks sipariş başına yalnızca en son dokümana ihtiyaç duyuyorsa ve compact edilmiş bir topic 1 KB'lık 50 milyon anahtar tutuyorsa, aynı yeniden kurma 50 GB okur ve 700 MB/s'de yaklaşık 71 saniyede biter.
+
+```mermaid
+xychart-beta
+    title "Time to rebuild a view from 30 days of history (illustrative)"
+    x-axis "Partitions = consumer parallelism" [6, 12, 24, 48, 96]
+    y-axis "Hours" 0 --> 220
+    bar [205.7, 90, 42.4, 20.6, 10.1]
+```
+*20 MB/s canlı trafik gelmeye devam ederken tüketici başına 15 MB/s ile 51,8 TB'ın yeniden kurulma süresi. Throughput değerleri varsayımdır.*
+
+Üç sonuç çıkar. Yeniden kurma süresini log değil, partition sayısı ve en yavaş sink belirler; bugünün yazma hızı için seçilen partition sayısı, türetilmiş her görünümün kurtarma süresini de belirler. Eğri soldaki noktada düzleşir, çünkü canlı veri alımı küçük bir kümenin yeniden oynatma hızından giderek büyüyen bir pay yer: altı partition'da yeniden oynatma kapasitesinin %22'si yalnızca yeni yazmalara yetişmeye gider. Ve retention, türetilmiş veri için bir kurtarma noktası (recovery point) kararıdır: kaynak log'u 30 gün tutan bir görünüm, ancak 30 günden fazlasına ihtiyaç duymuyorsa sıfırdan yeniden kurulabilir; bütün geçmişe ihtiyaç duyan bir görünüm ise compact edilmiş bir topic'ten, sınırsız retention'lı tiered storage'dan veya bir snapshot artı sonrasındaki log'dan okumak zorundadır.
+
+## Log'u Kayıt Sistemi Olarak İşletmek
+
+Log, seçilen üründen değil, yapılandırma ve disiplinden dolayı kayıt sistemi (system of record) olur. Aşağıdaki ayarlar Kafka'nındır; aynı kararlar her uygulamada farklı adlarla vardır.
+
+| Karar | Kafka ayarı | Etkisi | Kayıt sistemi topic'i için yönerge |
+|---|---|---|---|
+| Geçmiş ne kadar yaşar | `retention.ms`, `retention.bytes` | Daha eski veya boyutu aşan kayıtlar segment bütün olarak silinir | Herhangi bir görünüm sıfırdan kurulacaksa `-1` (sınırsız); aksi halde en az en uzun yeniden kurma artı kesinti payı |
+| Anahtar başına yalnızca sonuncuyu tut | `cleanup.policy=compact` | Anahtar-değer görünümleri için fold sonucu korunur, geçmiş kaybolur | Varlık state'i için kullanın; denetim veya yeniden işleme her değişikliği gerektiriyorsa ayrı bir tam geçmiş topic'i tutun |
+| Commit ne demektir | `acks`, `min.insync.replicas`, replication factor | Bir konum verilmeden önce kaç kopya bulunur | `acks=all`, RF 3, `min.insync.replicas=2` |
+| Hata anında konum kararlılığı | `unclean.leader.election.enable` | Senkronda olmayan bir replikanın leader olup geçmişi kırpıp kırpamayacağı | Varsayılan olan `false`; bu tür topic'lerde asla açmayın |
+| Uzun geçmişin maliyeti | `remote.storage.enable`, `local.retention.ms` | Eski segment'ler object storage'a taşınır | Retention broker diskine göre uzunsa açın |
+| Paralellik ve sıra | Partition sayısı, partitioner anahtarı | Sıranın birimi ve azami tüketici paralelliği | Kayıtları sıralı kalması gereken varlığa göre anahtarlayın; boyutu throughput kadar yeniden kurma süresinden de hesaplayın |
+
+```shell
+# A system-of-record topic: no time-based deletion, older segments in object storage.
+# The broker must enable remote.log.storage.system.enable and load a RemoteStorageManager plugin.
+kafka-topics.sh --bootstrap-server "$BOOTSTRAP" --create --topic orders.events.v1 \
+  --partitions 48 --replication-factor 3 \
+  --config retention.ms=-1 \
+  --config min.insync.replicas=2 \
+  --config unclean.leader.election.enable=false \
+  --config remote.storage.enable=true \
+  --config local.retention.ms=86400000
+```
+
+İki disiplin ayarlar kadar önemlidir. Yazmalar önce log'a gitmeli ya da kaynak veritabanının kendi commit sırasından change data capture ile çıkmalıdır; veritabanına commit edip ardından log'a yayımlayan bir servis, dual write'ı fazladan bir adımla yeniden kurmuş olur. Ve her kayıt biçimi, log o biçimde kayıt sakladığı sürece okunabilir kalmalıdır, çünkü bir yeniden oynatma en eski biçimi önce okur; uyumluluk kuralları ve registry'ler [Şema Evrimi ve Schema Registry](/distributed-systems/tr/communication/async-messaging/schema-evolution-registry/) sayfasında, event sourcing kullanan sistemler için ise [Event Versiyonlama ve Şema Evrimi](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-versioning/) sayfasında ele alınır. Kişisel verilerin silinmesi talepleri değişmezlikle çatışır: işe yarayan tasarımlar, bir tombstone'un anahtarın geçmişini kaldırdığı compact edilmiş bir topic ya da her kişinin kayıtlarını kişiye özel bir anahtarla şifreleyip anahtarı silmektir; ikisi de ilk kayıt yazılmadan önce tasarlanmalıdır.
+
+### Entegrasyon Tasarımlarının Karşılaştırması
+
+| Tasarım | Doğruluk kaynağı | Kopyalar arası sıra | Yeniden oynatma ve yeni tüketiciler | Ana maliyet | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Uygulamadan dual write | Yok; her depo kendi başına | Eşzamanlılık altında tanımsız | Yok | Çökme ve yarış koşullarından sonra sessiz ayrışma | Uyuşması gereken veri için asla; yalnızca TTL'li, en iyi çaba (best-effort) cache'ler için kabul edilebilir |
+| Noktadan noktaya ETL veya API senkronu | Her kaynak | Pipeline başına | Pipeline başına, çoğu zaman tam yeniden dışa aktarım | Pipeline'lar kaynak çarpı tüketici kadar büyür | İki üç sistem, düşük değişim hızı, batch tazeliği yeterli |
+| Paylaşımlı operasyonel veritabanı | Veritabanı | Veritabanı transaction sırası | Okuyucular yalnızca güncel state'i sorgular | Herkes için tek şema ve tek ölçeklenme sınırı | Tek ekip, tek depo, bağımsız görünüm yok |
+| Kayıt sistemi olarak commit log | Log | Partition başına, her görünüm için aynı | Saklanan herhangi bir konum | Retention depolaması, şemaların uzun ömrü, lag | Birçok bağımsız görünüm, yeniden kurmalar ve olguların sırasının denetimi |
+| Mesaj kuyruğu | Üreticinin deposu | Zayıf; mesaj başına teslim | Onaydan sonra yok | Geçmiş yok, yeniden oynatma yok | Her mesajın tek tüketicisi olduğu iş dağıtımı |
+
+## Hata Modları ve Operasyon
+
+Soyutlamaya özgü hatalar, log çalışmaya devam ederken görünümlerin, iddia ettikleri gibi log'un fonksiyonu olmayı sessizce bıraktığı hatalardır. Onaylanmış yazmaların kaybolması veya çevrimdışı partition'lar gibi belirli bir broker'ın hataları, yukarıda bağlantısı verilen sistem sayfalarında ele alınır.
+
+### Kırpmadan Sonra Konumun Yeniden Kullanılması
+
+Tetikleyici: log, tüketicilerin daha önce gördüğü konumları yeniden atar. Klasik sebep Kafka'da unclean leader election'dır: senkronda olmayan bir replika daha kısa bir log'la leader olur, eski leader'ın son eki kırpılır ve yeni kayıtlar aynı offset'lere eklenir. Diğer sebepler bir topic'i silip aynı adla yeniden yaratmak, bir log'u en son kayıtlardan önce alınmış bir yedekten geri yüklemek ve yansıtılmış (mirrored) bir kümeye failover yapmaktır; son durumda offset'ler her kümeye yereldir ve MirrorMaker 2 tüketici konumlarını kopyalamak yerine çevirmek zorundadır.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producer
+    participant A as Old leader
+    participant B as Out-of-sync replica
+    participant V as Ledger view
+    P->>A: Append records, offsets 1000 to 1099
+    A-->>V: View reads 1000 to 1099 and commits position 1100
+    Note over A,B: B stopped fetching at offset 999
+    rect rgb(70, 40, 40)
+    Note over A: A fails
+    B->>B: Unclean election, B leads with log end 1000
+    P->>B: New records appended at offsets 1000 to 1149
+    end
+    V->>B: Fetch from 1100
+    B-->>V: Records 1100 to 1149
+    Note over V: New records 1000 to 1099 never applied. Old 1000 to 1099 applied but no longer in the log
+```
+*Konumun yeniden kullanılmasına dair örnek bir zaman çizelgesi. Görünümün konumu geçerli, lag'i normal görünür; ama state'i artık log'un herhangi bir ön ekinin fold'u değildir.*
+
+2. adım, 6. adımın sessizce geçersiz kıldığı bir konumu kaydeder. Görünüm 7. adımda veri istediğinde istediği offset mevcuttur; broker hatasız veri döndürür ve görünümün state'i artık log'un kaybettiği 100 kaydı içerir, log'un sahip olduğu 100 kaydı ise içermez. `(partition, offset)` ile tekilleştirme yapan bir görünüm durumu daha da kötüleştirir, çünkü konumunu daha önce gördüğü yeni kayıtları reddeder. Yeni log commit edilmiş konumdan kısaysa tüketici bunun yerine bir aralık dışı (out-of-range) hatası alır ve `auto.offset.reset` politikasına göre sıfırlanır; bu da ya sona doğru sessiz bir atlama ya da tam bir yeniden oynatmadır. Tespit: broker'lardaki unclean election metrikleri (`UncleanLeaderElectionsPerSec`), sıfırlama veya aralık dışı hatası log'layan tüketiciler ve görünümün checksum'unu aynı aralık için log'dan yeniden hesaplanan bir checksum'la karşılaştıran periyodik mutabakat. Hafifletme önleyicidir: unclean election'ı kapalı tutun, `min.insync.replicas` değerini en az iki yapın, topic adlarını farklı veriler için asla yeniden kullanmayın ve kümeler arasında konumları kopyalamak yerine çevirin. Kurtarma, etkilenen görünümlerin ayrışmadan önceki bir konumdan yeniden kurulmasıdır.
+
+:::danger[Yeniden kullanılan bir konum görünümleri sessizce bozar]
+Her görünüm, her tekilleştirme deposu ve her okuma jetonu, bir konumun tek bir kaydı sonsuza dek adlandırdığını varsayar. Bir log commit edilmiş geçmişi kırpıp konumları yeniden kullandığında hiçbir şey yüksek sesle hata vermez: tüketiciler geçerli offset'leri okumaya ve normal lag raporlamaya devam ederken state'leri log'la uyuşmayı bırakır. Kayıt sistemi olan bir log'daki her unclean election'ı, topic yeniden yaratmayı veya geri yüklemeyi, türetilmiş her görünümün olaydan önceki bir konumdan yeniden kurulmasını gerektiren bir olay (incident) olarak ele alın.
+:::
+
+### Deterministik Olmayan Tüketiciler
+
+Tetikleyici: `apply` saati, rastgele sayıları veya değişebilen bir harici servisi okur. Belirtiler: yeniden kurulan bir görünüm yerini aldığı canlı görünümle uyuşmaz; aynı log'dan kurulan bir görünümün iki replikası farklı toplamlar raporlar. Tespit: partition'ların bir örneklemi üzerinde periyodik olarak gölge (shadow) yeniden kurma çalıştırın ve state'ini aynı konumda canlı görünümle karşılaştırın; zamana dayalı kurallar veya zenginleştirme alanları etrafında kümelenen farklar sebebe işaret eder. Hafifletme: zamanı, kimlikleri ve referans verisini kayıtlara ya da event time'a göre join edilen log'lara taşıyın. Kurtarma: `apply`'ı düzeltin, yeniden kurun ve görünümleri bilinen bir konumda değiştirin.
+
+### Log Yazması Kılığında Dual Write
+
+Tetikleyici: bir servis kendi veritabanına commit edip ardından olayı yayımlar ya da önce yayımlayıp sonra commit eder. İkisi arasındaki bir çökme veya zaman aşımı, log'da veritabanının sahip olduğu bir olgunun eksik kalmasına ya da veritabanında olmayan bir olgunun log'da bulunmasına yol açar. Belirtiler: kayıt kaynağı ile bütün görünümler arasında, yükle ilişkisi olmayan, nadir ve kalıcı uyumsuzluklar. Tespit: kaynak veritabanı ile görünümler arasında anahtar aralığı başına sayım veya checksum mutabakatı. Hafifletme: log'u tek yazma yolu yapın ya da log'u veritabanının commit sırasından change data capture veya [Outbox Deseni](/distributed-systems/tr/coordination/distributed-transactions/outbox-pattern/) ile üretin. Kurtarma: tek tek kayıtları yetkili taraftan onarın, ardından yazma yolunu düzeltin.
+
+:::caution[Commit'ten sonra yayımlamak log deseni değildir]
+"Veritabanına kaydet, sonra Kafka'ya gönder", commit log kullandığını iddia edip kullanmayan en yaygın tasarımdır. Veritabanının ve log'un ayrı commit noktaları vardır; bu yüzden eşzamanlı yazıcılar altında sıraları farklılaşabilir ve bir çökmeden sonra herhangi biri bir kaydı kaçırabilir. Veritabanı kayıt sistemi olarak kalacaksa log'u onun commit sırasından türetin; log kayıt sistemiyse servisin veritabanı sadece başka bir görünümdür.
+:::
+
+### Geçmişin İhtiyaç Duyulmadan Önce Kırpılması
+
+Tetikleyici: retention, bir yeniden kurmanın, yeni bir tüketicinin veya bir hata düzeltmesinin ihtiyaç duyduğu kayıtları siler. Geride kalan bir tüketiciyi retention'ın yakalaması durumu [Mesaj Kuyruğu ve Event Streaming](/distributed-systems/tr/communication/async-messaging/message-queue-vs-event-streaming/) sayfasında ele alınır; doğruluk kaynağı olarak log tasarımına özgü durum ise gerçekleşemeyen yeniden kurmadır, çünkü log artık başlangıcı tutmamaktadır. Belirtiler: tam bir yeniden oynatma varsayan bir yeniden işleme planı, en erken offset'in görünümün dayandığı ilk kayıttan günler veya haftalar sonra olduğunu keşfeder. Tespit: her topic için log başlangıç offset'inin zaman damgasını her görünümün dayandığı en eski veriyle karşılaştırın ve aradaki pay ölçülen yeniden kurma süresinin altına düştüğünde alarm verin. Hafifletme: kayıt sistemi topic'leri için tiered storage ile sınırsız retention, varlık state'i için compact edilmiş eş topic'ler ve yeniden kurmanın sıfırdan değil bir snapshot'tan başlayabilmesi için konumuyla etiketlenmiş periyodik görünüm snapshot'ları.
+
+### Sıralama Sıcak Noktaları ve Partition'lar Arası Nedensellik
+
+Tetikleyici: tek bir sıra gerektiren bir akış tek bir partition'a konur ya da trafiğe hâkim olan bir anahtar tek bir sıralama noktasının arkasında durur. Belirtiler: bir partition'da lag büyürken diğerleri boştadır; tüketici eklemek hiçbir şeyi değiştirmez. Tespit: partition başına consumer lag ve partition başına byte hızı. Hafifletme: sıra gereksinimini gerçekten ihtiyaç duyan anahtara daraltın ya da akışı bölün; çarpık (skewed) anahtarlar [Çarpıklık ve Sıcak Nokta Problemleri](/distributed-systems/tr/data-management/data-partitioning/skew-hot-spots/) sayfasında ele alınır. Bununla ilişkili doğruluk hatası, yani iki kayıt farklı partition'larda olduğu için bir sonucu nedeninden önce gösteren görünüm, kendiliğinden kapanan nadir referans boşlukları olarak görünür; tespit, referans verdiği konum henüz uygulanmamış kayıtları saymaktır, hafifletme ise daha önce anlatılan aynı partition'a koyma veya nedensel konum taşıma tekniğidir.
+
+### Hata İmzalarının Özeti
+
+| Hata | Dışarıdan görünen belirti | Tespit sinyali | Hafifletme |
+|---|---|---|---|
+| Konumun yeniden kullanılması | Görünümler normal lag ile log'dan uzaklaşır | Unclean election metriği, offset sıfırlamaları, görünüm-log checksum'ları | Unclean election'ı kapatın, adları yeniden kullanmayın, kümeler arasında konumları çevirin, yeniden kurun |
+| Deterministik olmayan tüketici | Yeniden kurulan görünüm canlı görünümden farklı | Aynı konumda gölge yeniden kurma farkı | Zamanı, kimlikleri ve referans verisini log'dan alın |
+| Kılık değiştirmiş dual write | Kaynakla nadir, kalıcı uyumsuzluklar | Kaynak-görünüm mutabakatı | Önce log'a yazma, CDC, outbox |
+| Kırpılmış geçmiş | Log'dan yeniden kurma imkânsız | Log başlangıç zaman damgası ile görünüm bağımlılık ufku | Sınırsız veya tiered retention, compact edilmiş eş topic'ler, konum etiketli snapshot'lar |
+| Sıralama sıcak noktası | Bir partition geride, diğerleri boşta | Partition başına lag ve byte hızı | Sıra gereksinimini daraltın, anahtarları bölün |
+| Partition'lar arası nedensellik | Sonuçlar nedenlerden önce görünür | Uygulanmamış bir nedensel konumu bekleyen kayıt sayısı | İlişkili anahtarları aynı partition'a koyun, nedensel konumları taşıyın |
+
+## Log Ne Zaman Doğruluk Kaynağı Olmalı
+
+Log'u şu durumlarda kayıt sistemi yapın: bağımsız olarak sahiplenilen birçok sistem aynı olguların tutarlı türevlerini tutmak zorundaysa; görünümler üreticilere dokunmadan yeniden kurulmalı veya yeni görünümler eklenmeliyse; olguların sırası denetim ve hata ayıklama için başlı başına değerliyse; ve tüketicilerin ihtiyaç duyduğu tutarlılık anahtar veya partition başına ifade edilebiliyorsa. Üreticilerin kendi veritabanı zaten kılık değiştirmiş bir log olduğunda da uyar, örneğin bir defter (ledger) ya da durum geçişleri akışı; bu durumda [Event Sourcing](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-sourcing/) aynı fikri alan modeli düzeyinde uygular.
+
+Şu durumlarda log'u yalnızca bir taşıma katmanı olarak kullanın, doğruluk kaynağı bir veritabanı olsun ve log ondan türetilsin: sistem güncel state üzerinde transaction semantiğiyle rastgele sorgulara cevap vermek zorundaysa, yazmaların çoğu birkaç sıcak satırın yerinde güncellenmesiyse ya da ekip saklanan her kaydı okunabilir tutmayı taahhüt edemiyorsa. Tek veritabanlı tek bir servisin besleyeceği bağımsız görünüm yoksa hiç benimsemeyin; log bir bileşen, bir gecikme ve bir şema disiplini ekler, karşılığında hiçbir şey kazandırmaz. Tek bir global sıranın tek bir sıralama noktasının throughput'undan fazlasında gerektiği yerde kullanmayın; ya gereksinim bir anahtara daralır ya da tasarım başka bir mekanizmaya ihtiyaç duyar. Yavaş ve bağımsız olarak başarısız olan işler için iş kuyruğu olarak kullanmayın; orada mesaj başına onay daha iyi uyar. Ve kişisel verilerin silinebilir olması gereken yerde, silme ilk kayıttan itibaren tasarıma dahil edilmedikçe benimsemeyin; çünkü değişmezlik soyutlamanın gücüdür ve silmenin zor olmasının sebebidir.
+
+Log'un akrabaları sık sık onunla karıştırılır. [Lambda Mimarisi](/distributed-systems/tr/data-processing/hybrid-architectures/lambda-architecture/) ve [Kappa Mimarisi](/distributed-systems/tr/data-processing/hybrid-architectures/kappa-architecture/), log'u batch ve akış görünümleri için kullanan tasarımlardır. Consensus, replike bir log'un hatalar altında sırasına nasıl karar verdiğidir ve [Raft](/distributed-systems/tr/coordination/consensus-algorithms/raft/) sayfasında ele alınır. Log yapılı (log-structured) depolama motorları ise kelimeyi paylaşır ama soyutlamayı paylaşmaz: bir LSM-tree veriyi anahtara göre sıralar, bir commit log ise varış sırasına göre.
+
+## Further Reading
+
+- Jay Kreps, *The Log: What Every Software Engineer Should Know About Real-Time Data's Unifying Abstraction*, LinkedIn Engineering blog, 2013.
+- Jay Kreps, Neha Narkhede, and Jun Rao, *Kafka: a Distributed Messaging System for Log Processing*, NetDB Workshop, 2011.
+- Mahesh Balakrishnan, Dahlia Malkhi, Vijayan Prabhakaran, Ted Wobber, Michael Wei, and John D. Davis, *CORFU: A Shared Log Design for Flash Clusters*, USENIX NSDI, 2012.
+- Mahesh Balakrishnan, Dahlia Malkhi, Ted Wobber, Ming Wu, Vijayan Prabhakaran, Michael Wei, John D. Davis, Sriram Rao, Tao Zou, and Aviad Zuck, *Tango: Distributed Data Structures over a Shared Log*, ACM SOSP, 2013.
+- Mahesh Balakrishnan et al., *Virtual Consensus in Delos*, USENIX OSDI, 2020.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017.
