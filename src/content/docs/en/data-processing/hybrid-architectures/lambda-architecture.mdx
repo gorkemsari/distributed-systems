@@ -1,5 +1,321 @@
 ---
 title: "Lambda Architecture: The Complexity of Batch + Speed Layers"
-sidebar:
-  order: 2
+description: "How Lambda merges a recomputed batch view with an incremental speed view, the cut-point and decomposability rules that keep it exact, and its dual-code cost."
+lastUpdated: 2026-12-28
 ---
+
+Lambda architecture computes every query result as the merge of two views over the same immutable input: a batch view, recomputed periodically from the complete history by a batch engine, and a realtime view, maintained incrementally by a stream processor for only the data the latest batch view has not yet absorbed. Nathan Marz described it in 2011 in a blog post titled *How to beat the CAP theorem*, originally calling it the batch/realtime architecture, out of the experience of building analytics at BackType and then Twitter with Hadoop and Storm. The design has three layers: the batch layer holds the master dataset and runs the recomputation, the serving layer bulk-loads each batch result and serves random reads from it, and the speed layer covers the gap between the end of the batch input and now.
+
+The problem it addressed was concrete in 2011. Batch engines such as Hadoop MapReduce could compute exact answers over petabytes, but only hours after the fact. Stream processors of that generation, Storm among them, could update counters within seconds, but they delivered records at least once, kept their state in external stores with no transactional link to their input positions, and had no robust way to correct a result once a bug or a duplicate had corrupted it. Neither alone gave both freshness and trustworthy history. Lambda's answer was to let the stream path be fast and approximately right, and to make the batch path periodically overwrite its mistakes with results that are a pure function of all the data ever collected.
+
+The core trade-off is correctness through recomputation bought with two implementations of the same logic. Every metric exists twice, once as a batch job and once as a streaming job, written against different engines with different semantics for time, duplicates, and failure, and the two must agree closely enough that the replacement of one by the other is invisible to users. In exchange, any error in the fresh part of an answer lives only until the next batch run, and any error in the logic itself, once fixed, can be erased from all of history by recomputing from the immutable input. Whether that exchange is worth it depends on how much the batch layer knows that the speed layer cannot, which is the question the rest of this page makes precise.
+
+```mermaid
+flowchart LR
+    SRC["Producers"] --> Q[["Ingestion log"]]
+    Q -->|"append raw facts"| MD[("Master dataset, immutable")]
+    Q -->|"consume new records"| SP["Speed layer stream job"]
+    MD -->|"recompute f(all data)"| BL["Batch layer job"]
+    BL -->|"bulk load, version k"| SV[("Serving layer batch view")]
+    SP -->|"incremental updates"| RT[("Realtime view")]
+    SV -->|"view k plus its cut point"| QM["Query merge"]
+    RT -->|"buckets after the cut"| QM
+    QM --> U["Client"]
+```
+*The three layers. Both paths read the same records; only the batch path reads all of them, and only the query merge knows how the two results fit together.*
+
+The structural point to notice is that the two paths share nothing between the ingestion log and the query. The batch layer never reads the realtime view and the speed layer never reads the batch view; each computes its result independently from the raw records. The only place the two meet is the query merge, which needs exactly one piece of shared knowledge: where the batch view's input ends. Everything that goes wrong in Lambda systems either breaks that piece of knowledge or breaks the assumption that the two results can be combined at all.
+
+## Three Layers and the Query-Time Merge
+
+Each layer is built around one property that the other two lack. The master dataset is complete and immutable, the serving layer is read-optimized and replaced wholesale, and the speed layer is mutable and small. The architecture works only if each layer is used for the property it has.
+
+### Master Dataset: Immutable Raw Facts
+
+The master dataset is the append-only collection of every raw record ever ingested, stored in its original, unaggregated form. Marz's model calls these records facts: each one states something that was true at a point in time ("user 17 clicked ad 4 at 12:03:11") and is never updated or deleted in the ordinary course of operation. A changed address is a new fact with a later timestamp, not an overwrite of the old one. In the reference stack from Marz and Warren's book, the master dataset lived on the Hadoop Distributed File System (HDFS), organized by the Pail library into directories that let a job read a subset of the data, typically by arrival period.
+
+Immutability is what gives the architecture its strongest property. Because nothing in the master dataset is ever modified, any view computed from it can be thrown away and computed again, and a program bug can destroy only derived data, never the input. Marz called this human-fault tolerance: the most common source of data corruption is not hardware but people deploying wrong code, and an architecture whose only mutable state is derived can recover from wrong code by running correct code. The same property is the reason the master dataset grows without bound, and the reason deleting a person's data is a rewrite of history rather than a single command.
+
+The master dataset is a specific application of the idea in [The Commit Log Abstraction](/distributed-systems/en/data-processing/hybrid-architectures/commit-log-abstraction/): an immutable, replayable record of facts from which every view is a deterministic function. Lambda differs from the pure log design in where the history lives (files organized for batch scans rather than a log read in order) and in how views are computed from it (two engines rather than one).
+
+### Batch Layer and Serving Layer: Recompute, Bulk Load, Swap
+
+The batch layer periodically runs a function `f` over the master dataset and produces a batch view: a precomputed index keyed for the queries the application will ask, such as clicks per campaign per hour. In the textbook version `f` reads all of the data every run, so the view is exactly `f(all data before the cut)`, where the cut is the boundary of the input that run read. The view carries the cut as metadata. A run takes hours on a large dataset, and the next run starts when the previous one finishes, so the batch layer is always recomputing, and its output always lags reality by at least one run duration.
+
+The serving layer loads each new batch view and serves random reads from it. It does not accept random writes, which makes it far simpler than a general database: ElephantDB, the serving store in the original stack, and the read-only store type of Project Voldemort both had a batch job build complete index files offline and then had the serving nodes download them and switch over. No write path means no write-ahead log, no compaction triggered by updates, no concurrency control between readers and writers, and a trivial recovery story: a node that loses its files downloads them again. The cost is that the serving layer can only ever hold what the last batch run computed.
+
+The switch from view `k` to view `k + 1` is the critical operation of the batch side. The new view is loaded in full beside the old one, validated, and then made current by changing a single pointer that names the active version and its cut. Until that pointer moves, queries read view `k`; after it moves, they read view `k + 1`. Keeping view `k` for a while after the switch turns a bad batch run into a pointer rollback rather than an incident.
+
+### Speed Layer: Incremental State for the Uncovered Suffix
+
+The speed layer consumes the same ingested records as they arrive and maintains realtime views in a store that supports random reads and writes, Cassandra in the reference stack, HBase or Redis in many deployments. Its algorithm is incremental: each record updates the affected keys of the realtime view in place. It never sees the full history, only the suffix the batch views have not absorbed, and its state is discarded once a batch view covers the same data.
+
+That last property is what Marz called complexity isolation. Incremental algorithms over mutable state are where the hard problems of distributed data live: concurrent updates, at-least-once delivery that double counts, partial failures between updating the view and recording progress. Lambda accepts all of them but confines them to a small, short-lived dataset whose errors expire automatically. If the speed layer overcounts during a worker restart, the overcount survives at most until the batch run that covers that period is published.
+
+## Why the Merge Is Correct: Cut Points and Decomposable Views
+
+A Lambda query returns `merge(batch_view, realtime_view)`. For that to equal `f(all data)`, three things must be true: every record must be counted on exactly one side, the view must be decomposable so that results over two disjoint parts of the input combine into the result over their union, and the query must read a batch view and the matching part of the realtime view as one consistent pair. Most of the engineering in a working Lambda system is the enforcement of these three conditions.
+
+### The Cut Must Be Defined on Arrival, Not on Event Time
+
+Every record must belong to exactly one side, which requires a single attribute that both sides compute identically and that never changes after it is assigned. The attribute that works is the arrival batch, the period or log range in which the record was ingested. Assign each record a batch identifier `b(r)` when it lands in the master dataset, for example the hour of arrival or a range of ingestion-log offsets, and seal each batch once its period has ended and its files are complete. Batch run `k` reads exactly the sealed batches with `b(r) < b_k`; the speed layer keys its state by `(view key, b(r))`; the query adds the batch view to the realtime buckets with `b >= b_k`. Twitter's Summingbird framework used this structure: its batch side produced results tagged with a batch identifier, its online side aggregated under `(key, batchId)` keys, and the client read the batch result first and filled the remaining gap from online results.
+
+The cut must not be defined on event time. Event time, the timestamp the producer wrote, says nothing about when the record became visible to either side; the distinction is developed in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/). If the batch view covers "events before 00:00" and the speed layer discards its state for event times before 00:00 when that view is published, an event stamped 23:58 that arrives at 00:20, after the batch run read its input, is in neither view until the following run absorbs it. If instead the batch run reads the currently open arrival partition, a record can be in both views at once. Event time still matters, but as a dimension of the view key (clicks per campaign per event hour), not as the boundary between the layers: a late record lands in its event-time bucket on whichever side its arrival batch belongs to.
+
+```mermaid
+gantt
+    title Batch runs, cuts, and the suffix the speed layer must cover (R = 6 h)
+    dateFormat HH:mm
+    axisFormat %H:%M
+    todayMarker off
+    section Batch layer
+    Run k reads batches before 00-00       :b1, 00:00, 6h
+    Run k+1 reads batches before 06-00     :b2, 06:00, 6h
+    Run k+2 reads batches before 12-00     :b3, 12:00, 6h
+    section Serving layer
+    View k served, cut 00-00               :s1, 06:00, 6h
+    View k+1 served, cut 06-00             :s2, 12:00, 6h
+    section Speed layer
+    Buckets from 00-00 needed              :r1, 00:00, 12h
+    Buckets from 06-00 needed              :r2, 06:00, 12h
+```
+*Back-to-back batch runs of R = 6 hours. Each realtime bucket must survive from its arrival until the batch view that covers it is served, which is up to 2R later. The schedule is illustrative.*
+
+The chart shows why the speed layer's window is twice the batch run time, not equal to it. Run `k` starts at 00:00 and reads everything that arrived before 00:00; its view is not served until 06:00. Run `k + 1`, which covers 00:00 to 06:00, is not served until 12:00. A record that arrived at 00:01 therefore has to be answered from the speed layer for almost twelve hours. In general, with run duration `R` and publication delay `L` for loading and validating the view, the speed layer must hold up to `2R + L` of data, and any slip in the batch schedule lengthens that window by the same amount. Sizing the speed layer for `R` instead of `2R + L` is a classic source of gaps, examined in the failure section.
+
+### Decomposability: Which Views Can Be Merged
+
+The merge step requires that the view over the union of two disjoint inputs can be computed from the views over each part: `f(A ∪ B) = merge(f(A), f(B))`. Views built from an associative merge operation with an identity element, a monoid in algebraic terms, have this property: counts and sums add, minima and maxima take the extremum, sets union, and the merge works for any partition of the input into batches. Summingbird made this an API requirement: its values had to be at least semigroups (associative, with no identity required), and the framework relied on associativity to combine batch and online results regardless of how the input had been grouped.
+
+Many useful metrics do not decompose in their natural form. The number of distinct users who clicked an ad today is not the batch layer's distinct count for the hours it covers plus the speed layer's distinct count for the rest, because the same user can appear on both sides. Averages do not add, but they decompose if each side stores a sum and a count. Medians and exact percentiles do not decompose at all. Top-K lists decompose only approximately: an item that ranks eleventh on both sides can be first in the union. The standard remedy is to store a mergeable summary rather than the final number: HyperLogLog sketches for distinct counts, which merge by taking the maximum of each register, t-digests or similar quantile sketches for percentiles, and count-min sketches with a candidate list for heavy hitters. The summary must be the same structure, with the same parameters, on both sides, because a sketch built with 2^14 registers cannot be merged with one built with 2^12 without losing the precision of the larger one, and an exact set cannot be merged with a sketch at all.
+
+:::caution[An exact batch number and an approximate speed number do not add]
+A frequent Lambda bug is a batch job that computes an exact distinct count and a speed job that computes a HyperLogLog estimate, merged by addition. The result double counts every user active on both sides of the cut, and the error grows with the size of the speed window. Decide the merge representation per metric before writing either job, and store that representation on both sides, even if the batch side could afford an exact answer.
+:::
+
+### Atomic Swap and Bucket Expiry
+
+The third condition is that a query reads a batch view and the realtime buckets that match its cut. The batch view's version and its cut `b_k` must be read together, from the same pointer, and the speed layer must not discard a bucket until no query can still be reading a batch view that excludes it. Both errors are easy to make, because the pointer lives in the serving layer while bucket expiry lives in the speed layer, and the two are operated by different jobs.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Batch job run k+1
+    participant S as Serving layer
+    participant P as Version pointer
+    participant R as Realtime store
+    participant Q as Query service
+    B->>S: Load view k+1 files, cut b = 06-00
+    S-->>B: Loaded and validated
+    B->>P: Set active = k+1, cut = 06-00
+    Q->>P: Read active version and cut
+    P-->>Q: k+1, cut 06-00
+    Q->>S: Get key from view k+1
+    Q->>R: Get key buckets with b at or after 06-00
+    Note over Q: Answer = view k+1 merged with those buckets
+    Note over R: Buckets before 06-00 kept until no reader holds version k
+    R->>R: Drop buckets before 06-00 after grace period
+```
+*A swap that keeps every query consistent. The pointer carries the version and its cut together, and bucket expiry waits for the pointer, not for a clock.*
+
+Step 3 is the linearization point of the swap: before it every query uses view `k` with cut 00:00, after it every query uses view `k + 1` with cut 06:00, and because the query reads the version and the cut from the same pointer in step 4, no query can combine one version with the other's cut. Steps 6 and 7 read the two sides under that single cut. The final note is what prevents the opposite error: a query that read the pointer just before step 3 is still summing buckets from 00:00, so the buckets for 00:00 to 06:00 must outlive the swap by more than the longest query. Expiry is triggered by the pointer advancing, plus a grace period, never by a time-to-live (TTL) chosen in advance.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: first record of arrival batch b
+    Open --> Sealed: batch period ends, files complete
+    Sealed --> Covered: pointer moves to a view with cut after b
+    Covered --> Dropped: grace period elapses
+    Sealed --> Expired: TTL fires before any covering view
+    Expired --> [*]: gap until the next view is served
+    Dropped --> [*]
+```
+*Lifecycle of one realtime bucket. The Expired path is the failure that a clock-based expiry introduces when the batch layer falls behind.*
+
+The state machine makes the dependency explicit. A bucket can only be dropped after it is covered, and it can only be covered after its arrival batch is sealed and a batch run that read it has been published. Any shortcut from `Sealed` to deletion, which is what a fixed TTL on the realtime store does, creates a window in which the data is in neither view. A TTL is still useful as a backstop against unbounded growth, but it must be set well above the longest batch delay the system can tolerate, and its firing on an uncovered bucket should be an alert, not a routine event.
+
+### Eventual Accuracy and the CAP Claim
+
+With the three conditions satisfied and both sides exact, the merged answer equals `f(all data ingested so far)` at every moment. In practice the speed layer is allowed to be less accurate than the batch layer: it may run with at-least-once delivery, approximate algorithms, or a narrower notion of lateness. The answer is then exact for the covered prefix and approximate for the suffix, and the size of the approximate part is bounded by the speed window, `2R + L`. Every error in the suffix disappears when a batch view covers it. This is the precise meaning of eventual accuracy, and the streaming chapter's description of the batch layer as a perfect watermark applied after the fact is the same idea from the other side: the batch run reads only sealed input, so it waits until the input it reads is complete, as discussed in [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/).
+
+Marz's title claimed that this structure beats the CAP theorem. The argument was that the batch side, being a pure function of immutable data, has no consistency problem to trade against availability, so the trade-off shrinks to the speed layer, where state is small and errors are temporary. The CAP theorem itself is unaffected: the speed layer's store still chooses between consistency and availability under partition, as described in [The CAP Theorem](/distributed-systems/en/data-management/consistency-models/cap-theorem/), and the merged answer is only eventually consistent. Jay Kreps rejected the framing in 2014, and I agree with him on this point: what the architecture actually provides is recomputation from immutable input, a property about recovering from wrong code, not a way around a theorem about replicas under partition. That property is valuable, and it is available without a second code path, which is the argument of [Kappa Architecture](/distributed-systems/en/data-processing/hybrid-architectures/kappa-architecture/).
+
+## Worked Example: Ad-Click Analytics With Two Years of History
+
+Assume an advertising platform ingesting 40,000 click and impression events per second on average, 500 bytes per event as stored in the master dataset, with two years of history retained. The serving layer answers impressions, clicks, and distinct users per campaign per hour. All numbers in this section are illustrative, and the batch cluster is assumed to scan the master dataset at an aggregate 20 GB/s.
+
+### Batch Run Time and the Speed Window
+
+The master dataset grows by `40,000 * 86,400 * 500 B = 1.728 TB` per day, and two years hold `730 * 1.728 TB = 1,261 TB`, about 1.26 PB. A textbook full recomputation scans all of it: `1,261,000 GB / 20 GB/s = 63,050 s`, about 17.5 hours, before counting shuffle, the build of the serving files, and their load. With back-to-back runs, the speed layer must hold up to `2R`, 35 hours, plus the publication delay. The same platform after its first month had 52 TB, a 43-minute run, and a speed window under 1.5 hours; nothing about the architecture changed, only the age of the dataset.
+
+```mermaid
+xychart-beta
+    title "Batch run time and speed window vs. retained history (illustrative)"
+    x-axis "Days of history in the master dataset" [30, 90, 180, 365, 545, 730]
+    y-axis "Hours" 0 --> 36
+    line [0.72, 2.16, 4.32, 8.76, 13.08, 17.52]
+    line [1.44, 4.32, 8.64, 17.52, 26.16, 35.04]
+    line [0.17, 0.17, 0.17, 0.17, 0.17, 0.17]
+```
+*Lower rising line: full-recompute scan time R at 20 GB/s. Upper rising line: the speed window 2R. Flat line: a run that recomputes only the last 7 days. Fixed overheads are excluded; throughput is an assumption.*
+
+The two rising lines are the economic pressure that drives most production Lambda systems away from the textbook. A full recomputation scans history at a cost proportional to its age, while the useful new information per run is constant, so a two-year-old system reads about 1.26 PB to absorb one run's worth of new data, `17.5 h * 40,000 events/s * 500 B`, about 1.26 TB: a thousand bytes read per byte added. Recomputing only a trailing window of days, the flat line, reads `7 * 1.728 TB = 12.1 TB` in about 10 minutes of scan time. It also gives up part of what made Lambda attractive: a code fix now rewrites only the last seven days automatically, and older days need an explicit backfill. Most real deployments make exactly this choice and treat full recomputation as an occasional, deliberate operation.
+
+### Speed-Layer State and Accuracy
+
+Distinct users per campaign per hour must be merged across the cut, so both sides store HyperLogLog sketches. With `m = 2^14` registers of 6 bits, a dense sketch takes `16,384 * 6 / 8 = 12,288` bytes, and its relative standard error is `1.04 / sqrt(m) = 1.04 / 128`, about 0.81%. Assume 30,000 campaigns are active in a typical hour. Each hour of speed window then holds `30,000 * 12,288 B = 369 MB` of sketches, plus negligible counters. With the windowed batch at a one-hour cycle and a 30-minute publication delay, the speed layer holds `2 * 1 + 0.5 = 2.5` hours, about 0.92 GB. With the full recompute it holds 35.5 hours, about 13.1 GB. Both fit in memory; the difference matters less for size than for how much of the answer is approximate and how long a speed-layer bug stays visible.
+
+Assume the speed layer runs with at-least-once delivery and, as an illustrative figure, double counts 0.1% of clicks in normal operation and up to 3% during a worker restart window. A query for "clicks for campaign 4 today" at 15:00 with a one-hour batch cycle reads 12 or 13 hours from the batch view and two to three hours from the speed layer, so even a 3% speed-layer overcount moves the daily total by at most about `3% * 3 / 15 = 0.6%`, and the error is gone within 2.5 hours. With the 35-hour window the same query is answered entirely from the speed layer, and its 3% error is the daily total's error for more than a day. The batch layer's accuracy is worth only as much as the share of each answer it actually serves.
+
+### The Cost of a Broken Swap
+
+Now assume the swap is not atomic: the serving layer publishes view `k + 1` with cut 14:00, but the query service reads the cut from a configuration that refreshes every five minutes and still sums realtime buckets from 13:00. For up to five minutes, every daily total double counts the 13:00 to 14:00 hour. At 15:00, with traffic spread evenly, one hour is a fifteenth of the day, so daily totals jump by about 6.7% and then fall back. The inverse mistake, dropping the 13:00 bucket before the new view is served, produces a 6.7% dip. Either is enough to trigger alerts on dashboards and, worse, to be captured by any downstream job that snapshots the totals during the window.
+
+## Implementations and Production Trade-offs
+
+Few systems today implement the architecture as described in 2011. Most keep its central contract (an exact, reproducible batch result that eventually replaces a fast approximate one) and change how the layers are built.
+
+### How Real Systems Implement It
+
+The original stack used HDFS with Pail for the master dataset, Cascalog (and its Java variant JCascalog) on Hadoop for the batch layer, ElephantDB for the serving layer, and Storm, later with its Trident micro-batch API, writing to Cassandra for the speed layer. Each metric was written twice, in a Datalog-style query language for batch and as a Storm topology for streaming. That duplication is the root of Kreps's critique in *Questioning the Lambda Architecture* (2014): maintaining code that must produce the same result in two complex distributed systems is, in his words, a problem he did not think was fixable, and his account of LinkedIn's hybrid experiments described them as working but unpleasant.
+
+Summingbird, open-sourced by Twitter in 2013 and described in a 2014 VLDB paper, attacked the duplication directly: a job is written once against an abstract producer API and compiled into a Scalding (Hadoop) job, a Storm topology, or both in hybrid mode. Its semigroup requirement is the decomposability condition turned into a type constraint, and its batch-identifier keys are the arrival-based cut described above. Kreps's counterpoint was that such an abstraction supports only the features common to both engines and cuts users off from each engine's ecosystem. The same pattern returned in a more general form with Apache Beam, whose pipelines run unchanged on batch and streaming runners, Spark's DataFrame API shared by batch jobs and Structured Streaming, and Flink's batch execution mode for DataStream programs, described in [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/). These remove the second codebase but not the second operation: two jobs, two schedules, two sets of failure modes, and a merge.
+
+Apache Druid, which served both streamed and batch-processed data in early Lambda deployments at Metamarkets and Yahoo, puts the swap inside the storage engine. Data is stored in segments per time chunk, and each segment carries a version. Streaming ingestion creates segments that are queryable before they are published; a batch ingestion that overwrites a time chunk creates a new set of segments for the same interval with a higher version, and Druid's documentation describes the version as multi-version concurrency control for batch overwrites: the new segments are loaded without being queried, queries flip to them once loading completes, and the overshadowed segments are dropped shortly after. The swap is atomic per time chunk without any application code, which makes Druid one of the few systems where Lambda's hardest step is a built-in feature; its broader design is covered in [Apache Pinot / Druid](/distributed-systems/en/case-studies/realtime-analytics/apache-pinot-druid/). Note the cut here is by time chunk, so the batch job must read every record whose timestamp falls in the chunk, including late arrivals, before it overwrites.
+
+The most common contemporary form runs on table formats over object storage, sometimes called a lakehouse. A streaming job appends to the current day's partitions of an Apache Iceberg, Delta Lake, or Apache Hudi table for freshness, and a nightly batch job recomputes the closed days from the raw table and atomically overwrites their partitions. The atomicity comes from the table format's snapshot commit, the cut is the set of closed partitions, and readers see either the streaming version of a day or the batch version, never a sum of both. This collapses the serving and realtime views into one table, which removes the query-time merge and with it most swap bugs, while keeping the two code paths.
+
+### Configuration That Encodes the Contract
+
+The parameters that matter in a Lambda deployment are mostly contracts between layers rather than engine settings.
+
+| Parameter | Typical setting | Effect | Guidance |
+|---|---|---|---|
+| Arrival batch size | 1 hour, or a range of log offsets | Granularity of the cut and of realtime buckets | Smaller batches shorten the speed window but add per-run overhead and metadata |
+| Seal delay | Period end plus the slowest writer's flush | When a batch may be read by the batch layer | Seal only when every writer has closed its files; read nothing unsealed |
+| Batch cycle and recompute window | Hourly or nightly; full history or trailing N days | R, cost per run, how far a code fix propagates automatically | Choose N from the lateness of corrections, run full recomputes deliberately |
+| Speed retention | Pointer-driven drop plus TTL backstop | Whether gaps can appear when the batch layer is late | TTL well above the worst tolerated batch delay, alert on expiry of uncovered buckets |
+| Version retention in serving | Previous one or two views | Speed of rollback after a bad batch run | Keep at least one previous view loaded or loadable within minutes |
+| Merge representation | Per metric: sum, count pair, sketch type and size | Whether the merge is correct | Same representation and parameters on both sides |
+
+In a table-format deployment, the batch side of the contract is often a single statement that recomputes closed partitions and replaces them atomically. In Spark SQL, setting `spark.sql.sources.partitionOverwriteMode` to `dynamic` makes `INSERT OVERWRITE` replace only the partitions the query writes, rather than every partition of the table:
+
+```sql
+-- Batch layer: recompute the last 7 closed days and replace exactly those partitions.
+SET spark.sql.sources.partitionOverwriteMode = dynamic;
+INSERT OVERWRITE TABLE ads.campaign_hourly PARTITION (event_date)
+SELECT campaign_id,
+       date_trunc('hour', event_ts)          AS event_hour,
+       count_if(kind = 'impression')         AS impressions,
+       count_if(kind = 'click')              AS clicks,
+       hll_sketch_agg(user_id, 14)           AS users_sketch,  -- same lgK as the stream job
+       to_date(event_ts)                     AS event_date
+FROM raw.ad_events
+WHERE to_date(event_ts) BETWEEN date_sub(current_date(), 7) AND date_sub(current_date(), 1)
+GROUP BY campaign_id, date_trunc('hour', event_ts), to_date(event_ts);
+```
+
+The statement shows the contract in miniature. The recompute window is the `WHERE` clause; the overwrite is atomic per partition through the table format's commit; and the sketch parameter must match the streaming job's, or the two sides' distinct counts cannot be merged by a later query over a range that spans the cut. The sketch function shown is Spark's DataSketches-based HLL aggregate in recent Spark versions; other engines provide equivalent functions under different names, and the parameter that must match is the register count, whatever it is called.
+
+### Comparison With the Alternatives
+
+| Design | Source of correct results | Code paths | Freshness | Main cost | When to prefer |
+|---|---|---|---|---|---|
+| Lambda with query-time merge | Periodic batch recompute over immutable data | Two, plus the merge | Seconds | Dual logic, swap and cut protocol, speed window grows with R | Speed path is genuinely less correct than batch, and the merge is decomposable |
+| Lambda with partition overwrite | Nightly or hourly batch overwrite of closed partitions | Two, no query merge | Seconds for open partitions | Dual logic, a visible change when a partition is overwritten | Analytics tables where closed periods must match an authoritative batch definition |
+| Kappa, replay to reprocess | One stream job, replayed from the log on change | One | Seconds | Replay throughput and retention, exactness depends on the stream engine | Stream engine gives exactly-once state and event-time completeness |
+| Batch only | Batch recompute | One | Hours | No fresh results | Consumers act on closed periods only |
+| Stream only with retractions | Stream job updates and retracts results | One | Seconds | State size, every consumer must handle updates | Low latency and exact convergence both needed, no batch-only knowledge |
+
+The table's first column is the real decision. Lambda earns its second code path only when the batch side knows something the stream side cannot: inputs that arrive only in batch (billing files, partner reports), joins against reference data that is corrected after the fact, deduplication across days, or a computation that is far cheaper to express as a scan than as incremental state. When the stream engine provides exactly-once state with event-time completeness, as described in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/) and the stream processing chapter, the batch side often knows nothing more, and its only remaining job is reprocessing after code changes, which a replay does with one codebase.
+
+## Failure Modes and Operations
+
+Lambda's characteristic failures are failures of agreement: the two sides disagree on the logic, on the cut, or on time, and the merge turns the disagreement into a visible jump or a silent error. Failures of the individual engines (a failed Hadoop task, a crashed stream worker) are covered on their own pages, such as [Checkpointing and Fault Tolerance](/distributed-systems/en/data-processing/batch-processing/checkpointing-fault-tolerance/).
+
+### Logic Drift Between the Two Paths
+
+Trigger: the batch and streaming implementations of a metric diverge, because one was changed and the other was not, or because they handle an edge case differently (a timezone in the bucket boundary, a filter on bot traffic, deduplication by a different key, a null in a join). Symptoms: a sawtooth in every chart, where the freshest hours move by a consistent percentage when the batch view replaces them, and users learn not to trust the last few hours. Detection: before dropping each covered bucket, compare the speed layer's value for that bucket with the batch view's value for the same arrival batch and emit the relative difference per metric as a time series; alert when its distribution shifts. Mitigation: define each metric once (a shared library, a single-definition framework such as Beam, or a SQL definition run by both engines), and run the two implementations against a fixed golden input in continuous integration. Recovery: fix the divergent side; if the batch side was wrong, recompute the affected window.
+
+:::tip[The swap is the only free reconciliation you will get]
+At every swap the system holds two independent computations of the same arrival batches, one from each code path. Comparing them per metric before the speed buckets are dropped costs almost nothing and is the most sensitive detector of logic drift, duplicate delivery, and lost records in the speed layer. Systems that skip this comparison discover drift from users.
+:::
+
+### Double Count or Gap at the Cut
+
+Trigger: the query combines a batch view with realtime buckets that do not match its cut. Causes include a cut stored separately from the view version, a speed layer that expires buckets on a timer, a batch run that reads an unsealed arrival partition, and a cut defined on event time.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Batch job
+    participant S as Serving layer
+    participant C as Cut config, cached 5 min
+    participant R as Realtime store
+    participant Q as Query service
+    B->>S: Publish view k+1, cut 14-00
+    Note over C: Still says cut 13-00 until next refresh
+    rect rgb(70, 40, 40)
+    Q->>S: Read active view, gets k+1
+    Q->>C: Read cut, gets 13-00
+    Q->>R: Sum buckets from 13-00
+    Note over Q: 13-00 to 14-00 counted in view and in buckets, totals up about 6.7 pct
+    end
+    alt Speed layer expires on a timer instead
+        R->>R: TTL drops 13-00 bucket before view k+1 is served
+        Note over Q: Same hour in neither side, totals down about 6.7 pct
+    end
+    C->>C: Refresh, cut 14-00
+    Q->>R: Sum buckets from 14-00
+    Note over Q: Totals correct again
+```
+*An illustrative timeline of the two boundary errors, using the numbers from the worked example. Both heal by themselves, which is why they are often dismissed as noise.*
+
+In steps 3 to 5 the query reads a version and a cut from two sources that change at different times, so it adds view `k + 1`, which already includes 13:00 to 14:00, to buckets from 13:00. The `alt` branch is the mirror error, a bucket deleted by a clock rather than by the pointer. Detection: plot the merged total for a fixed past period at a fine time resolution; a correct system produces a flat line across swaps, and a broken one produces steps that coincide with swap times. A synthetic canary key that receives a known number of records per hour turns the check into an exact assertion. Mitigation: store the cut inside the version pointer, drive expiry from the pointer, read only sealed partitions, and define the cut on arrival batches. Recovery is automatic once the window passes, but downstream snapshots taken during it must be recomputed.
+
+:::danger[Downstream snapshots freeze transient errors]
+A boundary double count lasts minutes in the serving layer but permanently in any system that copied the totals during those minutes: an invoice generated from the dashboard, a budget pacing job that stopped a campaign, an export to a partner. Treat a detected boundary error as an incident with a list of consumers to recheck, not as a self-healing glitch.
+:::
+
+### Batch Layer Falling Behind
+
+Trigger: batch run time grows with history, a cluster loses capacity, or a run fails and is retried, so `R` and the gap between cuts grow. Symptoms: the speed layer serves a growing share of every answer, its store grows, approximation and duplicate errors become visible, and eventually the TTL backstop fires on uncovered buckets. Detection: batch view age, `now - cut`, as the primary service-level indicator of the batch side, with an alert at a fixed multiple of the expected `2R + L`; speed store size per arrival batch; count of buckets expired while uncovered. Mitigation: windowed recomputation, incremental batch jobs that reuse prior results for unchanged input, more capacity, and a TTL sized for the worst tolerated delay. Recovery: run the overdue batch with priority, and if buckets expired uncovered, rebuild them by replaying the arrival batches through the speed job.
+
+### A Bad Batch View Published
+
+Trigger: a batch run produces wrong results, from a code bug, a partial input read, or corrupted reference data, and the swap publishes it, overwriting good results for all of history at once. This is the failure Lambda is designed to make recoverable, and it is also the one with the largest blast radius, because one run rewrites everything. Symptoms: historical numbers change at the moment of a swap. Detection: a validation gate before the pointer moves: row counts per partition against the previous view, totals per day against the raw input counts, and the per-bucket comparison with the speed layer for the newest batches; block the swap on large deviations. Mitigation and recovery: keep the previous version, move the pointer back, fix the job, and recompute. Because the master dataset is immutable, the fix is complete.
+
+### Correcting or Deleting Data in the Master Dataset
+
+Trigger: a record must be removed or corrected at its source, for example a fraud-adjusted click or a person's data subject to an erasure request. Symptoms: the speed layer is unaffected (it never sees old data), but the batch layer either keeps recomputing the removed record or, with windowed recomputation, keeps it in every day older than the window. Detection: an audit that the erased identifiers are absent from the master dataset and from every serving partition. Mitigation: model corrections as new facts that cancel earlier ones where the domain allows it, keep personal data in separately keyed or encrypted form so that deleting a key renders it unreadable, and schedule partition rewrites for erasure. Recovery: rewrite the affected master partitions and recompute every view partition that read them, including those outside the routine window.
+
+### Summary of Failure Signatures
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Logic drift | Freshest hours shift by a steady percentage at each swap | Per-bucket speed vs. batch difference at swap time | Single metric definition, golden-input tests |
+| Boundary double count or gap | Steps in totals that coincide with swaps | Flat-line check on a fixed past period, canary key | Cut inside the version pointer, pointer-driven expiry, sealed partitions |
+| Batch falling behind | Growing approximate share, growing speed store | Batch view age against `2R + L`, uncovered expirations | Windowed or incremental batch, capacity, TTL sized for worst delay |
+| Bad batch view | History changes at a swap | Pre-swap validation gate | Version retention and pointer rollback |
+| Undeletable history | Erased data reappears in old partitions | Erasure audit across master and serving data | Cancelling facts, per-subject keys, scheduled rewrites |
+
+## When the Second Code Path Is Worth It
+
+Use Lambda when three conditions hold together. The batch side must know something the streaming side cannot know in time: data that arrives only in batch, corrections that land days later, cross-day deduplication, or joins against reference data that is restated after the fact. The results must be decomposable, or made decomposable by storing mergeable summaries, so that the merge is exact. And the organization must be able to own two implementations with a single definition of each metric and a per-swap reconciliation. Billing and financial reporting, where a closed period must match an authoritative batch computation and a fresh estimate is useful but explicitly provisional, are the clearest fit; the partition-overwrite form is the usual implementation.
+
+Do not use Lambda when the streaming engine can produce the final answer: with exactly-once state, event-time windows, and a bounded lateness, the batch layer recomputes what the stream already knows, and reprocessing after code changes is better done by replaying the log through one job, as described in [Kappa Architecture](/distributed-systems/en/data-processing/hybrid-architectures/kappa-architecture/). Do not use it when the metrics are medians, exact distinct counts, or other non-decomposable values that cannot be replaced by sketches with acceptable error. Do not use it when the team cannot afford to keep two code paths identical, because drift is not a risk but the default outcome. And do not use it to obtain stronger consistency than the speed layer's store provides: the merged answer is only eventually accurate, and anything that needs read-your-writes on fresh data needs a different design.
+
+Several adjacent ideas are commonly confused with it. Kappa is the single-path alternative that keeps Lambda's immutable input and replaces recomputation with replay. Change data capture, in [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/), is a way to feed both layers from an operational database, not an architecture for computing views. CQRS (Command Query Responsibility Segregation), in [CQRS](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/cqrs/), also separates a write model from read views, but its views are maintained by one path per view, without a batch recomputation that overwrites them. Moving from a central Lambda platform to domain-owned data products is the organizational question taken up in [Data Mesh](/distributed-systems/en/case-studies/realtime-analytics/data-mesh-principles/).
+
+:::note[Not AWS Lambda]
+The architecture's name predates and is unrelated to the AWS Lambda serverless compute service. Marz chose it informally; it does not refer to the lambda calculus either, beyond the general idea that views are pure functions of the data.
+:::
+
+## Further Reading
+
+- Nathan Marz and James Warren, *Big Data: Principles and Best Practices of Scalable Realtime Data Systems*, Manning Publications, 2015.
+- Nathan Marz, *How to beat the CAP theorem*, nathanmarz.com blog, 2011.
+- Jay Kreps, *Questioning the Lambda Architecture*, O'Reilly Radar, 2014. https://www.oreilly.com/radar/questioning-the-lambda-architecture/
+- P. Oscar Boykin, Sam Ritchie, Ian O'Connell, and Jimmy Lin, *Summingbird: A Framework for Integrating Batch and Online MapReduce Computations*, PVLDB 7(13), 2014.
+- Fangjin Yang, Eric Tschetter, Xavier Léauté, Nelson Ray, Gian Merlino, and Deep Ganguli, *Druid: A Real-time Analytical Data Store*, ACM SIGMOD, 2014.
+- Tyler Akidau, Slava Chernyak, and Reuven Lax, *Streaming Systems*, O'Reilly Media, 2018.

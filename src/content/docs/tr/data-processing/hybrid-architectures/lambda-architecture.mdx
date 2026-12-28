@@ -1,6 +1,321 @@
 ---
 title: "Lambda Mimarisi: Batch + Hız Katmanlarının Karmaşıklığı"
-description: ""
-sidebar:
-  order: 2
+description: "Lambda'da yeniden hesaplanan batch görünümünün artımlı hız görünümüyle birleşmesi, sonucu kesin tutan kesim ve ayrıştırılabilirlik kuralları, çift kodun bedeli."
+lastUpdated: 2026-12-28
 ---
+
+Lambda mimarisi her sorgu sonucunu, aynı değiştirilemez girdi üzerindeki iki görünümün (view) birleşimi olarak hesaplar: bir batch motorunun tüm geçmişten periyodik olarak yeniden hesapladığı batch görünümü ve bir stream işlemcinin yalnızca son batch görünümünün henüz kapsamadığı veri için artımlı (incremental) olarak güncellediği gerçek zamanlı görünüm. Nathan Marz bu mimariyi 2011'de *How to beat the CAP theorem* başlıklı bir blog yazısında, başlangıçta batch/realtime mimarisi adıyla tarif etti; fikir, önce BackType'ta, ardından Twitter'da Hadoop ve Storm ile analitik sistemler kurma deneyiminden doğmuştu. Tasarımın üç katmanı vardır: batch katmanı ana veri kümesini (master dataset) tutar ve yeniden hesaplamayı çalıştırır; sunum katmanı (serving layer) her batch sonucunu toplu olarak yükler ve ondan rastgele okumalara yanıt verir; hız katmanı (speed layer) ise batch girdisinin bittiği nokta ile şimdi arasındaki boşluğu kapatır.
+
+Çözdüğü problem 2011'de somuttu. Hadoop MapReduce gibi batch motorları petabaytlar üzerinde kesin cevaplar hesaplayabiliyordu, ama ancak saatler sonra. Storm'un da aralarında bulunduğu o kuşağın stream işlemcileri sayaçları saniyeler içinde güncelleyebiliyordu; ancak kayıtları en az bir kez (at-least-once) teslim ediyor, state'lerini girdi konumlarıyla hiçbir transaction bağı olmayan harici depolarda tutuyor ve bir hata ya da mükerrer kayıt sonucu bozduğunda onu düzeltmenin sağlam bir yolunu sunmuyordu. Hiçbiri tek başına hem tazelik hem de güvenilir bir geçmiş vermiyordu. Lambda'nın cevabı, stream yolunun hızlı ve yaklaşık olarak doğru olmasına izin vermek ve batch yolunun, toplanmış tüm verinin saf bir fonksiyonu olan sonuçlarla onun hatalarını periyodik olarak ezmesini sağlamaktı.
+
+Asıl denge şudur: yeniden hesaplama yoluyla elde edilen doğruluk, aynı mantığın iki ayrı implementasyonuyla satın alınır. Her metrik iki kez vardır: bir kez batch işi, bir kez streaming işi olarak; zamanı, mükerrer kayıtları ve hataları farklı semantiklerle ele alan farklı motorlara karşı yazılır ve birinin diğerinin yerini alması kullanıcıya görünmeyecek kadar birbirine yakın sonuç üretmeleri gerekir. Karşılığında bir cevabın taze kısmındaki her hata yalnızca bir sonraki batch çalışmasına kadar yaşar; mantığın kendisindeki bir hata ise düzeltildiğinde değiştirilemez girdiden yeniden hesaplanarak tüm geçmişten silinebilir. Bu takasın değip değmeyeceği, batch katmanının hız katmanının bilemeyeceği ne kadar şey bildiğine bağlıdır; sayfanın geri kalanı bu soruyu kesinleştirir.
+
+```mermaid
+flowchart LR
+    SRC["Producers"] --> Q[["Ingestion log"]]
+    Q -->|"append raw facts"| MD[("Master dataset, immutable")]
+    Q -->|"consume new records"| SP["Speed layer stream job"]
+    MD -->|"recompute f(all data)"| BL["Batch layer job"]
+    BL -->|"bulk load, version k"| SV[("Serving layer batch view")]
+    SP -->|"incremental updates"| RT[("Realtime view")]
+    SV -->|"view k plus its cut point"| QM["Query merge"]
+    RT -->|"buckets after the cut"| QM
+    QM --> U["Client"]
+```
+*Üç katman. İki yol da aynı kayıtları okur; hepsini okuyan yalnızca batch yoludur ve iki sonucun birbirine nasıl oturduğunu yalnızca sorgu birleştirme adımı bilir.*
+
+Fark edilmesi gereken yapısal nokta, iki yolun ingestion log'u ile sorgu arasında hiçbir şey paylaşmamasıdır. Batch katmanı gerçek zamanlı görünümü, hız katmanı da batch görünümünü hiç okumaz; her biri sonucunu ham kayıtlardan bağımsız olarak hesaplar. İkisinin buluştuğu tek yer sorgu birleştirmesidir ve bu adım tam olarak tek bir ortak bilgiye ihtiyaç duyar: batch görünümünün girdisinin nerede bittiği. Lambda sistemlerinde ters giden her şey ya bu bilgiyi bozar ya da iki sonucun hiç birleştirilebilir olduğu varsayımını.
+
+## Üç Katman ve Sorgu Anında Birleştirme
+
+Her katman, diğer ikisinde olmayan tek bir özellik etrafında kurulur. Ana veri kümesi eksiksiz ve değiştirilemezdir, sunum katmanı okumaya göre optimize edilmiştir ve bütün hâlinde değiştirilir, hız katmanı ise değiştirilebilir ve küçüktür. Mimari ancak her katman sahip olduğu özellik için kullanıldığında çalışır.
+
+### Ana Veri Kümesi: Değiştirilemez Ham Olgular
+
+Ana veri kümesi, şimdiye kadar alınmış her ham kaydın özgün, toplulaştırılmamış biçimiyle saklandığı, yalnızca sonuna ekleme yapılan koleksiyondur. Marz'ın modeli bu kayıtlara olgu (fact) der: her biri belirli bir anda doğru olan bir şeyi ifade eder ("17 numaralı kullanıcı 12:03:11'de 4 numaralı reklama tıkladı") ve olağan işleyişte asla güncellenmez ya da silinmez. Değişen bir adres, eskisinin üzerine yazılmış bir değer değil, daha geç zaman damgalı yeni bir olgudur. Marz ve Warren'ın kitabındaki referans yığında ana veri kümesi Hadoop Distributed File System (HDFS) üzerinde yaşar; Pail kütüphanesi onu, bir işin verinin bir alt kümesini, tipik olarak varış dönemine göre okuyabileceği dizinlere ayırır.
+
+Mimarinin en güçlü özelliğini veren değişmezliktir. Ana veri kümesinde hiçbir şey değiştirilmediği için ondan hesaplanan her görünüm atılıp yeniden hesaplanabilir; bir program hatası yalnızca türetilmiş veriyi bozabilir, girdiyi asla. Marz buna insan hatasına dayanıklılık (human-fault tolerance) adını verdi: veri bozulmasının en yaygın kaynağı donanım değil, yanlış kod deploy eden insanlardır ve değiştirilebilir state'i yalnızca türetilmiş veriden ibaret olan bir mimari, yanlış koddan doğru kodu çalıştırarak kurtulabilir. Ana veri kümesinin sınırsız büyümesinin ve bir kişinin verisini silmenin tek bir komut değil, geçmişin yeniden yazılması olmasının sebebi de aynı özelliktir.
+
+Ana veri kümesi, [Commit Log Soyutlaması](/distributed-systems/tr/data-processing/hybrid-architectures/commit-log-abstraction/) sayfasındaki fikrin özel bir uygulamasıdır: her görünümün deterministik bir fonksiyonu olduğu, değiştirilemez ve yeniden oynatılabilir bir olgu kaydı. Lambda saf log tasarımından iki noktada ayrılır: geçmişin nerede yaşadığı (sırayla okunan bir log yerine batch taramalarına göre düzenlenmiş dosyalar) ve görünümlerin ondan nasıl hesaplandığı (tek motor yerine iki motor).
+
+### Batch ve Sunum Katmanları: Yeniden Hesapla, Toplu Yükle, Değiştir
+
+Batch katmanı ana veri kümesi üzerinde periyodik olarak bir `f` fonksiyonu çalıştırır ve bir batch görünümü üretir: uygulamanın soracağı sorgulara göre anahtarlanmış, önceden hesaplanmış bir indeks, örneğin kampanya ve saat başına tıklama sayısı. Ders kitabı sürümünde `f` her çalışmada verinin tamamını okur; dolayısıyla görünüm tam olarak `f(kesimden önceki tüm veri)` olur. Kesim (cut), o çalışmanın okuduğu girdinin sınırıdır ve görünüm bu kesimi metadata olarak taşır. Büyük bir veri kümesinde bir çalışma saatler sürer ve bir sonraki çalışma öncekinin bittiği anda başlar; bu yüzden batch katmanı sürekli yeniden hesaplama yapar ve çıktısı gerçekliğin her zaman en az bir çalışma süresi gerisindedir.
+
+Sunum katmanı her yeni batch görünümünü yükler ve ondan rastgele okumalara yanıt verir. Rastgele yazma kabul etmez; bu da onu genel amaçlı bir veritabanından çok daha basit kılar. Özgün yığındaki sunum deposu ElephantDB ve Project Voldemort'un salt okunur depo tipi, eksiksiz indeks dosyalarını bir batch işinde çevrimdışı olarak oluşturur, ardından sunum node'larının bu dosyaları indirip onlara geçmesini sağlardı. Yazma yolu olmaması; write-ahead log, güncellemelerin tetiklediği compaction ve okuyucularla yazıcılar arasında eşzamanlılık denetimi olmaması ve önemsiz bir kurtarma hikâyesi demektir: dosyalarını kaybeden bir node onları yeniden indirir. Bedeli, sunum katmanının yalnızca son batch çalışmasının hesapladığını tutabilmesidir.
+
+`k` görünümünden `k + 1` görünümüne geçiş, batch tarafının kritik işlemidir. Yeni görünüm eskisinin yanına eksiksiz olarak yüklenir, doğrulanır ve ardından aktif sürümü ve onun kesimini adlandıran tek bir işaretçi (pointer) değiştirilerek geçerli hâle getirilir. İşaretçi hareket edene kadar sorgular `k` görünümünü okur; hareket ettikten sonra `k + 1`'i. `k` görünümünü geçişten sonra bir süre tutmak, kötü bir batch çalışmasını bir olay (incident) olmaktan çıkarıp işaretçinin geri alınmasına indirger.
+
+### Hız Katmanı: Kapsanmamış Son Ek İçin Artımlı State
+
+Hız katmanı aynı kayıtları geldikleri anda tüketir ve gerçek zamanlı görünümleri rastgele okuma ve yazmayı destekleyen bir depoda tutar: referans yığında Cassandra, birçok kurulumda HBase ya da Redis. Algoritması artımlıdır: her kayıt gerçek zamanlı görünümün ilgili anahtarlarını yerinde günceller. Tüm geçmişi hiç görmez, yalnızca batch görünümlerinin henüz kapsamadığı son eki (suffix) görür ve aynı veriyi bir batch görünümü kapsadığında state'i atılır.
+
+Marz'ın karmaşıklığın yalıtılması (complexity isolation) dediği şey bu son özelliktir. Değiştirilebilir state üzerinde çalışan artımlı algoritmalar, dağıtık verinin zor problemlerinin yaşadığı yerdir: eşzamanlı güncellemeler, iki kez sayan at-least-once teslim, görünümü güncellemek ile ilerlemeyi kaydetmek arasındaki kısmi hatalar. Lambda bunların hepsini kabul eder, ancak hataları kendiliğinden süresi dolan küçük ve kısa ömürlü bir veri kümesine hapseder. Hız katmanı bir worker yeniden başlatılırken fazla sayarsa, bu fazlalık en çok o dönemi kapsayan batch çalışması yayımlanana kadar yaşar.
+
+## Birleştirme Neden Doğrudur: Kesim Noktaları ve Ayrıştırılabilir Görünümler
+
+Bir Lambda sorgusu `merge(batch_view, realtime_view)` döndürür. Bunun `f(tüm veri)`'ye eşit olması için üç şeyin doğru olması gerekir: her kayıt iki taraftan tam olarak birinde sayılmalı; görünüm ayrıştırılabilir (decomposable) olmalı, yani girdinin iki ayrık parçası üzerindeki sonuçlar birleşimleri üzerindeki sonuca dönüşebilmeli; ve sorgu bir batch görünümü ile gerçek zamanlı görünümün ona karşılık gelen kısmını tutarlı tek bir çift olarak okumalıdır. Çalışan bir Lambda sisteminde mühendisliğin büyük kısmı bu üç koşulu zorlamaktan ibarettir.
+
+### Kesim Olay Zamanına Değil, Varışa Göre Tanımlanmalıdır
+
+Her kaydın tam olarak bir tarafa ait olması, iki tarafın da aynı biçimde hesapladığı ve atandıktan sonra asla değişmeyen tek bir öznitelik gerektirir. İşe yarayan öznitelik varış batch'idir, yani kaydın alındığı dönem ya da log aralığı. Her kayda ana veri kümesine düştüğü anda bir batch kimliği `b(r)` atayın, örneğin varış saati ya da bir ingestion log offset aralığı, ve dönemi bitip dosyaları tamamlandığında her batch'i mühürleyin (seal). Batch çalışması `k`, tam olarak `b(r) < b_k` olan mühürlü batch'leri okur; hız katmanı state'ini `(view key, b(r))` ile anahtarlar; sorgu batch görünümüne `b >= b_k` olan gerçek zamanlı kovaları (bucket) ekler. Twitter'ın Summingbird framework'ü bu yapıyı kullanıyordu: batch tarafı bir batch kimliğiyle etiketlenmiş sonuçlar üretiyor, online tarafı `(key, batchId)` anahtarları altında toplulaştırıyor, istemci de önce batch sonucunu okuyup kalan boşluğu online sonuçlarla dolduruyordu.
+
+Kesim olay zamanına (event time) göre tanımlanmamalıdır. Olay zamanı, yani producer'ın yazdığı zaman damgası, kaydın iki taraftan birine ne zaman görünür olduğu hakkında hiçbir şey söylemez; bu ayrım [Olay Zamanı ve İşlem Zamanı](/distributed-systems/tr/data-processing/stream-processing/event-time-vs-processing-time/) sayfasında geliştirilir. Batch görünümü "00:00'dan önceki olayları" kapsıyorsa ve hız katmanı bu görünüm yayımlandığında 00:00'dan önceki olay zamanlarına ait state'ini atıyorsa, zaman damgası 23:58 olan ve batch çalışması girdisini okuduktan sonra, 00:20'de gelen bir olay, bir sonraki çalışma onu kapsayana kadar iki görünümde de bulunmaz. Batch çalışması o anda açık olan varış partition'ını okursa da bir kayıt aynı anda iki görünümde birden bulunabilir. Olay zamanı yine önemlidir, ama katmanlar arasındaki sınır olarak değil, görünüm anahtarının bir boyutu olarak (olay saati başına kampanya tıklamaları): geç gelen bir kayıt, varış batch'i hangi tarafa aitse o tarafta kendi olay zamanı kovasına düşer.
+
+```mermaid
+gantt
+    title Batch runs, cuts, and the suffix the speed layer must cover (R = 6 h)
+    dateFormat HH:mm
+    axisFormat %H:%M
+    todayMarker off
+    section Batch layer
+    Run k reads batches before 00-00       :b1, 00:00, 6h
+    Run k+1 reads batches before 06-00     :b2, 06:00, 6h
+    Run k+2 reads batches before 12-00     :b3, 12:00, 6h
+    section Serving layer
+    View k served, cut 00-00               :s1, 06:00, 6h
+    View k+1 served, cut 06-00             :s2, 12:00, 6h
+    section Speed layer
+    Buckets from 00-00 needed              :r1, 00:00, 12h
+    Buckets from 06-00 needed              :r2, 06:00, 12h
+```
+*R = 6 saatlik art arda batch çalışmaları. Her gerçek zamanlı kova, varışından onu kapsayan batch görünümü sunulana kadar, yani 2R'ye kadar ayakta kalmalıdır. Zamanlama örnek amaçlıdır.*
+
+Grafik, hız katmanının penceresinin neden batch çalışma süresine eşit değil, onun iki katı olduğunu gösterir. Çalışma `k` 00:00'da başlar ve 00:00'dan önce gelen her şeyi okur; görünümü 06:00'ya kadar sunulmaz. 00:00 ile 06:00 arasını kapsayan `k + 1` çalışması ise 12:00'ye kadar sunulmaz. Dolayısıyla 00:01'de gelen bir kaydın yaklaşık on iki saat boyunca hız katmanından yanıtlanması gerekir. Genel olarak, çalışma süresi `R` ve görünümün yüklenip doğrulanması için yayımlama gecikmesi `L` iken, hız katmanı `2R + L`'ye kadar veri tutmalıdır ve batch takvimindeki her kayma bu pencereyi aynı miktarda uzatır. Hız katmanını `2R + L` yerine `R`'ye göre boyutlandırmak, hata modları bölümünde incelenen klasik bir boşluk kaynağıdır.
+
+### Ayrıştırılabilirlik: Hangi Görünümler Birleştirilebilir
+
+Birleştirme adımı, iki ayrık girdinin birleşimi üzerindeki görünümün her parça üzerindeki görünümlerden hesaplanabilmesini gerektirir: `f(A ∪ B) = merge(f(A), f(B))`. Birim elemanı olan birleşmeli (associative) bir işlemle, cebirsel adıyla bir monoid ile kurulan görünümler bu özelliğe sahiptir: sayılar ve toplamlar toplanır, minimum ve maksimumlar uç değeri alır, kümeler birleştirilir ve birleştirme, girdinin batch'lere nasıl bölündüğünden bağımsız olarak çalışır. Summingbird bunu bir API gereksinimi hâline getirmişti: değerlerinin en azından semigroup (birleşmeli, birim eleman şartı yok) olması gerekiyordu ve framework, batch ve online sonuçlarını girdi nasıl gruplanmış olursa olsun birleştirmek için birleşme özelliğine dayanıyordu.
+
+Birçok faydalı metrik doğal biçimiyle ayrıştırılamaz. Bugün bir reklama tıklayan tekil kullanıcı sayısı, batch katmanının kapsadığı saatlerdeki tekil sayı ile hız katmanının geri kalan saatlerdeki tekil sayısının toplamı değildir, çünkü aynı kullanıcı iki tarafta da görünebilir. Ortalamalar toplanmaz, ama her taraf bir toplam ve bir adet saklarsa ayrıştırılabilir hâle gelir. Medyanlar ve kesin yüzdelikler hiç ayrıştırılamaz. Top-K listeleri ancak yaklaşık olarak ayrıştırılır: iki tarafta da on birinci sırada olan bir öğe birleşimde birinci olabilir. Standart çözüm, nihai sayı yerine birleştirilebilir bir özet saklamaktır: tekil sayılar için her register'ın maksimumu alınarak birleşen HyperLogLog sketch'leri, yüzdelikler için t-digest ya da benzeri quantile sketch'leri, en sık öğeler için de aday listesiyle birlikte count-min sketch'leri. Özet, iki tarafta da aynı yapıda ve aynı parametrelerle olmalıdır; çünkü 2^14 register'la kurulmuş bir sketch, büyük olanın hassasiyeti kaybedilmeden 2^12 register'lı bir sketch'le birleştirilemez ve kesin bir küme bir sketch'le hiç birleştirilemez.
+
+:::caution[Kesin bir batch sayısı ile yaklaşık bir hız sayısı toplanmaz]
+Sık görülen bir Lambda hatası, kesin tekil sayı hesaplayan bir batch işi ile HyperLogLog tahmini hesaplayan bir hız işinin toplama ile birleştirilmesidir. Sonuç, kesimin iki tarafında da aktif olan her kullanıcıyı iki kez sayar ve hata hız penceresi büyüdükçe artar. İki işten birini yazmadan önce birleştirme temsilini metrik bazında belirleyin ve batch tarafı kesin bir cevabı karşılayabilecek olsa bile bu temsili iki tarafta da saklayın.
+:::
+
+### Atomik Geçiş ve Kova Süre Dolumu
+
+Üçüncü koşul, bir sorgunun bir batch görünümünü ve onun kesimiyle eşleşen gerçek zamanlı kovaları okumasıdır. Batch görünümünün sürümü ve kesimi `b_k` aynı işaretçiden, birlikte okunmalıdır; hız katmanı da bir kovayı, onu dışarıda bırakan bir batch görünümünü okuyan hiçbir sorgu kalmayana kadar atmamalıdır. İki hata da kolayca yapılır, çünkü işaretçi sunum katmanında, kova süre dolumu ise hız katmanında yaşar ve ikisini farklı işler yürütür.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Batch job run k+1
+    participant S as Serving layer
+    participant P as Version pointer
+    participant R as Realtime store
+    participant Q as Query service
+    B->>S: Load view k+1 files, cut b = 06-00
+    S-->>B: Loaded and validated
+    B->>P: Set active = k+1, cut = 06-00
+    Q->>P: Read active version and cut
+    P-->>Q: k+1, cut 06-00
+    Q->>S: Get key from view k+1
+    Q->>R: Get key buckets with b at or after 06-00
+    Note over Q: Answer = view k+1 merged with those buckets
+    Note over R: Buckets before 06-00 kept until no reader holds version k
+    R->>R: Drop buckets before 06-00 after grace period
+```
+*Her sorguyu tutarlı tutan bir geçiş. İşaretçi sürümü ve kesimi birlikte taşır; kova süre dolumu bir saati değil, işaretçiyi bekler.*
+
+Adım 3 geçişin doğrusallaşma noktasıdır (linearization point): ondan önce her sorgu kesimi 00:00 olan `k` görünümünü, ondan sonra her sorgu kesimi 06:00 olan `k + 1` görünümünü kullanır. Sorgu adım 4'te sürümü ve kesimi aynı işaretçiden okuduğu için hiçbir sorgu bir sürümü diğerinin kesimiyle birleştiremez. Adım 6 ve 7, iki tarafı bu tek kesim altında okur. Son not ise ters hatayı önleyen şeydir: işaretçiyi adım 3'ten hemen önce okumuş bir sorgu hâlâ 00:00'dan itibaren kovaları topluyordur; bu yüzden 00:00 ile 06:00 arasındaki kovalar geçişten sonra en uzun sorgudan daha uzun süre yaşamalıdır. Süre dolumu, işaretçinin ilerlemesi artı bir tolerans süresiyle tetiklenir; asla önceden seçilmiş bir yaşam süresiyle (time-to-live, TTL) değil.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: first record of arrival batch b
+    Open --> Sealed: batch period ends, files complete
+    Sealed --> Covered: pointer moves to a view with cut after b
+    Covered --> Dropped: grace period elapses
+    Sealed --> Expired: TTL fires before any covering view
+    Expired --> [*]: gap until the next view is served
+    Dropped --> [*]
+```
+*Tek bir gerçek zamanlı kovanın yaşam döngüsü. Expired yolu, batch katmanı geride kaldığında saate dayalı süre dolumunun yol açtığı hatadır.*
+
+Durum makinesi bağımlılığı açık hâle getirir. Bir kova ancak kapsandıktan sonra atılabilir ve ancak varış batch'i mühürlenip onu okuyan bir batch çalışması yayımlandıktan sonra kapsanabilir. `Sealed` durumundan silmeye giden her kestirme yol, ki gerçek zamanlı depodaki sabit bir TTL tam olarak budur, verinin iki görünümde de bulunmadığı bir pencere yaratır. TTL sınırsız büyümeye karşı bir emniyet olarak yine faydalıdır, ama sistemin tolere edebileceği en uzun batch gecikmesinin epey üzerinde ayarlanmalı ve kapsanmamış bir kovada tetiklenmesi rutin bir olay değil, bir alarm olmalıdır.
+
+### Nihai Doğruluk ve CAP İddiası
+
+Üç koşul sağlandığında ve iki taraf da kesin olduğunda, birleştirilmiş cevap her an `f(şimdiye kadar alınan tüm veri)`'ye eşittir. Pratikte hız katmanının batch katmanından daha az doğru olmasına izin verilir: at-least-once teslimle, yaklaşık algoritmalarla ya da daha dar bir gecikme anlayışıyla çalışabilir. Bu durumda cevap kapsanan ön ek için kesin, son ek için yaklaşıktır ve yaklaşık kısmın büyüklüğü hız penceresiyle, yani `2R + L` ile sınırlıdır. Son ekteki her hata, bir batch görünümü onu kapsadığında kaybolur. Nihai doğruluğun (eventual accuracy) kesin anlamı budur; stream işleme bölümünün batch katmanını sonradan uygulanan kusursuz bir watermark olarak tarif etmesi de aynı fikrin diğer taraftan görünüşüdür: batch çalışması yalnızca mühürlü girdiyi okur, yani okuduğu girdi tamamlanana kadar bekler; bkz. [Filigranlar](/distributed-systems/tr/data-processing/stream-processing/watermarks/).
+
+Marz'ın başlığı bu yapının CAP teoremini yendiğini iddia ediyordu. Argüman şuydu: batch tarafı değiştirilemez verinin saf bir fonksiyonu olduğu için erişilebilirliğe karşı takas edilecek bir tutarlılık problemi yoktur; dolayısıyla takas, state'in küçük ve hataların geçici olduğu hız katmanına daralır. CAP teoreminin kendisi bundan etkilenmez: hız katmanının deposu partition altında yine tutarlılık ile erişilebilirlik arasında seçim yapar ([CAP Teoremi](/distributed-systems/tr/data-management/consistency-models/cap-theorem/) sayfasında anlatıldığı gibi) ve birleştirilmiş cevap yalnızca nihai olarak tutarlıdır. Jay Kreps 2014'te bu çerçeveyi reddetti ve bu noktada ona katılıyorum: mimarinin gerçekte sağladığı şey değiştirilemez girdiden yeniden hesaplamadır; bu, yanlış koddan kurtulmaya dair bir özelliktir, partition altındaki replikalar hakkındaki bir teoremin etrafından dolaşmanın yolu değil. Bu özellik değerlidir ve ikinci bir kod yolu olmadan da elde edilebilir; [Kappa Mimarisi](/distributed-systems/tr/data-processing/hybrid-architectures/kappa-architecture/) sayfasının argümanı budur.
+
+## Örnek Hesap: İki Yıllık Geçmişe Sahip Reklam Tıklama Analitiği
+
+Saniyede ortalama 40.000 tıklama ve gösterim olayı alan, ana veri kümesinde olay başına 500 bayt saklayan ve iki yıllık geçmişi tutan bir reklam platformu varsayalım. Sunum katmanı kampanya ve saat başına gösterim, tıklama ve tekil kullanıcı sayılarını yanıtlıyor. Bu bölümdeki tüm sayılar örnek amaçlıdır ve batch cluster'ının ana veri kümesini toplamda 20 GB/s hızla taradığı varsayılmıştır.
+
+### Batch Çalışma Süresi ve Hız Penceresi
+
+Ana veri kümesi günde `40,000 * 86,400 * 500 B = 1.728 TB` büyür ve iki yıl `730 * 1.728 TB = 1,261 TB`, yani yaklaşık 1,26 PB tutar. Ders kitabındaki tam yeniden hesaplama bunun tamamını tarar: `1,261,000 GB / 20 GB/s = 63,050 s`, yani shuffle, sunum dosyalarının oluşturulması ve yüklenmesi sayılmadan yaklaşık 17,5 saat. Art arda çalışmalarla hız katmanı, yayımlama gecikmesine ek olarak `2R`'ye, yani 35 saate kadar veri tutmalıdır. Aynı platform ilk ayının sonunda 52 TB veriye, 43 dakikalık bir çalışmaya ve 1,5 saatin altında bir hız penceresine sahipti; mimaride hiçbir şey değişmedi, yalnızca veri kümesinin yaşı değişti.
+
+```mermaid
+xychart-beta
+    title "Batch run time and speed window vs. retained history (illustrative)"
+    x-axis "Days of history in the master dataset" [30, 90, 180, 365, 545, 730]
+    y-axis "Hours" 0 --> 36
+    line [0.72, 2.16, 4.32, 8.76, 13.08, 17.52]
+    line [1.44, 4.32, 8.64, 17.52, 26.16, 35.04]
+    line [0.17, 0.17, 0.17, 0.17, 0.17, 0.17]
+```
+*Alttaki yükselen çizgi: 20 GB/s'de tam yeniden hesaplama tarama süresi R. Üstteki yükselen çizgi: hız penceresi 2R. Düz çizgi: yalnızca son 7 günü yeniden hesaplayan bir çalışma. Sabit ek yükler hariçtir; throughput bir varsayımdır.*
+
+Yükselen iki çizgi, production'daki Lambda sistemlerinin çoğunu ders kitabından uzaklaştıran ekonomik baskıdır. Tam yeniden hesaplama geçmişi yaşıyla orantılı bir maliyetle tarar, oysa çalışma başına gelen yararlı yeni bilgi sabittir; iki yaşındaki bir sistem bir çalışmalık yeni veriyi, yani `17.5 h * 40,000 events/s * 500 B` ile yaklaşık 1,26 TB'ı kapsamak için yaklaşık 1,26 PB okur: eklenen her bayt için bin bayt okunur. Yalnızca son birkaç günlük bir pencereyi yeniden hesaplamak, yani düz çizgi, `7 * 1.728 TB = 12.1 TB` okur ve tarama süresi yaklaşık 10 dakikadır. Ama Lambda'yı çekici kılan şeyin bir kısmından da vazgeçer: bir kod düzeltmesi artık yalnızca son yedi günü kendiliğinden yeniden yazar, daha eski günler açık bir backfill gerektirir. Gerçek kurulumların çoğu tam olarak bu seçimi yapar ve tam yeniden hesaplamayı ara sıra, bilinçli olarak yapılan bir işlem olarak ele alır.
+
+### Hız Katmanı State'i ve Doğruluk
+
+Kampanya ve saat başına tekil kullanıcı sayısının kesimin iki tarafı arasında birleştirilmesi gerekir; bu yüzden iki taraf da HyperLogLog sketch'leri saklar. 6 bitlik `m = 2^14` register ile yoğun (dense) bir sketch `16,384 * 6 / 8 = 12,288` bayt tutar ve göreli standart hatası `1.04 / sqrt(m) = 1.04 / 128`, yani yaklaşık %0,81'dir. Tipik bir saatte 30.000 kampanyanın aktif olduğunu varsayalım. Hız penceresinin her saati bu durumda `30,000 * 12,288 B = 369 MB` sketch artı ihmal edilebilir sayaçlar tutar. Bir saatlik döngüyle çalışan pencereli batch ve 30 dakikalık yayımlama gecikmesiyle hız katmanı `2 * 1 + 0.5 = 2.5` saat, yaklaşık 0,92 GB tutar. Tam yeniden hesaplamayla 35,5 saat, yaklaşık 13,1 GB tutar. İkisi de belleğe sığar; fark, boyuttan çok cevabın ne kadarının yaklaşık olduğu ve bir hız katmanı hatasının ne kadar süre görünür kaldığı açısından önemlidir.
+
+Hız katmanının at-least-once teslimle çalıştığını ve örnek amaçlı bir rakam olarak normal işleyişte tıklamaların %0,1'ini, bir worker yeniden başlatma penceresinde ise %3'e kadarını iki kez saydığını varsayalım. Bir saatlik batch döngüsüyle saat 15:00'te sorulan "kampanya 4 için bugünkü tıklamalar" sorgusu 12 ya da 13 saati batch görünümünden, iki ila üç saati hız katmanından okur; dolayısıyla hız katmanındaki %3'lük bir fazla sayım bile günlük toplamı en fazla yaklaşık `3% * 3 / 15 = 0.6%` oynatır ve hata 2,5 saat içinde kaybolur. 35 saatlik pencereyle aynı sorgu tamamen hız katmanından yanıtlanır ve %3'lük hatası bir günden uzun süre boyunca günlük toplamın hatası olur. Batch katmanının doğruluğu, her cevabın gerçekten hizmet ettiği payı kadar değerlidir.
+
+### Bozuk Bir Geçişin Bedeli
+
+Şimdi geçişin atomik olmadığını varsayalım: sunum katmanı kesimi 14:00 olan `k + 1` görünümünü yayımlıyor, ama sorgu servisi kesimi beş dakikada bir yenilenen bir yapılandırmadan okuyor ve hâlâ 13:00'dan itibaren gerçek zamanlı kovaları topluyor. Beş dakikaya kadar her günlük toplam 13:00-14:00 saatini iki kez sayar. Saat 15:00'te, trafik eşit dağılmışsa bir saat günün on beşte biridir; günlük toplamlar yaklaşık %6,7 sıçrar ve sonra geri düşer. Ters hata, yani 13:00 kovasını yeni görünüm sunulmadan atmak, %6,7'lik bir çöküş üretir. Her ikisi de dashboard'larda alarmları tetiklemeye ve daha kötüsü, bu pencere sırasında toplamların anlık görüntüsünü alan her downstream işe kaydedilmeye yeter.
+
+## Uygulamalar ve Production Dengeleri
+
+Bugün mimariyi 2011'de tarif edildiği gibi uygulayan sistem azdır. Çoğu, merkezî sözleşmesini (hızlı ve yaklaşık bir sonucun yerini nihayetinde alan kesin ve yeniden üretilebilir bir batch sonucu) korur ve katmanların nasıl kurulduğunu değiştirir.
+
+### Gerçek Sistemler Nasıl Uygular
+
+Özgün yığın; ana veri kümesi için Pail ile HDFS'i, batch katmanı için Hadoop üzerinde Cascalog'u (ve Java varyantı JCascalog'u), sunum katmanı için ElephantDB'yi ve hız katmanı için, sonradan Trident micro-batch API'siyle birlikte, Cassandra'ya yazan Storm'u kullanıyordu. Her metrik iki kez yazılıyordu: batch için Datalog tarzı bir sorgu dilinde, streaming için bir Storm topolojisi olarak. Bu tekrar, Kreps'in *Questioning the Lambda Architecture* (2014) yazısındaki eleştirinin köküdür: iki karmaşık dağıtık sistemde aynı sonucu üretmesi gereken kodu sürdürmek, onun ifadesiyle düzeltilebileceğini düşünmediği bir problemdir; LinkedIn'deki hibrit denemeleri de çalışan ama hoş olmayan girişimler olarak anlatır.
+
+Twitter'ın 2013'te açık kaynak yaptığı ve 2014'te bir VLDB makalesinde tarif edilen Summingbird, tekrara doğrudan saldırdı: bir iş, soyut bir producer API'sine karşı bir kez yazılır ve bir Scalding (Hadoop) işine, bir Storm topolojisine ya da hibrit modda her ikisine derlenir. Semigroup gereksinimi, tür kısıtına dönüştürülmüş ayrıştırılabilirlik koşuludur; batch kimliği anahtarları da yukarıda anlatılan varışa dayalı kesimdir. Kreps'in karşı argümanı, böyle bir soyutlamanın yalnızca iki motorun ortak özelliklerini desteklediği ve kullanıcıları her motorun ekosisteminden kopardığıydı. Aynı desen daha genel bir biçimde geri döndü: pipeline'ları batch ve streaming runner'larında değiştirilmeden çalışan Apache Beam, batch işleriyle Structured Streaming'in paylaştığı Spark DataFrame API'si ve DataStream programları için Flink'in batch yürütme modu; sonuncusu [Sınırlı ve Sınırsız Veri](/distributed-systems/tr/data-processing/stream-processing/bounded-vs-unbounded/) sayfasında anlatılır. Bunlar ikinci kod tabanını ortadan kaldırır, ama ikinci operasyonu değil: iki iş, iki takvim, iki hata modu kümesi ve bir birleştirme.
+
+Metamarkets ve Yahoo'daki erken Lambda kurulumlarında hem stream'den hem batch'ten gelen veriyi sunan Apache Druid, geçişi depolama motorunun içine taşır. Veri, zaman dilimi (time chunk) başına segment'lerde saklanır ve her segment bir sürüm taşır. Streaming ingestion, yayımlanmadan önce sorgulanabilen segment'ler oluşturur; bir zaman dilimini ezen batch ingestion ise aynı aralık için daha yüksek sürümlü yeni bir segment kümesi oluşturur. Druid dokümantasyonu sürümü batch üzerine yazmalar için çok sürümlü eşzamanlılık denetimi (multi-version concurrency control) olarak tarif eder: yeni segment'ler sorgulanmadan yüklenir, yükleme bitince sorgular onlara geçer ve gölgede kalan (overshadowed) segment'ler kısa süre sonra atılır. Geçiş, tek satır uygulama kodu olmadan zaman dilimi başına atomiktir; bu da Druid'i, Lambda'nın en zor adımının yerleşik bir özellik olduğu az sayıdaki sistemden biri yapar. Genel tasarımı [Apache Pinot / Druid](/distributed-systems/tr/case-studies/realtime-analytics/apache-pinot-druid/) sayfasında ele alınır. Buradaki kesimin zaman dilimine göre olduğuna dikkat edin: batch işi, üzerine yazmadan önce zaman damgası o dilime düşen, geç gelenler dâhil her kaydı okumalıdır.
+
+Günümüzün en yaygın biçimi, nesne depolama üzerindeki tablo formatlarında çalışır ve bazen lakehouse olarak adlandırılır. Bir streaming işi tazelik için bir Apache Iceberg, Delta Lake ya da Apache Hudi tablosunun içinde bulunulan güne ait partition'larına ekleme yapar; gece çalışan bir batch işi de kapanmış günleri ham tablodan yeniden hesaplar ve partition'larını atomik olarak ezer. Atomiklik tablo formatının snapshot commit'inden gelir, kesim kapanmış partition'lar kümesidir ve okuyucular bir günün ya streaming sürümünü ya da batch sürümünü görür, asla ikisinin toplamını değil. Bu, sunum ve gerçek zamanlı görünümleri tek bir tabloda birleştirir; böylece sorgu anındaki birleştirmeyi ve onunla birlikte geçiş hatalarının çoğunu ortadan kaldırır, ama iki kod yolunu korur.
+
+### Sözleşmeyi Kodlayan Yapılandırma
+
+Bir Lambda kurulumunda önemli olan parametreler, motor ayarlarından çok katmanlar arasındaki sözleşmelerdir.
+
+| Parametre | Tipik ayar | Etkisi | Öneri |
+|---|---|---|---|
+| Varış batch boyutu | 1 saat ya da bir log offset aralığı | Kesimin ve gerçek zamanlı kovaların ayrıntı düzeyi | Küçük batch'ler hız penceresini kısaltır ama çalışma başına ek yük ve metadata ekler |
+| Mühürleme gecikmesi | Dönem sonu artı en yavaş yazıcının flush süresi | Bir batch'in batch katmanınca ne zaman okunabileceği | Ancak her yazıcı dosyalarını kapattığında mühürleyin; mühürsüz hiçbir şeyi okumayın |
+| Batch döngüsü ve yeniden hesaplama penceresi | Saatlik ya da gecelik; tüm geçmiş ya da son N gün | R, çalışma başına maliyet, bir kod düzeltmesinin kendiliğinden ne kadar geriye yayıldığı | N'yi düzeltmelerin gecikmesine göre seçin, tam yeniden hesaplamaları bilinçli çalıştırın |
+| Hız katmanı saklama süresi | İşaretçi güdümlü silme artı TTL emniyeti | Batch katmanı geciktiğinde boşluk oluşup oluşamayacağı | TTL'yi tolere edilen en kötü batch gecikmesinin epey üzerinde tutun, kapsanmamış kovaların süre dolumunda alarm verin |
+| Sunum katmanında sürüm saklama | Önceki bir ya da iki görünüm | Kötü bir batch çalışmasından sonra geri alma hızı | En az bir önceki görünümü yüklü ya da dakikalar içinde yüklenebilir tutun |
+| Birleştirme temsili | Metrik başına: toplam, adet çifti, sketch tipi ve boyutu | Birleştirmenin doğru olup olmadığı | İki tarafta aynı temsil ve aynı parametreler |
+
+Tablo formatına dayalı bir kurulumda sözleşmenin batch tarafı çoğu zaman kapanmış partition'ları yeniden hesaplayıp atomik olarak değiştiren tek bir ifadedir. Spark SQL'de `spark.sql.sources.partitionOverwriteMode` ayarını `dynamic` yapmak, `INSERT OVERWRITE` ifadesinin tablonun tüm partition'ları yerine yalnızca sorgunun yazdığı partition'ları değiştirmesini sağlar:
+
+```sql
+-- Batch layer: recompute the last 7 closed days and replace exactly those partitions.
+SET spark.sql.sources.partitionOverwriteMode = dynamic;
+INSERT OVERWRITE TABLE ads.campaign_hourly PARTITION (event_date)
+SELECT campaign_id,
+       date_trunc('hour', event_ts)          AS event_hour,
+       count_if(kind = 'impression')         AS impressions,
+       count_if(kind = 'click')              AS clicks,
+       hll_sketch_agg(user_id, 14)           AS users_sketch,  -- same lgK as the stream job
+       to_date(event_ts)                     AS event_date
+FROM raw.ad_events
+WHERE to_date(event_ts) BETWEEN date_sub(current_date(), 7) AND date_sub(current_date(), 1)
+GROUP BY campaign_id, date_trunc('hour', event_ts), to_date(event_ts);
+```
+
+İfade sözleşmeyi küçük ölçekte gösterir. Yeniden hesaplama penceresi `WHERE` koşuludur; üzerine yazma, tablo formatının commit'i sayesinde partition başına atomiktir; sketch parametresi de streaming işininkiyle eşleşmelidir, aksi hâlde kesimi kapsayan bir aralık üzerindeki sonraki bir sorgu iki tarafın tekil sayılarını birleştiremez. Gösterilen sketch fonksiyonu, güncel Spark sürümlerindeki DataSketches tabanlı HLL toplama fonksiyonudur; diğer motorlar farklı adlarla eşdeğer fonksiyonlar sunar ve adı ne olursa olsun eşleşmesi gereken parametre register sayısıdır.
+
+### Alternatiflerle Karşılaştırma
+
+| Tasarım | Doğru sonuçların kaynağı | Kod yolları | Tazelik | Ana maliyet | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Sorgu anında birleştirmeli Lambda | Değiştirilemez veri üzerinde periyodik batch yeniden hesaplama | İki, artı birleştirme | Saniyeler | Çift mantık, geçiş ve kesim protokolü, R ile büyüyen hız penceresi | Hız yolu gerçekten batch'ten daha az doğruysa ve birleştirme ayrıştırılabilirse |
+| Partition ezmeli Lambda | Kapanmış partition'ların gecelik ya da saatlik batch ile ezilmesi | İki, sorgu birleştirmesi yok | Açık partition'lar için saniyeler | Çift mantık, bir partition ezildiğinde görünür bir değişim | Kapanmış dönemlerin yetkili bir batch tanımıyla eşleşmesi gereken analitik tablolar |
+| Kappa, yeniden işlemek için replay | Değişiklikte log'dan yeniden oynatılan tek bir stream işi | Bir | Saniyeler | Replay throughput'u ve saklama, kesinlik stream motoruna bağlı | Stream motoru exactly-once state ve olay zamanı bütünlüğü sağlıyorsa |
+| Yalnızca batch | Batch yeniden hesaplama | Bir | Saatler | Taze sonuç yok | Tüketiciler yalnızca kapanmış dönemlere göre hareket ediyorsa |
+| Retraction'lı yalnızca stream | Stream işi sonuçları günceller ve geri çeker | Bir | Saniyeler | State boyutu, her tüketicinin güncellemeleri işlemesi gerekir | Hem düşük gecikme hem kesin yakınsama gerekiyorsa ve yalnızca batch'in bildiği bir şey yoksa |
+
+Tablonun ilk sütunu gerçek karardır. Lambda ikinci kod yolunu ancak batch tarafı stream tarafının bilemeyeceği bir şey biliyorsa hak eder: yalnızca batch olarak gelen girdiler (faturalama dosyaları, iş ortağı raporları), sonradan düzeltilen referans verisiyle join'ler, günler arası tekilleştirme ya da artımlı state yerine bir tarama olarak ifade edilmesi çok daha ucuz olan bir hesaplama. Stream motoru, [Exactly-Once Semantiği](/distributed-systems/tr/case-studies/apache-kafka/exactly-once-semantics/) sayfasında ve stream işleme bölümünde anlatıldığı gibi olay zamanı bütünlüğüyle birlikte exactly-once state sağlıyorsa, batch tarafı çoğu zaman fazladan hiçbir şey bilmez ve kalan tek görevi kod değişikliklerinden sonra yeniden işlemedir; bunu bir replay tek kod tabanıyla yapar.
+
+## Hata Modları ve Operasyon
+
+Lambda'nın karakteristik hataları uzlaşma hatalarıdır: iki taraf mantıkta, kesimde ya da zamanda anlaşamaz ve birleştirme bu anlaşmazlığı görünür bir sıçramaya ya da sessiz bir hataya dönüştürür. Tek tek motorların hataları (başarısız bir Hadoop görevi, çöken bir stream worker'ı) kendi sayfalarında ele alınır; örneğin [Checkpointing ve Hata Toleransı](/distributed-systems/tr/data-processing/batch-processing/checkpointing-fault-tolerance/).
+
+### İki Yol Arasında Mantık Sapması
+
+Tetikleyici: bir metriğin batch ve streaming implementasyonları birbirinden uzaklaşır; çünkü biri değiştirilmiş diğeri değiştirilmemiştir ya da bir kenar durumu farklı ele alırlar (kova sınırında bir saat dilimi, bot trafiği filtresi, farklı bir anahtarla tekilleştirme, bir join'deki null). Belirtiler: her grafikte bir testere dişi; en taze saatler batch görünümü onların yerini aldığında tutarlı bir yüzdeyle oynar ve kullanıcılar son birkaç saate güvenmemeyi öğrenir. Tespit: kapsanan her kovayı atmadan önce, hız katmanının o kova için değerini batch görünümünün aynı varış batch'i için değeriyle karşılaştırın ve metrik başına göreli farkı bir zaman serisi olarak yayımlayın; dağılımı kaydığında alarm verin. Önlem: her metriği bir kez tanımlayın (paylaşılan bir kütüphane, Beam gibi tek tanımlı bir framework ya da iki motorun da çalıştırdığı bir SQL tanımı) ve iki implementasyonu sürekli entegrasyonda sabit bir altın (golden) girdi üzerinde çalıştırın. Kurtarma: sapan tarafı düzeltin; hatalı olan batch tarafıysa etkilenen pencereyi yeniden hesaplayın.
+
+:::tip[Geçiş, bedavaya elde edeceğiniz tek mutabakattır]
+Her geçişte sistem, aynı varış batch'lerinin her kod yolundan biri olmak üzere iki bağımsız hesaplamasını elinde tutar. Hız kovaları atılmadan önce bunları metrik başına karşılaştırmak neredeyse hiçbir şeye mal olmaz ve hız katmanındaki mantık sapmasının, mükerrer teslimin ve kayıp kayıtların en hassas detektörüdür. Bu karşılaştırmayı atlayan sistemler sapmayı kullanıcılardan öğrenir.
+:::
+
+### Kesimde Çift Sayım ya da Boşluk
+
+Tetikleyici: sorgu, bir batch görünümünü onun kesimiyle eşleşmeyen gerçek zamanlı kovalarla birleştirir. Sebepler arasında görünüm sürümünden ayrı saklanan bir kesim, kovaları bir zamanlayıcıyla süresi dolduran bir hız katmanı, mühürlenmemiş bir varış partition'ını okuyan bir batch çalışması ve olay zamanına göre tanımlanmış bir kesim vardır.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Batch job
+    participant S as Serving layer
+    participant C as Cut config, cached 5 min
+    participant R as Realtime store
+    participant Q as Query service
+    B->>S: Publish view k+1, cut 14-00
+    Note over C: Still says cut 13-00 until next refresh
+    rect rgb(70, 40, 40)
+    Q->>S: Read active view, gets k+1
+    Q->>C: Read cut, gets 13-00
+    Q->>R: Sum buckets from 13-00
+    Note over Q: 13-00 to 14-00 counted in view and in buckets, totals up about 6.7 pct
+    end
+    alt Speed layer expires on a timer instead
+        R->>R: TTL drops 13-00 bucket before view k+1 is served
+        Note over Q: Same hour in neither side, totals down about 6.7 pct
+    end
+    C->>C: Refresh, cut 14-00
+    Q->>R: Sum buckets from 14-00
+    Note over Q: Totals correct again
+```
+*Örnek hesaptaki sayılarla iki sınır hatasının örnek amaçlı zaman çizelgesi. İkisi de kendiliğinden iyileşir; çoğu zaman gürültü diye geçiştirilmelerinin sebebi budur.*
+
+Adım 3 ile 5 arasında sorgu, bir sürümü ve bir kesimi farklı zamanlarda değişen iki kaynaktan okur; bu yüzden 13:00-14:00 aralığını zaten içeren `k + 1` görünümünü 13:00'dan itibaren kovalarla toplar. `alt` dalı ayna hatadır: işaretçi yerine bir saat tarafından silinen bir kova. Tespit: geçmişteki sabit bir dönemin birleştirilmiş toplamını ince bir zaman çözünürlüğünde çizin; doğru bir sistem geçişler boyunca düz bir çizgi, bozuk bir sistem ise geçiş zamanlarıyla çakışan basamaklar üretir. Saat başına bilinen sayıda kayıt alan sentetik bir canary anahtarı bu kontrolü kesin bir doğrulamaya dönüştürür. Önlem: kesimi sürüm işaretçisinin içinde saklayın, süre dolumunu işaretçiyle tetikleyin, yalnızca mühürlü partition'ları okuyun ve kesimi varış batch'lerine göre tanımlayın. Kurtarma, pencere geçtiğinde kendiliğinden olur; ancak bu süre içinde alınmış downstream anlık görüntüler yeniden hesaplanmalıdır.
+
+:::danger[Downstream anlık görüntüler geçici hataları dondurur]
+Bir sınır çift sayımı sunum katmanında dakikalarca sürer, ama o dakikalarda toplamları kopyalamış her sistemde kalıcıdır: dashboard'dan üretilen bir fatura, bir kampanyayı durduran bütçe hızlandırma (pacing) işi, bir iş ortağına yapılan dışa aktarım. Tespit edilen bir sınır hatasını kendi kendine geçen bir aksaklık olarak değil, yeniden kontrol edilecek tüketicilerin listesiyle birlikte bir olay olarak ele alın.
+:::
+
+### Batch Katmanının Geride Kalması
+
+Tetikleyici: batch çalışma süresi geçmişle birlikte uzar, bir cluster kapasite kaybeder ya da bir çalışma başarısız olup yeniden denenir; böylece `R` ve kesimler arasındaki aralık büyür. Belirtiler: hız katmanı her cevabın giderek büyüyen bir payını sunar, deposu büyür, yaklaşıklık ve mükerrer kayıt hataları görünür hâle gelir ve sonunda TTL emniyeti kapsanmamış kovalarda tetiklenir. Tespit: batch tarafının birincil hizmet düzeyi göstergesi olarak batch görünümünün yaşı, `now - cut`, ve beklenen `2R + L`'nin sabit bir katında alarm; varış batch'i başına hız deposu boyutu; kapsanmamışken süresi dolan kova sayısı. Önlem: pencereli yeniden hesaplama, değişmeyen girdi için önceki sonuçları yeniden kullanan artımlı batch işleri, daha fazla kapasite ve tolere edilen en kötü gecikmeye göre boyutlandırılmış bir TTL. Kurtarma: geciken batch'i öncelikli çalıştırın; kapsanmamış kovaların süresi dolduysa, varış batch'lerini hız işinden yeniden geçirerek onları yeniden kurun.
+
+### Kötü Bir Batch Görünümünün Yayımlanması
+
+Tetikleyici: bir batch çalışması bir kod hatası, kısmi bir girdi okuması ya da bozuk referans verisi yüzünden yanlış sonuç üretir ve geçiş onu yayımlayarak tüm geçmişin doğru sonuçlarını tek seferde ezer. Lambda'nın kurtarılabilir kılmak için tasarlandığı hata budur ve aynı zamanda en büyük etki alanına sahip olandır, çünkü tek bir çalışma her şeyi yeniden yazar. Belirtiler: geçmişe ait sayılar bir geçiş anında değişir. Tespit: işaretçi hareket etmeden önce bir doğrulama kapısı: önceki görünüme karşı partition başına satır sayıları, ham girdi sayılarına karşı gün başına toplamlar ve en yeni batch'ler için hız katmanıyla kova bazında karşılaştırma; büyük sapmalarda geçişi engelleyin. Önlem ve kurtarma: önceki sürümü tutun, işaretçiyi geri alın, işi düzeltin ve yeniden hesaplayın. Ana veri kümesi değiştirilemez olduğu için düzeltme eksiksizdir.
+
+### Ana Veri Kümesinde Verinin Düzeltilmesi ya da Silinmesi
+
+Tetikleyici: bir kaydın kaynağında kaldırılması ya da düzeltilmesi gerekir; örneğin sahtekârlık nedeniyle düzeltilen bir tıklama ya da bir silme talebine konu olan bir kişinin verisi. Belirtiler: hız katmanı etkilenmez (eski veriyi hiç görmez), ama batch katmanı ya kaldırılan kaydı yeniden hesaplamaya devam eder ya da pencereli yeniden hesaplamada pencereden eski her günde onu tutmaya devam eder. Tespit: silinen kimliklerin ana veri kümesinde ve her sunum partition'ında bulunmadığını doğrulayan bir denetim. Önlem: alanın izin verdiği yerlerde düzeltmeleri öncekileri iptal eden yeni olgular olarak modelleyin, kişisel veriyi bir anahtarın silinmesi onu okunamaz kılacak şekilde ayrı anahtarlı ya da şifreli biçimde tutun ve silme için partition yeniden yazımlarını takvime bağlayın. Kurtarma: etkilenen ana partition'ları yeniden yazın ve onları okuyan her görünüm partition'ını, rutin pencerenin dışındakiler dâhil, yeniden hesaplayın.
+
+### Hata İmzalarının Özeti
+
+| Hata | Dışarıdan görünen belirti | Tespit sinyali | Önlem |
+|---|---|---|---|
+| Mantık sapması | En taze saatler her geçişte sabit bir yüzdeyle kayar | Geçiş anında kova bazında hız ve batch farkı | Tek metrik tanımı, altın girdi testleri |
+| Sınırda çift sayım ya da boşluk | Toplamlarda geçişlerle çakışan basamaklar | Geçmişteki sabit bir dönem için düz çizgi kontrolü, canary anahtarı | Kesim sürüm işaretçisinin içinde, işaretçi güdümlü süre dolumu, mühürlü partition'lar |
+| Batch'in geride kalması | Büyüyen yaklaşık pay, büyüyen hız deposu | `2R + L`'ye karşı batch görünüm yaşı, kapsanmamış süre dolumları | Pencereli ya da artımlı batch, kapasite, en kötü gecikmeye göre TTL |
+| Kötü batch görünümü | Geçmiş bir geçişte değişir | Geçiş öncesi doğrulama kapısı | Sürüm saklama ve işaretçi geri alma |
+| Silinemeyen geçmiş | Silinen veri eski partition'larda yeniden görünür | Ana ve sunum verisi genelinde silme denetimi | İptal eden olgular, kişi başına anahtarlar, takvimli yeniden yazımlar |
+
+## İkinci Kod Yolu Ne Zaman Buna Değer
+
+Lambda'yı üç koşul birlikte sağlandığında kullanın. Batch tarafı, streaming tarafının zamanında bilemeyeceği bir şey bilmelidir: yalnızca batch olarak gelen veri, günler sonra düşen düzeltmeler, günler arası tekilleştirme ya da sonradan yeniden beyan edilen referans verisiyle join'ler. Sonuçlar ayrıştırılabilir olmalı ya da birleştirilebilir özetler saklanarak ayrıştırılabilir hâle getirilmelidir ki birleştirme kesin olsun. Ve organizasyon, her metriğin tek bir tanımı ve geçiş başına bir mutabakat ile iki implementasyonun sahipliğini üstlenebilmelidir. Kapanmış bir dönemin yetkili bir batch hesaplamasıyla eşleşmesi gerektiği, taze bir tahminin faydalı ama açıkça geçici olduğu faturalama ve finansal raporlama en net uyumdur; olağan uygulama partition ezme biçimidir.
+
+Streaming motoru nihai cevabı üretebiliyorsa Lambda kullanmayın: exactly-once state, olay zamanı pencereleri ve sınırlı bir gecikmeyle batch katmanı stream'in zaten bildiğini yeniden hesaplar ve kod değişikliklerinden sonra yeniden işleme, [Kappa Mimarisi](/distributed-systems/tr/data-processing/hybrid-architectures/kappa-architecture/) sayfasında anlatıldığı gibi log'u tek bir işten yeniden oynatarak daha iyi yapılır. Metrikler medyanlar, kesin tekil sayılar ya da kabul edilebilir hatayla sketch'lerle değiştirilemeyen başka ayrıştırılamaz değerlerse kullanmayın. Ekip iki kod yolunu özdeş tutmayı göze alamıyorsa kullanmayın, çünkü sapma bir risk değil, varsayılan sonuçtur. Ve hız katmanının deposunun sağladığından daha güçlü bir tutarlılık elde etmek için kullanmayın: birleştirilmiş cevap yalnızca nihai olarak doğrudur ve taze veri üzerinde read-your-writes gerektiren her şey farklı bir tasarım gerektirir.
+
+Birkaç komşu fikir sıklıkla onunla karıştırılır. Kappa, Lambda'nın değiştirilemez girdisini koruyan ve yeniden hesaplamanın yerine replay'i koyan tek yollu alternatiftir. [Değişiklik Verisi Yakalama (CDC)](/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/), iki katmanı da operasyonel bir veritabanından beslemenin bir yoludur, görünüm hesaplamaya dair bir mimari değildir. [CQRS](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/cqrs/) (Command Query Responsibility Segregation) de bir yazma modelini okuma görünümlerinden ayırır, ancak görünümleri görünüm başına tek bir yolla güncellenir ve onları ezen bir batch yeniden hesaplaması yoktur. Merkezî bir Lambda platformundan alanların sahip olduğu veri ürünlerine geçiş ise [Data Mesh](/distributed-systems/tr/case-studies/realtime-analytics/data-mesh-principles/) sayfasında ele alınan organizasyonel sorudur.
+
+:::note[AWS Lambda değildir]
+Mimarinin adı, AWS Lambda serverless hesaplama servisinden önce gelir ve onunla ilgisizdir. Marz bu adı gayriresmî olarak seçti; görünümlerin verinin saf fonksiyonları olduğu genel fikri dışında lambda kalkülüsüne de atıfta bulunmaz.
+:::
+
+## Further Reading
+
+- Nathan Marz and James Warren, *Big Data: Principles and Best Practices of Scalable Realtime Data Systems*, Manning Publications, 2015.
+- Nathan Marz, *How to beat the CAP theorem*, nathanmarz.com blog, 2011.
+- Jay Kreps, *Questioning the Lambda Architecture*, O'Reilly Radar, 2014. https://www.oreilly.com/radar/questioning-the-lambda-architecture/
+- P. Oscar Boykin, Sam Ritchie, Ian O'Connell, and Jimmy Lin, *Summingbird: A Framework for Integrating Batch and Online MapReduce Computations*, PVLDB 7(13), 2014.
+- Fangjin Yang, Eric Tschetter, Xavier Léauté, Nelson Ray, Gian Merlino, and Deep Ganguli, *Druid: A Real-time Analytical Data Store*, ACM SIGMOD, 2014.
+- Tyler Akidau, Slava Chernyak, and Reuven Lax, *Streaming Systems*, O'Reilly Media, 2018.
