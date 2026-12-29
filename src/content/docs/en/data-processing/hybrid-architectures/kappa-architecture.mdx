@@ -1,5 +1,330 @@
 ---
 title: "Kappa Architecture: Everything Is a Stream"
-sidebar:
-  order: 3
+description: "How Kappa replaces batch recomputation with log replay through one stream job: the parallel-run cutover, why replay converges, and what retention costs."
+lastUpdated: 2026-12-29
 ---
+
+Kappa architecture computes every derived view with a single stream processing program reading a retained, replayable log, and handles every change to that program, whether a bug fix, a new metric, or a changed definition, by running the new version from an earlier position in the log beside the old one and switching readers to its output once it has caught up. There is no batch layer and no query-time merge. Jay Kreps proposed it in 2014 in *Questioning the Lambda Architecture*, as the alternative he had used at LinkedIn with Kafka and Samza, and named it almost in passing: "Maybe we could call this the Kappa Architecture, though it may be too simple of an idea to merit a Greek letter."
+
+The problem it addresses is the one [Lambda Architecture](/distributed-systems/en/data-processing/hybrid-architectures/lambda-architecture/) solved at a high price. Derived data goes wrong because code goes wrong, and an architecture that can recompute every view from immutable input can recover from wrong code. Lambda gets that property by keeping a second implementation of every computation in a batch engine and periodically overwriting the stream's results. Kreps's observation was that the recomputation does not need a second engine: if the input is an immutable, ordered log retained for as long as the recomputation must reach back, the same stream program, restarted at an earlier position, is the recomputation. Reprocessing becomes an operational procedure instead of a second codebase.
+
+The core trade-off is one code path bought with three obligations. The log must retain history for the whole reprocessing horizon, so storage and replay throughput replace the batch cluster as the cost center. The stream program must produce the same answer when it reads a month of history in hours as when it read it live over a month, which holds only for programs that are deterministic, event-time based, and exactly-once in their state and output. And every reprocessing temporarily runs two versions of the job and stores two copies of their output, with a cutover that must be atomic from the readers' point of view. Where those obligations can be met, Kappa removes Lambda's dominant failure mode, logic drift between two implementations. Where they cannot, it hides the same errors inside a single path that has no independent result to be checked against.
+
+```mermaid
+flowchart LR
+    P["Producers"] --> L[["Retained log, N days"]]
+    L -->|"live edge"| J1["Job v1, live"]
+    L -->|"replay from offset 0 or time T"| J2["Job v2, catching up"]
+    J1 --> O1[("Output table v1")]
+    J2 --> O2[("Output table v2")]
+    O1 -->|"current alias"| A{"Serving alias"}
+    O2 -.->|"after cutover"| A
+    A --> C["Readers"]
+```
+*One log, two versions of one program during a reprocessing. Readers follow an alias, which moves from v1's output to v2's output once v2 has caught up and been validated.*
+
+The diagram is the whole architecture, and its key feature is that the two jobs share nothing except the log. Job v2 does not read v1's state or output; it recomputes from raw records. The alias is the only coupling between the two versions and the readers, and the dashed edge is the only moment at which Kappa does something a plain streaming system does not: it replaces a view with another view of the same data computed by different code. Outside a reprocessing, the picture collapses to one job and one table, which is the entire steady-state footprint.
+
+## The Kappa Contract: One Program, One Log, Replay Instead of Recompute
+
+Kappa is defined less by its components, which are those of any streaming system, than by a contract between them. The log provides immutable, ordered, retained input, as specified in [The Commit Log Abstraction](/distributed-systems/en/data-processing/hybrid-architectures/commit-log-abstraction/). The stream job is a deterministic fold over that log. Every view is owned by exactly one versioned job, and readers address views through a name that can be repointed. The reprocessing procedure is built on these three facts and fails exactly where one of them does.
+
+### What Kappa Guarantees and What It Does Not
+
+Kappa guarantees that any view can be rebuilt from scratch, by the current or any future version of its program, for the span of history the log retains, and that the rebuilt view is the same view the live job would have produced had it run that version from the start. It guarantees that only one implementation of each computation exists, so the question "which code computed this number?" always has one answer: the job version that owns the table the alias points to.
+
+It does not guarantee results older than the retention horizon. A view whose definition depends on events from before the oldest retained record cannot be recomputed and must be bootstrapped from a snapshot, which reintroduces a second source of truth for the prefix. It does not guarantee exactness on its own: the replayed result equals the live result only if the program is deterministic, but a deterministic program with a bug produces the same wrong answer every time, and Kappa provides no independent computation to expose it, as Lambda's swap does. It does not guarantee that a reprocessing finishes: if the replay cannot consume faster than producers append, the new job never reaches the live edge. And it says nothing about the side effects a job performs outside its output table; those are replayed too unless the program prevents it.
+
+### Reprocessing as a Parallel Run
+
+Kreps's procedure has four steps: retain the full log for the period you may need to reprocess; when the logic changes, start a second instance of the job that reads from the beginning of the retained data and writes to a new output table; when the second job has caught up, switch the application to read from the new table; then stop the old job and delete the old table. The sequence below adds the steps production systems need between "caught up" and "switch".
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as Log
+    participant V1 as Job v1
+    participant V2 as Job v2
+    participant T2 as Table v2
+    participant A as Serving alias
+    participant R as Readers
+    V1->>L: Consume live edge, write table v1
+    V2->>L: Start new consumer group at earliest retained offset
+    loop Catch-up, replay rate well above append rate
+        L-->>V2: Historical records, oldest first per partition
+        V2->>T2: Write results, versioned output only
+    end
+    Note over V2: Lag near zero, watermark within bound of v1 watermark
+    V2->>T2: Keep writing at the live edge in shadow mode
+    T2-->>A: Validation against table v1 passes
+    A->>A: Repoint alias from table v1 to table v2
+    R->>A: Reads now served by table v2
+    Note over V1: Kept running for a rollback window, then stopped and its table dropped
+```
+*The parallel run. Steps 2 to 4 are the replay, steps 5 to 7 the shadow period, step 8 the cutover.*
+
+Step 2 is where the independence of the versions is established: v2 gets its own consumer group, its own state, and its own output, so nothing it does during the replay can disturb v1 or its readers. The loop in steps 3 and 4 is the only part whose duration depends on history; everything after it runs at the live rate. The note before step 5 defines "caught up" in two dimensions, because offset lag alone can be near zero while the job's event-time progress still lags, for example when windows have not yet closed. Steps 5 and 6 exist because the moment of catching up is the cheapest moment to compare the two versions: both are now processing the same live records, and a difference between their outputs for recent windows is either the intended change or a bug. Step 8 is a metadata operation, and it is the only step readers can observe. Keeping v1 running afterward, rather than stopping it as in Kreps's original description, makes rollback a second alias move instead of a second reprocessing.
+
+### Why a Replayed Job Converges to the Live Job's Answer
+
+The [commit log page](/distributed-systems/en/data-processing/hybrid-architectures/commit-log-abstraction/) establishes that a view is a deterministic fold `s_p = apply(... apply(s0, r1) ..., r_p)` and that replaying the same records through the same function reproduces the same state. Kappa needs a stronger statement, because a live run and a replay of the same program do not see the same records in the same circumstances. In a replay, records arrive thousands of times faster, the interleaving between partitions is different, the wall clock reads a different value at every step, and the job has restarted from a different checkpoint history. The replayed view equals the live view only if the program's output is insensitive to all of these. Three conditions make it so.
+
+The first is that the program's output depends only on record contents and log order within a partition, not on the timing of processing. Order within a partition is preserved by the log on every read. Order across partitions is not: live, records from partitions A and B arrive interleaved roughly by append time; in a replay, a fast partition can run hours of event time ahead of a slow one. A program that windows, joins, and expires state by event time, as described in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/), assigns each record to the same window regardless of when it is processed, so the cross-partition interleaving changes only when results become final, not what they are. Any processing-time window, wall-clock timer, or arrival-order dependence across partitions breaks the condition.
+
+The second is that lateness decisions are made identically. A live job drops or diverts records that arrive behind its watermark. If the replay advances its watermark differently, because a fast partition drags it forward, records that were on time live become late in the replay, or the reverse, and the two runs disagree. The live and replayed results agree exactly only when no record falls on different sides of the lateness boundary in the two runs, which in practice requires that the replay bound the event-time distance between its inputs. That mechanism, watermark alignment, is covered in [Watermarks](/distributed-systems/en/data-processing/stream-processing/watermarks/); for Kappa its role is to make the replay's lateness decisions match the live job's, not only to bound state.
+
+The third is that state and output are exactly-once with respect to the log. During a replay the job checkpoints and may restart many times. If a restart can double-apply records to state or emit duplicate output, the replayed view depends on the job's failure history. Engines that snapshot state together with source positions, as Flink does and as summarized in [Apache Flink](/distributed-systems/en/data-processing/stream-processing/apache-flink/), satisfy the condition for state; the output satisfies it when the sink is idempotent (upserts keyed by window) or transactional, as discussed in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/).
+
+With all three conditions, the replay's output after it reaches position `p` in every partition equals what a live run of the same version would have produced by `p`, and from that point both run in lockstep on the same live records. This is the precise sense in which Kappa's reprocessing is a recomputation. Enrichment from external systems is the usual violation: a job that looks up a customer's current segment in a database during processing assigns old orders to today's segment during a replay. The remedy, from the commit log page, is to consume reference data as its own log and join by event time, so that its history replays too.
+
+:::note[Replay order is per partition, not global]
+A log guarantees order within a partition and nothing across partitions. A Kappa job whose result depends on which of two partitions' records it saw first is correct live only by accident of append timing, and its replay will disagree. If two record streams must be ordered against each other, either key them into the same partition or order them explicitly by event time inside the job.
+:::
+
+### Replay Is Not Live: Event-Time Pressure During Catch-up
+
+The conditions above make the replayed result correct; they do not make the replay cheap. A live job holds state for the windows currently open, roughly the window length plus allowed lateness. During a replay, the gap between the fastest and slowest input partition in event time determines how many windows are open at once: a job joining two topics whose replays progress at different speeds buffers the fast side for as long as the slow side lags. Without alignment, that buffer is bounded only by memory. With alignment, the fast input is paused, which turns state growth into backpressure and makes the replay as fast as its slowest partition. A replay sized from the live job's state budget therefore fails in one of two ways: it runs out of state, or it runs at the speed of one partition.
+
+Output behaves differently too. A job configured to revise each window as records arrive, through the triggers and accumulation modes described in [Triggers and Accumulation Modes](/distributed-systems/en/data-processing/stream-processing/triggers-accumulation/), writes a stream of updates per window. Live, those updates are spread over the window's lifetime and are what makes the view fresh. During a replay the whole window passes through the job in seconds, so every intermediate update is a write against the new table that no reader will ever see. Running the replay with final-only emission and switching to the live trigger at the cutover produces the same table, because the last pane of each window is the same, with far fewer writes.
+
+## Cutover: Switching Readers Without Mixing Versions
+
+The cutover replaces one complete view with another, and it is correct only if every reader sees either the old view or the new one, never a mixture, and never a view that is behind the one it saw last. This is the same problem Lambda solves with a version pointer, without Lambda's merge: there is nothing to combine, only a name to move.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Replaying: new consumer group, empty state, new output
+    Replaying --> Shadow: lag and watermark within bound of live
+    Replaying --> Abandoned: cannot catch up, or replay errors
+    Shadow --> Serving: validation passes, alias repointed
+    Shadow --> Abandoned: unexplained difference from current version
+    Serving --> Draining: next version takes over the alias
+    Serving --> Serving: rollback target if the next version fails
+    Draining --> Retired: rollback window elapsed, job stopped, output dropped
+    Abandoned --> Retired: job stopped, output dropped
+    Retired --> [*]
+```
+*Lifecycle of one job version. Every transition that touches readers happens through the alias; every other transition is invisible to them.*
+
+The states make two rules explicit. A version reaches readers only through `Shadow`, which means only after it has processed live records alongside its predecessor and been compared with it. And a version leaves readers only by being replaced; `Draining` keeps the old job processing live records, so that pointing the alias back is instantaneous. A version that cannot reach `Shadow` costs nothing but compute and storage, which is the main operational advantage of the parallel run over any in-place reprocessing: a failed attempt has no blast radius.
+
+### Where the Alias Lives
+
+The alias must be a name that readers resolve on every query or at least on a short, bounded cadence, and that can be changed atomically. In a relational or analytical database it is a view or a table rename: `CREATE OR REPLACE VIEW revenue AS SELECT * FROM revenue_v2` is atomic in most engines. In search and document stores it is an index alias, which Elasticsearch and OpenSearch update atomically across a list of add and remove actions. In key-value serving stores, it is a key-prefix or table name read from a configuration service. When the output is itself a log topic consumed by other services, there is no alias in the broker: the new version writes to a new topic, such as `revenue-v2`, and each downstream consumer must move to it, which turns one cutover into a chain of them. Each downstream consumer that keeps state derived from the old topic must either be reprocessed from the new topic, a cascade, or accept that its state was derived from the old version's output.
+
+The cascade is the structural cost of Kappa that Kreps's original description does not show. In a pipeline of `k` stateful stages connected by topics, changing the first stage's logic requires reprocessing every stage below it, in order, because each one's input changed. Lambda pays the same cost inside the batch layer on every run; Kappa pays it only when logic changes, but pays it as a sequence of operational cutovers. Designs that keep pipelines shallow, with views computed directly from source topics rather than from other views' outputs, make reprocessing local.
+
+:::tip[A new version is a new identity, not a reset]
+Give every job version its own consumer group, its own state location, and its own output name, derived from the version (for example `revenue-v7`). Resetting the existing job's offsets in place reprocesses into the same output while readers watch, mixes old and new results for the duration, and destroys the rollback target. Kafka Streams ships an application reset tool for in-place reprocessing, but it requires stopping every instance, does not reset output topics, and leaves local state directories to be deleted by hand; a new `application.id` avoids all three.
+:::
+
+### Validating Before the Switch
+
+The shadow period offers a comparison that Lambda gets at every swap and Kappa gets only at cutover: two independent runs over the same input, one under the current code and one under the new. For windows that both versions computed live during the shadow period, the expected difference is exactly the intended change. A change that redefines one metric should leave every other column identical; a bug fix that should affect only records with a missing field should change only the windows that contained such records. A validation job that computes per-column differences between the two tables over the overlap, classified by window, and a count of rows present in one table but not the other, is the gate for the alias move. For historical windows, a reconciliation against an independent source of counts, such as a daily row count from the source system, catches errors that both versions share.
+
+## Worked Example: Reprocessing 30 Days of Order Events
+
+Assume an order-events topic with 48 partitions receives 20,000 events per second on average, each 1 KB as stored, and a Flink job computes revenue per merchant per hour, keeping state for open windows and writing upserts to an analytical table of about 200 GB. A definition change, excluding test merchants retroactively, requires reprocessing the last 30 days. All numbers in this section are illustrative, and the job is assumed to process 8,000 events per second per source partition when not throttled, with one subtask per partition.
+
+### Retention, Backlog, and Catch-up Time
+
+Thirty days hold `20,000 * 86,400 * 30 = 51.84 billion` events, `51.84 TB` of log per replica, or `155.5 TB` with a replication factor of three. That storage is the price of the reprocessing horizon, paid continuously whether or not any reprocessing happens; with tiered storage, most of it sits in object storage and only the recent segments occupy broker disks.
+
+The replay consumes at `48 * 8,000 = 384,000` events per second, while producers keep appending at 20,000. The backlog shrinks at the difference, so the catch-up time is `t = B / (r - a)`, with backlog `B`, replay rate `r`, and append rate `a`: `51.84e9 / (384,000 - 20,000) = 142,400 s`, about 39.6 hours. The append rate matters little here because the replay is 19 times faster than ingest, but the formula shows the cliff: a job whose replay rate is only twice the append rate takes twice as long as its raw backlog suggests, and a job whose replay rate is at or below the append rate never catches up at all.
+
+```mermaid
+xychart-beta
+    title "Catch-up time vs. reprocessing horizon (illustrative)"
+    x-axis "Days of history replayed" [7, 14, 30, 60, 90]
+    y-axis "Hours to reach the live edge" 0 --> 260
+    line [9.2, 18.5, 39.6, 79.1, 118.7]
+    line [19.5, 39.1, 83.7, 167.4, 251.2]
+```
+*Lower line: 48 partitions at 8,000 events per second each. Upper line: the same topic read with only 24 subtasks, for example because the state backend limits parallelism. Append rate 20,000 events per second in both cases.*
+
+Two properties of the chart drive Kappa capacity planning. Catch-up time is linear in the horizon, like Lambda's full recompute, but it is paid only when logic changes rather than on every batch cycle, so a team that reprocesses monthly spends about 40 hours of a 720-hour month dual-running instead of recomputing continuously. And the parallelism of the replay is capped by the source partition count, because one partition is read by one subtask; halving the effective parallelism more than doubles the catch-up time, since `24 * 8,000 - 20,000 = 172,000` is less than half of `364,000`. The partition count chosen for today's write rate is therefore also the reprocessing speed limit, a point the commit log page makes for rebuild time in general.
+
+### Broker Load and the Cost of Running Twice
+
+At 384,000 events per second, the replay reads `384 MB/s` from the brokers, almost all of it from data that is no longer in the operating system's page cache. Live consumers at the head of the log are normally served from the page cache; a replay forces disk or object-storage reads and can evict the page cache entries that the live consumers depend on, so a replay that is not throttled slows the live path. Assume the cluster can serve 600 MB/s of cold reads in total while keeping live consumers' fetch latency within its objective. Capping the replay with a broker quota at 300 MB/s keeps that margin and stretches catch-up to `51.84e12 / (300e6 - 20e6) = 185,100 s`, about 51 hours: the throttle costs 11 hours and buys the live path's latency.
+
+During those hours both versions run. Compute roughly doubles for the duration, and the output table exists twice, 400 GB instead of 200 GB, which is the "2x the storage space in the output database" that Kreps's article states as the cost of the approach. For an upsert table the replay can also write far more than its final size. With hourly windows and one final pane each, 30 days produce 720 rows per merchant. An aggregation that emits an updated row for every input record, as a Flink SQL group aggregation does unless mini-batching is enabled, would issue one upsert per event instead, 51.84 billion writes for the same table. Final-only emission during the replay keeps the sink at one write per window.
+
+### Comparison With a Lambda Recompute of the Same Change
+
+A Lambda system with a nightly trailing-window recompute would absorb the same definition change at its next run, within one batch cycle, for a cost it pays every night whether or not anything changed. Kappa absorbs it after about 40 to 51 hours of replay, at a cost paid only for this change. Kappa wins on steady-state cost and on having one definition; Lambda wins on latency of correction for frequent, small corrections and on corrections whose input arrives only in batch. That asymmetry, rather than any ideology about streams, is what the decision section below turns into conditions.
+
+## Kappa in Real Systems
+
+Production systems keep Kreps's contract and change two things: where the history is read from, and how the cutover is performed.
+
+### LinkedIn and Samza: The Original Form
+
+Kreps described the approach as one LinkedIn ran with Samza jobs over Kafka topics, with Kafka retention set to the reprocessing horizon ("if you want to reprocess up to 30 days of data, set your retention in Kafka to 30 days") and the new job writing a new output table. This is the textbook form: history and live data come from the same topics, and the only difference between a live job and a reprocessing job is its starting offset. Its limits are the ones the worked example shows: retention cost on brokers, replay load competing with live consumers, and catch-up time bounded by partition count.
+
+### Kafka Streams: Application Identity as the Version
+
+In Kafka Streams the `application.id` names the consumer group, the prefix of every internal changelog and repartition topic, and the local state directory. Starting a new version with a new `application.id` and `auto.offset.reset` set to `earliest` therefore gives it all of Kappa's isolation at once: new offsets, new state rebuilt from the input, and new internal topics. The output topic name must be versioned by the application, because Kafka Streams writes wherever the topology says. The reset tool, `kafka-streams-application-reset`, supports the in-place alternative: it moves input offsets back (`--to-earliest`, `--to-datetime`, `--by-duration` and others) and deletes internal topics, but it requires every instance to be stopped, leaves local state to be deleted on each machine, and does not touch output topics, so downstream consumers see duplicates or revisions unless they are reset too.
+
+### Flink: Starting Positions, Savepoints, and Hybrid Sources
+
+A Flink job reprocesses by starting without a savepoint and with its Kafka source positioned at the earliest offset or at a timestamp, through `OffsetsInitializer` in the DataStream API or `scan.startup.mode` in SQL. Flink 1.14 added the hybrid source, which reads a sequence of sources as one stream: for example, files in object storage for the historical prefix and then Kafka from the offsets that follow it. This lets the history live in a cheaper, columnar form and spares the brokers the replay's cold reads, at the cost of a precise hand-off position between the two sources. Watermark alignment, available as source options in SQL since Flink 1.18, keeps the replay's partitions within a bounded event-time distance of each other, which is the second correctness condition above. For a pure backfill whose input is bounded, running the same program in batch execution mode and starting the streaming version at the backfill's end offsets is the alternative described in [Bounded vs. Unbounded Data](/distributed-systems/en/data-processing/stream-processing/bounded-vs-unbounded/).
+
+:::caution[A savepoint overrides the starting position]
+When a Flink job is started from a savepoint or checkpoint, its Kafka source resumes from the offsets stored in that snapshot, and the configured startup mode applies only to partitions the snapshot does not know. Starting a "reprocessing" run from the current job's savepoint, to keep its state, silently skips the replay and continues from where the old job was. A reprocessing run starts from empty state, or from state deliberately built for the new version.
+:::
+
+### Uber: Kappa With a Table as the Historical Source
+
+Uber's engineering blog described in 2020 a Kappa design for a stateful sessionization pipeline in Spark Streaming, where replaying from Kafka was not practical. Its authors rejected replaying historical data from Hive back into Kafka because the replayer would be hard to make idempotent, because replayed events had to keep their order for event-time windows and watermarks to produce accurate results, and because replaying more than a few days could overwhelm the Kafka infrastructure. Instead they modeled the Hive table as a streaming source that reads incrementally at each trigger, so that the same job code runs against Hive for backfill and against Kafka live, with the watermark relaxed from ten seconds to two hours for the backfill so that each trigger reads two hours of data. The design keeps Kappa's single program while giving up its single log: history comes from a table, live data from a topic. A Flink Forward 2019 talk from Uber used the name Kappa+ for this direction.
+
+### Long Retention as a Storage Tier
+
+The textbook form's main obstacle, keeping months of history on broker disks, has been lowered by tiered storage, which became production-ready in Apache Kafka 3.9 and exists in Apache Pulsar as offloading to object storage. Old segments move to object storage, brokers keep only recent data locally, and consumers read old segments transparently. This makes long retention cheap; it does not make replay fast, because reads of remote segments are bounded by object-storage throughput and by the broker's fetch path. Table formats such as Apache Iceberg, Delta Lake, and Apache Hudi offer the other route, and the hybrid-source and Uber designs both use it: the log is retained briefly, every record is also landed in a table, and replays read the table.
+
+### Comparison of the Variants
+
+| Design | History read from | Code paths | Reprocessing cost | Main risk | When to prefer |
+|---|---|---|---|---|---|
+| Kappa, log only | Retained log topics | One | Broker cold reads, partition-bound catch-up | Retention gap, replay starving live consumers | Horizon of days to weeks, log retention affordable, shallow pipelines |
+| Kappa, log with tiered storage | Log, old segments in object storage | One | Object-storage reads through brokers | Slow remote reads, broker fetch path saturation | Long horizons with the log as system of record |
+| Kappa with table backfill | Table for history, log for live | One program, two sources | Columnar scans, hand-off position | Duplicates or gaps at the hand-off, different ordering between sources | Long horizons, history already landed in a lakehouse |
+| Lambda | Batch over master dataset, stream for the suffix | Two | Batch cluster on every cycle | Logic drift, merge and cut errors | Batch-only inputs or frequent retroactive corrections |
+| Stream only, no reprocessing | Live only | One | None | Errors are permanent | Views that can be rebuilt from a source database or that age out quickly |
+
+The variants differ less in streaming semantics than in where the cold history lives and how expensive it is to read. The hand-off position in table-backfill designs deserves the same care as Lambda's cut: the table must record, for each partition, the last log offset it contains, and the live source must start at exactly the next offset, or the boundary double counts or drops records.
+
+## Running Reprocessing in Production
+
+The settings that decide whether a reprocessing succeeds are spread across the log, the job, and the serving store, which is why reprocessing should be a scripted procedure rather than a sequence of manual steps.
+
+| Parameter | Where it lives | Effect | Guidance |
+|---|---|---|---|
+| Retention of source topics | Topic `retention.ms`, tiered storage settings | Maximum reprocessing horizon | Set from the longest correction the business must support, not from consumer lag |
+| Version identity | Consumer group or `application.id`, state path, output name | Isolation of the new version | Derive all three from one version string |
+| Starting position | `scan.startup.mode`, `OffsetsInitializer`, `auto.offset.reset` | How much history is replayed | Earliest for a full rebuild; a timestamp when the change only affects recent data |
+| Event-time alignment | Watermark alignment group and max drift, idle timeout | Equal lateness decisions, bounded state | Enable for every replay that reads several partitions or topics |
+| Replay throttle | Broker client quotas for the replay's client id | Protection of live consumers | Size from the cold-read capacity left after live load |
+| Emission during replay | Trigger configuration | Sink write volume | Final-only during replay, live trigger after cutover |
+| Rollback window | Procedure, not a setting | How long the previous version keeps running | At least one full business cycle that exercises the changed logic |
+
+A replay source in Flink SQL shows the job-side part of the contract: its own consumer group, an explicit starting position, and alignment so that partitions progress together.
+
+```sql
+CREATE TABLE orders_v7 (
+  order_id STRING, merchant_id STRING, amount DECIMAL(18, 2), event_ts TIMESTAMP(3),
+  WATERMARK FOR event_ts AS event_ts - INTERVAL '5' MINUTE
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'orders',
+  'properties.group.id' = 'revenue-v7',            -- new identity per version
+  'scan.startup.mode' = 'earliest-offset',         -- replay the retained history
+  'scan.watermark.alignment.group' = 'revenue-v7',
+  'scan.watermark.alignment.max-drift' = '5min',   -- partitions stay within 5 min of event time
+  'scan.watermark.idle-timeout' = '1min',          -- an empty partition cannot stall the group
+  'format' = 'avro-confluent',
+  'avro-confluent.url' = 'http://schema-registry:8081'
+);
+```
+
+The alignment group and maximum drift translate the second correctness condition into configuration: no partition's watermark may run more than five minutes of event time ahead of the slowest one, which keeps the replay's lateness decisions within the same bound as the live job's and its state close to the live job's size. The idle timeout prevents a partition with no records in the replayed range from holding the whole group back. The broker side of the contract is a quota on the replay's client identity, so that the throttle in the worked example is enforced by the brokers rather than trusted to the job:
+
+```shell
+# Cap the replay at 300 MB/s across the cluster's brokers (value is bytes per second per broker).
+kafka-configs.sh --bootstrap-server kafka:9092 --alter \
+  --entity-type clients --entity-name revenue-v7-replay \
+  --add-config 'consumer_byte_rate=25000000'
+```
+
+Kafka enforces client quotas per broker, so the per-broker value is the cluster-wide target divided by the number of brokers serving the topic, 12 in this illustrative setup. The quota is removed, or the client id changed, when the job reaches the live edge, so the new version is not throttled once it serves readers.
+
+## Failure Modes and Operations
+
+Kappa's failures cluster around its three obligations: history that is not there, a replay that is not equivalent to the live run, and a cutover that readers can observe.
+
+### Retention Shorter Than the Reprocessing Horizon
+
+Trigger: a correction must reach further back than the log retains, because retention was sized for consumer lag, was shortened to relieve disk pressure, or a compacted topic was used as the source. Symptoms: the new version's output starts at the oldest retained record, and every window before that is missing or partial; aggregates over the boundary window are too small. Detection: compare the oldest offset's timestamp per source partition with the required horizon, continuously, as a service-level indicator; on replay start, assert that the first record's timestamp is at or before the horizon. Mitigation: set retention from the business requirement, land every record in a table for longer horizons, and never use a compacted topic as the history for a view that depends on every change, since [log compaction](/distributed-systems/en/data-processing/hybrid-architectures/log-compaction/) keeps only the latest value per key. Recovery: bootstrap the missing prefix from the old version's output or a snapshot and record that the prefix is not recomputable.
+
+### Replay Disorder: Late Drops and State Explosion
+
+Trigger: partitions or topics progress at different event-time speeds during the replay. Symptoms: either state and checkpoint size grow far beyond the live job's, ending in memory exhaustion or checkpoint timeouts, or the watermark races ahead with the fastest partition and records from slower partitions are dropped as late, so the new version's totals for historical windows are lower than the old version's. Detection: late-record counters or side-output volume per window compared between the two versions, watermark skew between source splits, and state size against the live job. Mitigation: watermark alignment with a drift matched to the live job's lateness bound, idle timeouts, and bounded execution for the historical prefix. Recovery: abandon the version, fix the configuration, and replay again; nothing has reached readers.
+
+### Side Effects Replayed
+
+Trigger: the job does something outside its output table: sends notifications, calls a payment or fraud API, writes to a shared table, or produces to a topic other services consume. Symptoms: a reprocessing resends a month of emails, re-submits charges, or floods a downstream topic with historical events that consumers treat as new. Detection: before any replay, an inventory of every external write the job performs; during the replay, rates of outbound calls per destination. Mitigation: separate pure view computation from effectful actions; let effects be triggered by a different consumer of the view's output that only acts on records newer than a high-water mark; make external calls idempotent with keys derived from record identity, as described in [Idempotency](/distributed-systems/en/communication/api-gateway/idempotency/). Recovery depends on the effect and may be impossible.
+
+:::danger[A replay repeats everything the job does, not only what it computes]
+Kappa's correctness argument covers the output table. Anything else the job touches during processing is repeated for every replayed record: messages, API calls, writes to stores that are not versioned. A job that both computes a view and acts on it cannot be reprocessed safely. Split it before the first reprocessing, not after the first incident.
+:::
+
+### Cutover That Readers Can Observe
+
+Trigger: the switch from v1 to v2 is not a single atomic change, or v2's output is not equivalent to v1's at the moment of the switch. Causes include readers caching the table name, downstream services moved one at a time from a versioned topic, and a switch made when v2 is caught up in offsets but still behind in event time.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant V2 as Job v2
+    participant T2 as Table v2
+    participant A as Alias
+    participant D as Dashboard
+    participant B as Billing export
+    Note over V2: Offset lag zero, but last 2 hourly windows not yet final
+    A->>A: Operator repoints alias to table v2
+    rect rgb(70, 40, 40)
+    D->>A: Query revenue for today
+    A-->>D: Table v2, current hour and previous hour partial
+    Note over D: Today's revenue drops by about 2 hours of sales
+    B->>A: Hourly export reads previous hour
+    A-->>B: Partial value from table v2
+    Note over B: Partial value written to invoices, never revised
+    end
+    V2->>T2: Watermark passes, final panes written
+    D->>A: Query again
+    A-->>D: Correct totals
+```
+*An illustrative cutover made on offset lag alone. The dashboard heals itself; the export does not.*
+
+Step 1 is the error: offset lag measures how many records remain unread, not whether the windows they belong to are complete, and a replay that has just reached the live edge typically still holds the most recent windows open while its watermark catches up with the live job's. Steps 3 to 7 show the asymmetry that makes the error serious: an interactive reader sees a transient dip, but a downstream job that snapshots values during the window turns it into permanent data. Detection: at cutover, compare v2's watermark with v1's and refuse the switch if they differ by more than the lateness bound; plot totals for a fixed past period across the switch time, which should be flat. Mitigation: define "caught up" as offset lag and watermark both within bounds, run the shadow comparison over windows that are final in both versions, and switch through a single atomic name change. Recovery: point the alias back, recompute the exports that read during the window.
+
+### The Replay Starves the Live Path
+
+Trigger: the replay reads cold data through the same brokers that serve live consumers. Symptoms: live consumer lag and fetch latency rise across unrelated applications at the start of a replay; broker disk read throughput and request queue time rise; page-cache hit ratio falls. Detection: correlate consumer lag of live groups with the start time of replays; watch broker request handler idle ratio and remote-fetch metrics when tiered storage is used. Mitigation: broker quotas on replay client ids, scheduling replays in low-traffic periods, follower fetching so that replays read from replicas that serve no live consumers where supported, and reading history from a table instead of the brokers. Recovery: lower the quota; the replay slows down, the live path recovers immediately.
+
+### Old Records the New Code Cannot Read
+
+Trigger: the replayed range contains records written under schemas or formats the new version no longer decodes: a removed field the new parser requires, a format migrated years ago, a producer bug that wrote malformed records which the old job skipped. Symptoms: the replay fails or restarts in a loop at the same offset, or routes a large number of records to a dead-letter path. Detection: replay a sample of the full horizon through the new deserializer before deploying the version; dead-letter counts per offset range. Mitigation: schema compatibility enforced over the whole retention period, as described in [Schema Evolution and Schema Registry](/distributed-systems/en/communication/async-messaging/schema-evolution-registry/), and explicit upcasting of old versions in the job; poison records handled as described in [Dead Letter Queues and Poison Message Handling](/distributed-systems/en/communication/async-messaging/dlq-poison-messages/). A Kappa log commits the program to reading every format it retains, which is a stricter compatibility requirement than live consumption.
+
+### The New Version Never Catches Up
+
+Trigger: replay throughput is close to the append rate, because the new logic is more expensive, the sink cannot absorb the replay's write rate, or the replay's parallelism is lower than the partition count. Symptoms: lag decreases slowly or plateaus. Detection: project the time to catch up as `lag / (replay rate - append rate)` and alert when the projection exceeds the planned window or the denominator approaches zero. Mitigation: raise parallelism up to the partition count, remove sink bottlenecks with final-only emission or bulk loading, or backfill the prefix in batch mode. Recovery: abandon and redesign; increasing the partition count of the source topic does not help historical data, which stays in its original partitions.
+
+### Summary of Failure Signatures
+
+| Failure | Symptom from outside | Detection signal | Mitigation |
+|---|---|---|---|
+| Retention gap | New version missing early windows | Oldest retained timestamp vs. required horizon | Retention from business horizon, table landing |
+| Replay disorder | State explosion, or lower historical totals | Watermark skew, late-record counts per version | Watermark alignment, idle timeout, bounded backfill |
+| Replayed side effects | Duplicate emails, calls, downstream events | Outbound call rates during replay | Separate effects from views, idempotency keys |
+| Observable cutover | Dip or jump at switch time, frozen in exports | Watermark difference at cutover, flat-line check | Caught up in offsets and event time, atomic alias |
+| Live path starved | Lag on unrelated consumers during replay | Live lag correlated with replay start | Broker quotas, table-based history, scheduling |
+| Unreadable history | Restart loop or dead-letter flood at old offsets | Pre-deployment decode of the full horizon | Compatibility over full retention, upcasting |
+| Never catches up | Lag plateau | Projected catch-up time | Parallelism, sink throughput, batch backfill |
+
+## When a Single Streaming Path Is Enough
+
+Use Kappa when every view can be expressed as a deterministic, event-time stream computation over inputs that exist as logs, when the reprocessing horizon is one the organization is willing to retain and replay (in the log, or in a table that a hybrid source can read), when the stream engine provides exactly-once state and an idempotent or transactional sink, and when logic changes are occasional enough that a parallel run of hours or days per change is acceptable. Operational analytics, sessionization, feature counters, search and cache indexes built from event streams, and materialized views of [event-sourced](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-sourcing/) systems are the typical fits. The decisive benefit is the one Kreps named: one implementation per computation, which removes logic drift as a failure class.
+
+Do not use Kappa when important inputs arrive only in batch (partner files, end-of-day settlements), because forcing them through a stream adds a replayer without adding freshness; when corrections land frequently and far in the past, because each one costs a full parallel run, whereas a batch layer absorbs them on its next cycle; when the computation is dominated by global, non-incremental operations such as exact medians over a year or a full sort, which a batch engine does with a scan and a stream engine does with unbounded state; when the reprocessing horizon is years and no table copy of the history exists, so that the log retention and replay times are prohibitive; and when jobs perform side effects that cannot be separated from their computation. In those cases the [Lambda](/distributed-systems/en/data-processing/hybrid-architectures/lambda-architecture/) partition-overwrite form, or a batch-only design, is the honest choice.
+
+Several adjacent ideas are commonly confused with Kappa. The commit log is the storage abstraction Kappa relies on, not an architecture for computing views; its contract and determinism rules live in [The Commit Log Abstraction](/distributed-systems/en/data-processing/hybrid-architectures/commit-log-abstraction/). Event sourcing makes the log the system of record for an application's state and rebuilds projections by replay, which is the same mechanism applied to a service's write model rather than to analytics; projection rebuilds are covered in [Projections](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/projections/). Change data capture, in [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/), is a way to obtain a log from a database that was not built around one, which is how many Kappa pipelines get their inputs. And "unified batch and streaming" engines such as Beam or Flink's batch mode remove Lambda's second codebase but not necessarily its second execution path; Kappa removes both by making replay the only form of recomputation.
+
+## Further Reading
+
+- Jay Kreps, *Questioning the Lambda Architecture*, O'Reilly Radar, 2014. https://www.oreilly.com/radar/questioning-the-lambda-architecture/
+- Jay Kreps, *I Heart Logs: Event Data, Stream Processing, and Data Integration*, O'Reilly Media, 2014.
+- Amey Chaugule, *Designing a Production-Ready Kappa Architecture for Timely Data Stream Processing*, Uber Engineering Blog, 2020.
+- Tyler Akidau, Slava Chernyak, and Reuven Lax, *Streaming Systems*, O'Reilly Media, 2018.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly Media, 2017.
+- Paris Carbone, Asterios Katsifodimos, Stephan Ewen, Volker Markl, Seif Haridi, and Kostas Tzoumas, *Apache Flink: Stream and Batch Processing in a Single Engine*, IEEE Data Engineering Bulletin, 2015.
