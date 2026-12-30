@@ -1,6 +1,296 @@
 ---
-title: Log Yapılı Birleştirme ve Compaction
-description: ""
-sidebar:
-  order: 4
+title: "Log Compaction: Kafka Compacted Topics ve Tombstones"
+description: "Kafka log cleaner'ın offset'leri kaydırmadan key başına son kaydı nasıl tuttuğu, tombstone'ların ne zaman silindiği ve compacted topic'lerin neden büyüdüğü."
+lastUpdated: 2026-12-30
 ---
+
+Log compaction, bir kaydı yalnızca aynı partition'da daha sonra gelen bir kayıt aynı key'i taşıdığında silen bir retention politikasıdır. Zamana ve boyuta dayalı retention, içeriğe bakmadan log'un başından bütün segment'leri siler; compaction ise kapalı segment'leri yeniden yazar ve böylece er geç her key'in en azından en son kaydı hayatta kalır, hayatta kalan her kayıt da hem kendi offset'ini hem de diğerlerine göre konumunu korur. Key'i dolu, değeri null olan bir kayıt, yani tombstone (mezar taşı), key'i silinmiş olarak işaretler; yapılandırılabilir bir gecikmeden sonra cleaner tombstone'u da kaldırır ve key log'dan tamamen kaybolur. Kafka'da politika topic bazında `cleanup.policy=compact` ile belirlenir ve her broker'da arka planda çalışan bir thread havuzu, yani log cleaner tarafından uygulanır.
+
+Çözdüğü problem şudur: olay yerine state taşımak için kullanılan bir log, tarif ettiği state büyümediği hâlde sınırsızca büyür. 24 milyon müşterinin güncel profilini taşıyan bir topic, her profil değişikliğinde bir güncelleme alır; bir yıl sonra milyarlarca kayıt tutuyor olabilir, ama güncel profillerden bir cache kurmak isteyen bir consumer'ın bunların yalnızca 24 milyonuna ihtiyacı vardır. Delete retention ile operatör iki seçenek arasında kalır: tüm geçmişi tutmak, ki bu her yeniden kurulumun bütün yılı okuması demektir, ya da eski segment'leri silmek, ki bu son zamanlarda değişmemiş her müşterinin profilini kaybetmek demektir. Compaction bu seçimi ortadan kaldırır: log'un boyutu, canlı key sayısı çarpı kayıt boyutu artı yapılandırılabilir miktarda henüz sıkıştırılmamış geçmişle sınırlanır ve offset 0'dan sona kadar okuyan yeni bir consumer güncel state'in tamamına sahip olur. Bir Kafka topic'ini consumer group offset'leri, Kafka Streams state store'ları, Kafka Connect yapılandırması ve değişiklik verisi yakalamanın ürettiği tablo topic'leri için depolama katmanı olarak kullanılabilir kılan budur.
+
+Asıl denge şudur: compaction, sınırlı ve yeniden oynatılabilir bir snapshot'ı geçmiş ve zamanlama garantileri pahasına satın alır. Compacted bir topic artık "ne oldu" sorusunu cevaplamaz; "en son değer ne" sorusunu cevaplar ve bunu da yalnızca işleme mantığı key bazında üzerine yazma olan consumer'lar için yapar. Cleaner bir log'un yeterince kirlendiğine kendisi karar verdiğinde çalışır; dolayısıyla eskimiş bir değerin fiziksel olarak yok olduğu an, operatör bir sınır koymadıkça sınırsızdır ve bu hem disk planlaması hem de yasal silme yükümlülükleri açısından önemlidir. Silmeler de yalnızca tombstone'u kaldırılmadan önce okuyan consumer'lar için güvenlidir; tombstone retention süresinden daha uzun duran bir consumer, artık başka hiçbir yerde var olmayan key'lerle geri döner.
+
+```mermaid
+flowchart LR
+    subgraph BEFORE["Before cleaning: offsets 0 to 6, all in closed segments"]
+        direction LR
+        b0["0 K1=a"] --> b1["1 K2=b"] --> b2["2 K1=c"] --> b3["3 K3=d"] --> b4["4 K2=null"] --> b5["5 K1=e"] --> b6["6 K4=f"]
+    end
+    subgraph AFTER["After one pass: offsets kept, gaps allowed"]
+        direction LR
+        a3["3 K3=d"] --> a4["4 K2=null"] --> a5["5 K1=e"] --> a6["6 K4=f"]
+    end
+    BEFORE -->|"log cleaner"| AFTER
+```
+*Bir partition'ın temizleme geçişinden önceki ve sonraki hâli. Offset 4, K2 için bir tombstone'dur; bu geçişten sağ çıkar ve delete horizon'dan sonraki bir geçişte kaldırılır.*
+
+Resimdeki üç özellik sayfanın geri kalanını taşır. Hayatta kalan kayıtlar tam olarak partition'da daha sonra üzerine yazılmamış olanlardır ve aynı göreli sırada, aynı offset'lerle görünürler; dolayısıyla offset 2'yi commit etmiş bir consumer kaldığı yerden devam edebilir ve broker ona hayatta kalan bir sonraki offset'i, yani 3'ü sunar. K2'nin başka hiçbir kaydı kalmamış olmasına rağmen offset 4'teki tombstone hâlâ yerindedir: state'inde K2'yi tutan her consumer onu okuyana kadar beklemesi gerekir. Sonuç da genel bir kural olarak "key başına tek kayıt" değildir; kapalı segment'ler üzerinde yapılan tek bir geçişin çıktısıdır. Geçiş başladıktan sonra eklenen kayıtlara ve aktif segment'teki her şeye dokunulmaz; dolayısıyla herhangi bir anda compacted bir partition, key başına en fazla bir kayıt içeren temizlenmiş bir kuyruk (tail) ve onu izleyen, key başına herhangi sayıda kayıt içerebilen kirli bir baş (head) barındırır.
+
+## Compaction Sözleşmesi: Compacted Bir Partition Neyi Vaat Eder
+
+Compacted bir topic, [Commit Log Soyutlaması](/distributed-systems/tr/data-processing/hybrid-architectures/commit-log-abstraction/) sayfasındaki anlamıyla hâlâ bir commit log'dur: kayıtlar offset'e göre sıralıdır, commit edilmiş kayıtlar değiştirilemez ve bir offset log'un ömrü boyunca tek bir kaydı adlandırır. Compaction bu sözleşmenin tam olarak bir özelliğini, saklanan önekin (prefix) eksiksizliğini zayıflatır ve yerine key düzeyinde bir garanti koyar. Kafka dokümantasyonu sözleşmeyi dört vaat olarak ifade eder.
+
+### Dört Garanti ve Log'un Başı ile Kuyruğu
+
+Birincisi, log'un başına (head) yetişik kalan bir consumer, yazılan her kaydı ardışık offset'lerle görür. Baş, log'un temizlenmemiş kısmıdır: cleaner'ın son checkpoint'inden sona kadar uzanır. `min.compaction.lag.ms`, hiçbir kaydın temizlenmeye uygun olmadığı asgari bir yaş belirler; dolayısıyla gecikmesi (lag) bu yaşın altında kalan bir consumer'ın yalnızca son güncellemeyi değil, aradaki her güncellemeyi görmesi garanti edilir. İkincisi, sıralama asla değişmez; compaction yalnızca kayıt siler. Üçüncüsü, bir kaydın offset'i asla değişmez. Dördüncüsü, log'u baştan okuyan bir consumer her key'in en azından son hâlini yazıldığı sırayla görür ve log'un başına `delete.retention.ms` (varsayılan 24 saat) içinde ulaşması şartıyla her silme işaretini de görür.
+
+Temizlenmiş kuyruk ile kirli baş arasındaki sınır cleaner checkpoint'idir: son geçişin log'u tekilleştirdiği offset'tir ve her log dizinindeki `cleaner-offset-checkpoint` dosyasında partition bazında tutulur. Bu noktanın altındaki her şey, retention penceresi henüz dolmamış tombstone'lar ve transaction kontrol kayıtları dışında, key başına en fazla bir kayıt içerir. Üstündeki her şey ise log'un producer'ların yazdığı hâlidir. Aktif segment, yani o anda ekleme alan segment, yaşı ne olursa olsun asla temizlenmez; `segment.bytes`'a ulaştığında ya da yaşı `segment.ms` ile `max.compaction.lag.ms`'ten küçük olanına ulaştığında kapanır (roll) ve ancak o zaman uygun hâle gelir.
+
+### Compaction'ın Vaat Etmedikleri
+
+Compaction, herhangi bir anda key başına tek kayıt vaat etmez. Son geçişten bu yana çok kez güncellenmiş bir key'in başta çok sayıda kaydı vardır ve başı okuyan bir consumer bunların hepsini görür. Tekilliği varsayan kod, örneğin key'leri saymak için kayıtları sayan kod, her compacted topic'te yanlıştır.
+
+Eskimiş bir değerin hangi zamana kadar yok olacağını vaat etmez. Varsayılan ayarlarla bir partition ancak kirli payı `min.cleanable.dirty.ratio`'ya (varsayılan 0.5) ulaştığında temizlenir ve az yazma alan bir topic buna hiç ulaşmayabilir ya da aktif segment'ini `segment.ms`'in tamamı (varsayılan 7 gün) boyunca açık tutabilir. `max.compaction.lag.ms` tamamlanmaya değil, uygunluğa bir üst sınır ekler: dokümantasyon bunu kesin bir garanti değil bir hedef olarak tanımlar, çünkü meşgul ya da bozuk bir cleaner bu hedefi tutturamaz.
+
+Yoğun (boşluksuz) offset'ler vaat etmez. Consumer'lar silinen kayıtların yerinde boşluklar görür ve silinmiş bir offset'ten yapılan fetch, hayatta kalan bir sonraki kaydı döndürür. Partition'lar ya da topic'ler arasında hiçbir şey vaat etmez: her partition bağımsız olarak temizlenir; dolayısıyla bir key'in en son değeri yalnızca key'in hash'lendiği partition içinde tanımlıdır ve compacted bir topic'in partition sayısının değişmemesi gerekmesinin nedeni budur (aşağıdaki hata türlerine bakın). Bir key'in geçmişinin herhangi bir biçimde saklanacağını vaat etmez. Ve compacted bir log'u okuyan bir consumer'ın yol boyunca geçtiği ara state'lerin hiç var olmuş olduğunu da vaat etmez. Müşteri C1'in offset 0'da oluşturulduğunu, C1'e referans veren sipariş O1'in offset 1'de yazıldığını ve C1'in offset 9'da güncellendiğini varsayın. Compaction'dan sonra offset 0 yok olur; offset 5'e kadar okumuş bir consumer, müşterisi henüz var olmayan bir sipariş tutar ve bu, orijinal log'un hiçbir okuyucusunun görmediği bir state'tir. Anlamlı olan yalnızca baştaki state'tir; bir bootstrap sırasında ara state'lere göre hareket eden consumer'lar, örneğin key'ler arasında foreign key ilişkisi zorlayanlar, yetişene kadar beklemelidir.
+
+:::note[Aynı kelime, iki mekanizma]
+LSM-tree compaction, okuma çoğaltmasını (read amplification) sınırlamak ve alan geri kazanmak için key'e göre sıralı dosyaların sıralı run'larını birleştirir; [SSTable'lar, Memtable ve Compaction Stratejileri](/distributed-systems/tr/data-management/storage-engines/sstables-memtable-compaction/) sayfasında ele alınır. Kafka'nın log compaction'ı ise offset'e göre sıralı bir log'da key başına son kaydı tutar; sıralı seviyeler, key aralıkları ve key ile nokta sorgusu yoktur. Broker, tam bir tarama yapmadan "K1'in değeri ne" sorusunu cevaplayamaz; bunun için bir consumer'ın kurduğu bir store gerekir. etcd'deki revizyon geçmişi compaction'ı, [Kubernetes'te etcd](/distributed-systems/tr/kubernetes/fundamentals/etcd-cluster-state/) sayfasında ele alınır; bir eşiğin altındaki eski revizyonları atar ve Kafka'nın key tabanlı politikasından çok zamana dayalı retention'a yakındır.
+:::
+
+### Son Değer Katlaması Compaction'dan Neden Sağ Çıkar
+
+Bir log'un consumer'ı deterministik bir katlamadır (fold): `n` kayıttan sonraki state, `apply(n-1 kayıttan sonraki state, n. kayıt)` olarak hesaplanır. Compaction, `apply`'ın key bazında üzerine yazma olduğu katlamalar için tam olarak güvenlidir: `k` key'inin yeni state'i yalnızca `k`'nin son kaydına bağlıdır, bir tombstone `k`'yi yok olarak işaretler ve diğer key'lere dokunulmaz. Biçimsel olarak, aynı key'e sahip ve sırasıyla gelen `r1` ve `r2` kayıtları `apply(apply(s, r1), r2) = apply(s, r2)` eşitliğini sağlar. Bu koşul altında `r1`'i silmek katlamanın sonucunu değiştirmez, çünkü `r2`, `r1`'in ürettiği her şeyin üzerine yazar ve `r1`'i başka hiçbir key gözlemlemez.
+
+Argüman, log'un ortasından devam eden consumer'lara da genişler. Sıkıştırılmamış log'u offset `p`'ye kadar uygulamış ve ardından sıkıştırılmış log'u `p`'den başa kadar okuyan bir consumer düşünün. Her `k` key'i için `last(k)`, son kaydının offset'i olsun. `last(k)`, `p`'nin altındaysa consumer onu zaten uygulamıştır ve okunacak daha sonraki bir `k` kaydı yoktur. `last(k)`, `p` veya üzerindeyse ve bir değerse, cleaner bir key'in son kaydını asla silmediği için consumer onu okur ve doğru değerle biter; `p`'nin üzerinde olup hâlâ başta bulundukları için hayatta kalan daha eski `k` kayıtları önce uygulanır ve üzerine yazılır. Başarısız olan tek durum, `p` veya üzerinde bulunan ve cleaner'ın çoktan sildiği bir tombstone'un son kayıt olmasıdır. Consumer bu durumda `p`'den önce uyguladığı değeri tutar; kaynağın sildiği bir key'i. `delete.retention.ms`'in sınırladığı tek boşluk budur: bir tombstone, ilk temizlendiği andan itibaren en az bu süre kadar log'da kalır; dolayısıyla `p`'den başa daha kısa sürede ulaşan bir consumer onu görür.
+
+Koşul, compaction'ın yanlış olduğu consumer'ları da adlandırır. Güncellemeleri sayan, delta'ları toplayan, bir denetim izi (audit trail) tutan ya da her geçişe tepki veren (durum "kargolandı" olduğunda e-posta gönder) bir katlama, compaction'ın sildiği kayıtlara bağımlıdır. Compacted bir topic'te böyle bir consumer ancak başın `min.compaction.lag.ms` kadar yakınında kaldığı sürece doğrudur; offset 0'dan yeniden kurulum ise farklı ve daha küçük bir cevap üretir. [Kappa Mimarisi](/distributed-systems/tr/data-processing/hybrid-architectures/kappa-architecture/) sayfasındaki yeniden işleme analizinin compacted bir topic'i her değişikliğe bağımlı görünümler için kullanılamaz bir geçmiş saymasının nedeni budur.
+
+## Log Cleaner'ın İçi: Tek Bir Geçişin Anatomisi
+
+Cleaner, broker başına `log.cleaner.threads` (varsayılan 1) adet thread'den oluşur; bu thread'ler tekrar tekrar bir log seçer, kirli bölümünü tekilleştirir ve kapalı segment'lerini yeniden yazar. Bir geçiş yalnızca yerel segment dosyalarını okur ve yazar; controller'ı, partition leader'ını ya da herhangi bir ağ trafiğini işin içine katmaz.
+
+```mermaid
+flowchart TD
+    S["Pick eligible log with highest dirty ratio"] --> M["Scan dirty head from checkpoint, build offset map: hash of key to latest offset"]
+    M --> F{"Map full before end of head?"}
+    F -->|"yes"| E["End this pass at last fully mapped offset"]
+    F -->|"no"| G["Group closed segments into batches up to segment.bytes"]
+    E --> G
+    G --> C["Recopy each group: keep a record unless the map holds a later offset for its key"]
+    C --> T["Apply delete horizon to tombstones and transaction markers"]
+    T --> W["Write .cleaned file, rename to .swap, replace old segments"]
+    W --> K["Advance cleaner checkpoint, release log"]
+    K --> S
+```
+*Tek bir partition replica'sı üzerinde tek bir temizleme geçişi. Map yalnızca kirli baştan kurulur, ama yeniden kopyalama temiz kuyruk dahil her kapalı segment'i kapsar.*
+
+Diyagram, cleaner'ın maliyetini belirleyen iki olguyu içerir. Map kirli baştan kurulur, ama yeniden kopyalama geçişin sonunun altındaki log'un tamamını okur, çünkü kuyruğun herhangi bir yerindeki bir kaydın üzerine baştaki bir kayıt yazılmış olabilir. Dolayısıyla bir geçiş, yeni veri miktarıyla değil kapalı segment'lerin toplam boyutuyla orantılı I/O harcar; cleaner'ın log'un anlamlı bir kısmı kirlenene kadar beklemesinin nedeni budur. Segment'lerin değiştirilmesi de ancak yenileri diskte tamamlandıktan sonra gerçekleşir; dolayısıyla herhangi bir adımda yaşanan bir çökme ya eski segment'leri ya da yenilerini bırakır, asla ikisinin karışımını bırakmaz.
+
+### En Kirli Log'u Seçmek
+
+Cleaner yöneticisi her compacted partition için kirlilik oranını (dirty ratio) hesaplar: cleaner checkpoint'inin üzerindeki kapalı segment'lerdeki byte'lar bölü tüm kapalı segment'lerdeki byte'lar. Bir partition, oranı en az `min.cleanable.dirty.ratio` olduğunda ya da en eski kirli kaydı `max.compaction.lag.ms`'ten yaşlı olduğunda uygun hâle gelir; `min.compaction.lag.ms`'ten genç kayıtlar kirli bölümden hariç tutulur. Bir thread uygun partition'lar arasından oranı en yüksek olanı alır; gerekçe şudur: bir geçiş log'un tamamını yeniden kopyalar ve en kirli log, yeniden kopyalanan her byte başına en çok byte'ı geri kazandırır. Uygun bir şey yoksa thread `log.cleaner.backoff.ms` (varsayılan 15 saniye) kadar uyur.
+
+Oran, disk ile I/O arasındaki ana kaldıraçtır. Varsayılan 0.5'te bir partition'ın kapalı segment'leri, bir geçiş çalışmadan önce temizlenmiş boyutlarının yaklaşık iki katına çıkar. Daha düşük bir oran daha sık temizler ve log'u küçük tutar, karşılığında aynı temiz kuyruğu daha sık yeniden okur; daha yüksek bir oran cleaner I/O'sundan tasarruf eder ve bedelini diskle öder.
+
+### Offset Map
+
+Tekilleştirme yapısı, sabit boyutlu ve açık adreslemeli (open addressing) bir hash tablosudur: offset map. Her girdi, kaydın key byte'larının 16 byte'lık MD5 hash'i artı 8 byte'lık bir offset'ten oluşur; toplam 24 byte. Belleği `log.cleaner.dedupe.buffer.size`'tan (varsayılan 128 MiB) gelir, cleaner thread'leri arasında eşit paylaştırılır ve yalnızca `log.cleaner.io.buffer.load.factor` (varsayılan 0.9) oranına kadar doldurulur. Varsayılanlarla ve tek thread'le map, geçiş başına `134,217,728 * 0.9 / 24`, yani yaklaşık 5.03 milyon farklı key tutar. Kirli baş bundan fazla farklı key içeriyorsa geçiş, sığan son offset'te map'i kurmayı bırakır, o noktaya kadar temizler ve kalanı bir sonraki geçişe bırakır. Broker sürümüne bağlı olarak, map'in tutabileceğinden fazla farklı key içeren tek bir segment'in, bölünmek yerine o log için geçişi `log.cleaner.dedupe.buffer.size`'ı anan bir hatayla başarısız kıldığı raporlanmıştır; buffer'ı segment başına en büyük key sayısının üzerinde boyutlandırmak bu soruyu ortadan kaldırır.
+
+Map key'leri değil hash'leri saklar; dolayısıyla aynı hash'e sahip iki farklı key, cleaner'ın bunlardan birini atmasına yol açar. 128 bit'lik bir hash ve geçiş başına `n` key ile çakışma olasılığı yaklaşık `n^2 / 2^129`'dur; 5 milyon key için bu kabaca `3.7 * 10^-26` eder ve tespit edilmemiş disk bozulmasının oranının çok altındadır. Ham key byte'larını hash'lemenin daha pratik bir sonucu vardır: compaction mantıksal key'leri değil serileştirilmiş key'leri karşılaştırır; dolayısıyla bir key'in serileştirilme biçimindeki her değişiklik, cleaner açısından yeni bir key yaratır.
+
+### Yeniden Kopyalama, Gruplama ve Segment Değişimi
+
+Yeniden kopyalama, kapalı segment'leri en eskiden başlayarak dolaşır. Her record batch için bir kaydı, map'te key'i için girdi yoksa ya da girdinin offset'i kaydın kendi offset'inden büyük değilse tutar; aksi hâlde kaydın üzerine yazılmıştır ve atılır. Hayatta kalan kayıtlar offset'lerini korur; dolayısıyla yeniden yazılan batch'te boşluklar olur ama base offset semantiği aynı kalır, yeni dosya için offset ve zaman index'leri de yeniden kurulur. Grup `segment.bytes` ve index sınırları içinde kaldığı sürece birkaç küçük segment tek bir çıktı segment'inde birleştirilir; böylece yoğun biçimde sıkıştırılmış eski bir kuyruk binlerce küçük dosyaya dönüşmez.
+
+Çıktı `.cleaned` uzantılı bir dosyaya yazılır, tamamlandığında `.swap` olarak yeniden adlandırılır ve ardından girdi segment'lerinin yerine log'a takılır; girdi segment'leri silinmek üzere zamanlanır. Broker yeniden başladığında bulduğu her swap'i tamamlar ve her `.cleaned` dosyasını atar; geçişin ortasında yaşanan bir çökmeyi zararsız kılan budur. Geçiş sırasında partition, girdilerinin yanında bir çıktı grubu kadar disk alanına ihtiyaç duyar. Consumer okumaları boyunca devam eder, çünkü consumer'lar log'un segment listesi üzerinden okur ve swap bu listedeki girdileri atomik olarak değiştirir. Throughput, cleaner'ın okuma ve yazma I/O'sunun toplamını sınırlayan ve varsayılan olarak sınırsız olan `log.cleaner.io.max.bytes.per.second` ile kısılabilir.
+
+### Replica'lar Bağımsız Olarak Sıkıştırılır
+
+Compaction replike edilmez. Her broker kendi replica'ları üzerinde, kendi hızında, kendi cleaner'ını çalıştırır; dolayısıyla herhangi bir anda leader ve follower'ları bir partition'ın kayıtlarının farklı alt kümelerini tutuyor olabilir. Bu güvenlidir, çünkü compaction bir key'in son kaydını asla silmez ve hiçbir offset'i asla kaydırmaz: her replica'nın içeriği offset 0'dan okunduğunda aynı key bazlı state'e katlanır ve consumer'ların commit ettiği offset'ler her replica'da anlamlıdır. Replikasyonun kendisi follower'ın log end offset'inden fetch eder; bu offset normal işleyişte leader'ın temizlenmemiş başındadır. Yeni ya da çok geride kalmış ve baştan fetch eden bir replica ise leader'ın çoktan sıkıştırılmış segment'lerini boşluklarıyla birlikte alır. Operasyonel sonucu şudur: disk kullanımı, cleaner gecikmesi ve cleaner arızaları partition başına değil broker başınadır ve öyle izlenmelidir.
+
+### Transaction'lar, Idempotent Producer'lar ve Kontrol Kayıtları
+
+Transactional ve idempotent producer'lar sıradan key-value çiftleri olmayan kayıtlar ekler ve cleaner her türü açıkça ele alır. Abort edilmiş transaction'lara ait kayıtlar, key'lerinin üzerine yazılıp yazılmadığına bakılmaksızın temizleme sırasında atılır, çünkü hiçbir read-committed consumer onları asla döndüremez. Transaction commit ve abort işaretleri (marker), kullanıcı key'i olmayan kontrol batch'leridir; cleaner bir işareti, transaction'ının herhangi bir kaydı kaldığı sürece tutar, ardından tombstone'larla aynı delete horizon'u uygular. Broker, tekrarlanan retry'ları reddetmek için her producer'ın son sequence numarasını izlediğinden, cleaner state'i hâlâ tutulan her producer'ın yazdığı son batch'in başlığını, içindeki her kayıt silinmiş olsa bile korur. Bu producer ID'lerinin ve işaretlerin ardındaki mekanizma [Exactly-Once Semantiği](/distributed-systems/tr/case-studies/apache-kafka/exactly-once-semantics/) sayfasında ele alınır; bu sayfa için compaction'ın o mekanizmanın ihtiyaç duyduğunu koruduğunu ve erişilemez hâle getirdiğini sildiğini bilmek yeterlidir.
+
+## Tombstone'lar ve Delete Horizon
+
+Tombstone, compacted bir topic'ten bir key'i kaldırmanın tek yoludur. Key'i olan ve değeri null olan sıradan bir kayıttır; compacted bir topic'te, key'in önceki tüm kayıtlarının üzerine her güncelleme gibi yazar ve kendisi ancak cleaner üzerinden bir kez geçtikten ve bir retention süresi dolduktan sonra kaldırılır. Kafka, compacted topic'lerde key'i olmayan kayıtları reddeder, çünkü cleaner'ın bunların üzerine neyin yazdığına karar vermesinin hiçbir yolu yoktur; değeri boş ama null olmayan bir kayıt tombstone değildir ve herhangi bir değer gibi tutulur.
+
+```mermaid
+stateDiagram-v2
+    [*] --> InActiveSegment: tombstone appended
+    InActiveSegment --> DirtyClosed: segment rolls
+    DirtyClosed --> CleanedWithHorizon: first pass removes older values, sets horizon now plus delete.retention.ms
+    CleanedWithHorizon --> CleanedWithHorizon: later pass before horizon, tombstone kept
+    CleanedWithHorizon --> Removed: later pass after horizon
+    Removed --> [*]
+```
+*Tek bir replica'da tek bir tombstone'un yaşam döngüsü. Temizlenmiş bir durumdan çıkan her ok bir cleaner geçişi gerektirir; dolayısıyla her durumda geçen süre dirty ratio ve compaction lag ayarlarına bağlıdır.*
+
+Diyagram, silmenin neden iki geçiş aldığını ve ikisinin de neden yalnızca saate değil cleaner'ın takvimine bağlı olduğunu gösterir. Tombstone'un segment'i üzerindeki ilk geçiş, key'in tüm eski kayıtlarını siler; silinen değerin o replica'dan fiziksel olarak yok olduğu an budur. Aynı geçiş tombstone'a delete horizon'unu damgalar. Tombstone bundan sonra, horizon'dan sonra çalışan bir geçiş gelene kadar sonraki geçişlerin hepsinden sağ çıkar. Partition az yazma alıyorsa o sonraki geçiş horizon'dan çok sonra gelebilir; dolayısıyla sakin topic'lerde tombstone'lar `delete.retention.ms`'i rutin olarak günlerce aşar. Bu bir doğruluk değil disk maliyetidir.
+
+### Horizon'un Kaydedilme Biçimi
+
+Kafka 3.1'den önce cleaner bir tombstone'un yaşını, onu içeren segment'in son değiştirilme zamanından tahmin ederdi. Temizleme segment'leri birleştirdiği ve birleşmiş dosya zaman damgasını girdilerinden birinden devraldığı için tahmin, tombstone'ları consumer'lar görmeden silecek kadar erken (KAFKA-4545) ya da bazı tombstone'ları süresiz tutacak kadar geç (KAFKA-8522) olabiliyordu. 3.1'de yayımlanan KIP-534, horizon'u batch'in kendisine kaydeder: ilk geçişte cleaner batch attribute'larında bir delete-horizon bayrağı set eder ve horizon zaman damgasını batch başlığına yazar; sonraki geçişler mevcut zamanı bu saklanan değerle karşılaştırır. Transaction işaretleri de aynı mekanizmayı kullanır. 3.1'den eski bir cluster'da etkin tombstone ömrü her iki yönde de yaklaşık kabul edilmelidir.
+
+### Silme Gecikmesi: Silinen Bir Değer Gerçekte Ne Kadar Yaşar
+
+Ekipler silme taleplerini karşılamak için sıklıkla tombstone kullanır ve ardından zamanlamanın tanımsız olduğunu keşfeder. Bir tombstone'dan önce yazılmış bir değer, bir replica'da tombstone'un segment'ini kapsayan ilk temizleme geçişine kadar yaşar. Bunun için sırasıyla şunlar gerekir: tombstone'u içeren aktif segment'in kapanması (`segment.bytes`'ta ya da `segment.ms` ile `max.compaction.lag.ms`'ten küçük olanında), partition'ın uygun hâle gelmesi (dirty ratio'ya ulaşılması ya da `max.compaction.lag.ms`'in aşılması) ve o broker'daki bir cleaner thread'inin kuyruğunda ona sıra gelmesi. Sakin bir topic'te varsayılanlarla yalnızca ilk adım 7 gün sürebilir, ikincisi hiç gerçekleşmeyebilir. `max.compaction.lag.ms`'i ayarlamak her iki adımı da her replica'da bu değer artı kuyruk süresiyle sınırlar. Topic dışındaki kopyalara ise dokunmaz: consumer cache'leri, sink'ler, broker disklerinin yedekleri, mirror'lanmış cluster'lar ve bu topic'ten türetilmiş her downstream topic'in kendi ömrü vardır.
+
+:::danger[Tombstone bir silme garantisi değildir]
+Varsayılan ayarlara sahip compacted bir topic'te, bir tombstone'un üzerine yazdığı değer haftalarca diskte kalabilir; dirty ratio'suna hiç ulaşmayan bir topic'te ise süresiz kalabilir. Silmenin yasal bir son tarihi varsa `max.compaction.lag.ms` ve `segment.ms`'i bu tarihin payla altına ayarlayın, `max-compaction-delay-secs` ve temizlenemeyen partition'lar için alarm kurun ve her downstream kopyayı ayrı bir silme problemi olarak ele alın. Değerleri key başına bir anahtarla şifreleyip anahtarı silmek (crypto-shredding), silmeyi cleaner'dan bağımsız kılan tek yaklaşımdır.
+:::
+
+## Compacted Topic'leri İşletmek: Boyutlandırma, Yapılandırma ve Gerçek Sistemler
+
+Compaction ayarları birbirleriyle ve yazma hızıyla etkileşir; bu yüzden en kolay rakamlarla akıl yürütülür. Aşağıdaki senaryo tek bir topic'i boyutlandırır; içindeki her rakam örnek amaçlıdır.
+
+### Örnek Hesap: Bir Müşteri Profili Topic'i
+
+24 milyon key'e, key ve ek yük dahil ortalama 1 KB kayda, 12 partition'a, replikasyon faktörü 3'e ve üç broker'a sahip bir `customer-profiles` topic'i varsayın; her broker 12 partition replica'sı tutar. Güncellemeler saniyede 1,200 adet gelir ve key'lere düzgün dağılır: topic için 1.2 MB/s, partition başına 0.1 MB/s, yani saatte 0.36 GB. Canlı küme partition başına 2 milyon key, yani 2 GB'tır.
+
+Disk ayak izi dirty ratio'dan çıkar. Bir geçişten sonra bir partition'ın kapalı segment'leri kabaca canlı kümesini, yani 2 GB'ı tutar. Yeni yazmalar başta saatte 0.36 GB hızla birikir ve partition, kirli byte'lar temiz byte'lara eşit olduğunda, yaklaşık 4 GB'ta uygun hâle gelir; bu da `2 GB / saatte 0.36 GB`, yani yaklaşık 5.6 saat sürer. Bunun üstüne 1 GiB'a kadar büyüyen aktif segment gelir; 0.1 MB/s'te yaklaşık her 3 saatte bir kapanır. Bir geçiş sırasında da 1 GiB'a kadar bir çıktı grubu girdilerinin yanında bulunur. Dolayısıyla replica başına en kötü durum, 2 GB'lık canlı kümeye karşı yaklaşık 6 GB'tır ve bir broker, barındırdığı canlı verinin tek başına kendisine göre değil, kabaca üç katına göre boyutlandırılmalıdır.
+
+```mermaid
+xychart-beta
+    title "Closed-segment bytes of one partition replica (illustrative)"
+    x-axis "Hours" [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
+    y-axis "GB on disk" 0 --> 5
+    line [2.0, 2.72, 3.44, 2.16, 2.88, 3.6, 2.32, 3.04, 3.76, 2.48, 3.2, 3.92]
+    line [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+```
+*Üst çizgi: 2 saatte bir örneklenen kapalı segment'ler; saatte 0.36 GB büyür ve kabaca her 5.6 saatte bir bir geçişle canlı kümeye geri indirilir. Alt çizgi: canlı küme. Aktif segment ve geçiş sırasındaki geçici kopya bunların üstüne eklenir.*
+
+Testere dişi, sağlıklı her compacted topic'te beklenecek şekildir ve iki parametresi de teşhis değeri taşır. Genliği `min.cleanable.dirty.ratio` belirler: 0.5'te tepe, dibin iki katıdır. Periyodu ise yazma hızının canlı boyuta bölümü belirler; dolayısıyla trafikte değişiklik olmadan periyodu uzayan bir topic'in cleaner'ı geride kalıyordur. Hiç düşmeden tırmanmaya devam eden bir çizgi ise bu partition için durmuş bir cleaner'dır.
+
+Cleaner throughput'u geçişin yapısından çıkar. Map'i kurmak 2 GB'lık kirli başı okur; düzgün dağılmış güncellemelerle bu baş yaklaşık 1.3 milyon farklı key içerir ve varsayılan map'in 5.03 milyon girdisine rahatça sığar; dolayısıyla tek geçiş onu kapsar. Yeniden kopyalama 4 GB'lık kapalı segment'lerin tamamını okur ve yaklaşık 2 GB hayatta kalan kaydı geri yazar. Yani bir geçiş yaklaşık 8 GB taşır. Producer ve consumer trafiğini korumak için seçilmiş bir değer olan 50 MB/s ile kısılmış bir cleaner'la bir geçiş 160 saniye sürer ve broker'ın 12 replica'sı her 5.6 saatte (20,000 saniye) `12 * 160 = 1,920` saniye cleaner zamanına, yani bir thread'in yaklaşık %10'una ihtiyaç duyar. Aynı byte hızında 100 byte'lık kayıtlar taşıyan aynı topic, baş başına on kat daha fazla, yaklaşık 13 milyon farklı key taşırdı; varsayılan buffer'la döngü başına üç geçiş, tek geçişte temizlemek için ise yaklaşık `13,000,000 * 24 / 0.9`, kabaca 350 MB'lık bir buffer gerektirirdi.
+
+Silme gecikmesi segment kapanmasından ve uygunluktan çıkar. Sıfır anında yazılan bir tombstone, segment'inin kapanması için 3 saate kadar, dirty ratio için 5.6 saate kadar daha ve broker'ın cleaner kuyruğunda yarım saate kadar bekler; dolayısıyla bu topic'te eski değerler her replica'dan yaklaşık 9 saat içinde yok olur. Aynı ayarlara sahip ama partition başına dakikada bir güncelleme alan bir `consents` topic'i 1 GiB'lık bir segment'i asla doldurmaz, ancak 7 gün sonra kapanır ve dirty ratio'su için aylarca bekleyebilir; `max.compaction.lag.ms` bir güne ayarlandığında sınır, yaklaşık bir gün artı kuyruk süresi olur.
+
+Kazanç ise bootstrap süresidir. Yeni bir consumer group partition başına 3 ile 5 GB arasında okur; partition başına örnek amaçlı 25 MB/s'lik bir consumer'la güncel state'in tamamına yaklaşık 2 ila 3.5 dakikada sahip olur. 30 gün tutan delete retention ile aynı topic `1.2 MB/s * 30 gün`, yaklaşık 3.1 TB, partition başına 259 GB tutar ve aynı hızla bir yeniden kurulum yaklaşık 2.9 saat sürer; üstelik son 30 günde değişmemiş her müşteriyi yine de kaçırır.
+
+### Davranışı Belirleyen Parametreler
+
+| Parametre | Kapsam | Varsayılan | Etkisi | Ayar önerisi |
+|---|---|---|---|---|
+| `cleanup.policy` | Topic | `delete` | `compact`, `delete` ya da `compact,delete` (compaction artı zamana veya boyuta göre silme) | `compact,delete`'i yalnızca eski key'lerin yaşa göre düşürülebildiği durumlarda, örneğin pencereli state'te kullanın |
+| `min.cleanable.dirty.ratio` | Topic | 0.5 | Bir log'u uygun kılan kirli pay | Daha fazla I/O pahasına daha küçük disk ayak izi için düşürün |
+| `min.compaction.lag.ms` | Topic | 0 | Bundan genç kayıtlar asla temizlenmez | Consumer'ların her güncellemeyi görmesi gerekiyorsa tolere edilen en büyük consumer gecikmesine ayarlayın |
+| `max.compaction.lag.ms` | Topic | Sınırsız | Bu yaştan sonra kapanmayı ve uygunluğu zorlar | Silmenin ya da diskin bir son tarihi varsa ayarlayın; en çok sakin topic'lerin ihtiyacı vardır |
+| `delete.retention.ms` | Topic | 1 gün | İlk temizlemeden sonra asgari tombstone ömrü | Tolere edeceğiniz en uzun consumer kesintisinden uzun tutun |
+| `segment.ms`, `segment.bytes` | Topic | 7 gün, 1 GiB | Hiç temizlenmeyen aktif segment'in ne zaman kapanacağı | Daha küçük segment'ler temizlenemeyen pencereyi kısaltır, dosya sayısını artırır |
+| `log.cleaner.threads` | Broker | 1 | Broker başına paralel geçiş sayısı | Döngü başına cleaner zamanı döngü periyoduna yaklaştığında artırın |
+| `log.cleaner.dedupe.buffer.size` | Broker | 128 MiB | Thread'lerin paylaştığı offset map belleği | En büyük kirli başın farklı key sayısı çarpı 24 byte'a göre boyutlandırın |
+| `log.cleaner.io.max.bytes.per.second` | Broker | Sınırsız | Cleaner'ın okuma artı yazma I/O'sunu sınırlar | Paylaşılan disklerde geçişler fetch gecikmesine zarar vermesin diye bir sınır koyun |
+
+Aşağıdaki yapılandırma, profil topic'ini örnek hesabın gerekçelendirdiği seçimlerle oluşturur.
+
+```shell
+# Values are illustrative; broker-level cleaner settings are configured separately.
+kafka-topics.sh --bootstrap-server broker:9092 --create --topic customer-profiles \
+  --partitions 12 --replication-factor 3 \
+  --config cleanup.policy=compact \
+  --config min.insync.replicas=2 \
+  --config min.cleanable.dirty.ratio=0.5 \
+  --config max.compaction.lag.ms=86400000 \
+  --config delete.retention.ms=604800000
+# max.compaction.lag.ms: every value superseded for more than 1 day is eligible.
+# delete.retention.ms: a consumer may be down for up to 7 days without missing deletes.
+```
+
+7 günlük tombstone retention'ı, state'in bir kopyasını tutan herhangi bir consumer'ın en uzun kesintisine göre seçilmiştir; silme hızıyla orantılı disk maliyeti getirir ve profil verisi için bu küçüktür. Partition sayısı ise bir kez seçilir: topic'in ömrü boyunca her key'in hangi partition'a ait olduğunu belirler.
+
+### Kafka'nın Kendisinin Compaction'a Dayandığı Yerler
+
+Birkaç dahili ve ekosistem topic'i compacted'dır ve durmuş bir cleaner altındaki davranışları, compaction problemine benzemeyen pek çok olayı açıklar. Consumer group offset'leri group, topic ve partition ile key'lenmiş olarak `__consumer_offsets`'te yaşar; offset'lerin süresinin dolması tombstone yazılarak uygulanır. Bir broker bir group'un koordinatörü olduğunda o group'un topic'teki partition'ını yükler; temizlenmemiş bir partition bu yüklemeyi, dolayısıyla her koordinatör failover'ını orantılı olarak yavaşlatır. Transaction koordinatörünün state'i compacted `__transaction_state`'te yaşar. Kafka Connect, yapılandırma, offset ve durum topic'lerinin compacted olmasını şart koşar; Schema Registry de şemaları compacted bir `_schemas` topic'inde saklar. Her durumda topic, küçük ve key'li bir state'in kayıt sistemidir (system of record) ve consumer'ı, başlangıçta bu state'i yeniden kurması gereken bir süreçtir.
+
+Kafka Streams, her kalıcı state store'u compacted bir changelog topic'iyle destekler. Bir task yeni bir instance'a taşındığında store, changelog'u okunarak geri yüklenir; dolayısıyla geri yükleme süresi, changelog'un sıkıştırılmış boyutu bölü geri yükleme hızıdır, yani yukarıdaki bootstrap tahminiyle aynı aritmetiktir. Pencereli store'lar `compact,delete` kullanır ve retention, pencere retention'ı artı `windowstore.changelog.additional.retention.ms` (varsayılan bir gün) olarak belirlenir, çünkü eski pencerelerin üzerine hiçbir zaman daha yeni bir key yazılmaz ve aksi hâlde sonsuza dek kalırlar. Streams task'larının ve store'larının topic'lere nasıl eşlendiği [Kafka Streams ve ksqlDB](/distributed-systems/tr/case-studies/apache-kafka/kafka-streams-ksqldb/) sayfasında ele alınır. Değişiklik verisi yakalama pipeline'ları birincil key başına güncel satır görüntüsünü yayımlar ve tablo topic'leri genellikle compacted'dır; böylece yeni bir consumer satır başına tek bir görüntü alır; bkz. [Değişiklik Verisi Yakalama](/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) ve [Debezium](/distributed-systems/tr/data-processing/hybrid-architectures/debezium/).
+
+Kafka'nın her dahili log'u compaction kullanmaz. KRaft metadata log'u `__cluster_metadata`, boyutunu key tabanlı temizlemeyle değil, metadata state'inin periyodik snapshot'larıyla (KIP-630) sınırlar, çünkü kayıtları birbirinden bağımsız key bazlı üzerine yazmalar değildir. Tiered storage da compacted topic'leri desteklemez: Kafka dokümantasyonu sınırlamaları arasında "no support for compacted topics" ifadesini sayar; dolayısıyla compacted bir topic'in canlı kümesinin tamamı broker disklerine sığmalıdır. Daha sonraki bir öneri olan KIP-1272 bu kısıtlamayı kaldırmayı amaçlar; geçerli olup olmadığı kullanılan sürüme bağlıdır.
+
+### Pulsar'da Compaction
+
+Apache Pulsar aynı semantiği, [Pulsar ve Kafka](/distributed-systems/tr/communication/async-messaging/pulsar-vs-kafka/) sayfasında anlatılan farklı bir depolama modeliyle uygular. Compaction topic üzerinde iki geçişte çalışır: ilki key başına en son message ID'yi kaydeder, ikincisi bu mesajları yeni bir BookKeeper ledger'ına kopyalar. Yeni ledger kapatıldığında topic'in metadata'sı onu, kapsadığı son message ID olan compaction horizon ile birlikte kaydeder. Orijinal backlog yeniden yazılmaz. Read-compacted seçeneğini açan okuyucular ve consumer'lar, horizon'un altında sıkıştırılmış ledger'ı, üstünde ise normal topic'i okur; açmayan okuyucular retention'ın izin verdiği ölçüde backlog'un tamamını okur. Boş payload bir tombstone gibi davranır. Compaction admin arayüzü üzerinden elle ya da bir topic'in backlog'u broker'ın yapılandırılmış compaction eşiğini aştığında otomatik olarak tetiklenir. Model, retention geçmişi kaldırana kadar geçmiş ile sıkıştırılmış görünüm bir arada var olduğu için ek depolama harcar ve karşılığında iki görünümü tek bir topic'ten sunabilme yeteneği kazanır.
+
+### Retention Tasarımlarının Karşılaştırması
+
+| Tasarım | Ne tutulur | Bootstrap maliyeti | Silmeler | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Kafka `delete` retention | Retention sınırından genç her kayıt | Retention penceresiyle orantılı | Yalnızca yaşa göre; pencereden eski key'ler kaybolur | Geçmişin önemli olduğu ve state'in başka yerde yeniden kurulduğu olay akışları |
+| Kafka `compact` | Key başına son kayıt artı temizlenmemiş baş | Canlı key sayısıyla orantılı | Tombstone'lar, `delete.retention.ms` sonrası kaldırılır | Sınırlı key uzayına sahip, yeniden kurucular tarafından tüketilen key'li güncel state |
+| Kafka `compact,delete` | Key başına son kayıt, yalnızca zaman sınırı içinde | Yakın zamandaki canlı key'lerle orantılı | Tombstone'lar ve yaş | Oturum ya da pencere store'ları gibi pencereli veya süresi dolan state |
+| Pulsar topic compaction | Sıkıştırılmış ledger artı retention altındaki orijinal backlog | Read-compacted okuyucular için canlı key sayısıyla orantılı | Boş payload'lı tombstone'lar | Hem tam geçmiş hem son değer okuyucularına hizmet eden tek topic |
+| Delete retention artı harici snapshot | Yakın zamanlı log ve bir veritabanında ya da object store'da periyodik snapshot | Snapshot yükleme artı yakın log'un replay'i | Snapshot store'unda ele alınır | Büyük değerler, nokta sorguları ya da yasal silme son tarihleri |
+
+Son satır, en sık gözden kaçan alternatiftir. Compaction snapshot'ı log'a bağlar; bu kullanışlıdır, ama broker'ın canlı kümenin tamamını sonsuza dek taşımasına yol açar ve key ile erişim sunmaz. Değerler büyükse, consumer'ların key ile rastgele erişime ihtiyacı varsa ya da silmenin kesin bir son tarihi varsa, bunun için tasarlanmış bir store'da tutulan bir snapshot artı sıradan retention'lı bir log çoğu zaman daha iyi bir ayrımdır; event-sourced aggregate'ler için aynı fikir [Snapshot'lar](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/snapshots/) sayfasının konusudur.
+
+## Hata Türleri ve Operasyon
+
+Compaction arızalarının ortak ve hoş olmayan bir özelliği vardır: topic çalışmaya devam eder. Producer'lar yazar, consumer'lar okur ve kanıt yavaş yavaş birikir: disk kullanımında, var olmaması gereken key'lerde ya da geçen çeyrekte olduğundan on kat uzun süren bir yeniden kurulumda.
+
+### Kaçırılan Tombstone'lar ve Dirilen Key'ler
+
+Tetikleyici: topic'in state'inin bir kopyasını tutan bir consumer, örneğin bir cache, bir arama index'i ya da bir checkpoint'ten geri yüklenen bir Streams store'u, `delete.retention.ms`'ten uzun süre durur ya da geride kalır; bu süre içinde bir key silinir ve tombstone'u kaldırılır. Belirtiler: consumer yetiştikten sonra silinmiş varlıklar store'unda hâlâ bulunur ve topic'teki hiçbir şey bunları açıklamaz; store'un offset 0'dan tam yeniden kurulumu onları yok eder. Tespit: zaman cinsinden ifade edilmiş consumer gecikmesinin topic'in `delete.retention.ms`'iyle sürekli karşılaştırılması; kritik store'lar için store'daki key kümesini topic'i baştan okuyarak elde edilen kümeyle karşılaştıran periyodik bir mutabakat (reconciliation).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producer
+    participant T as Compacted topic
+    participant CL as Cleaner
+    participant C as Cache builder
+    C->>T: Read up to offset 500, K7=active applied
+    Note over C: Consumer stops for 3 days
+    P->>T: Offset 620, K7=null tombstone
+    CL->>T: Pass 1 removes old K7 values, horizon = now + 1 day
+    CL->>T: Pass 2 after horizon removes tombstone at 620
+    rect rgba(220, 80, 80, 0.15)
+    C->>T: Resume from committed offset 501
+    T-->>C: Offsets 501 onward, no record for K7
+    Note over C: K7 stays active in cache forever
+    end
+```
+*Tombstone retention'ından uzun bir consumer kesintisi. Cleaner her adımda doğru davranır; cache yanlıştır, çünkü kaldığı yer artık okuyamadığı bir silmeden öncesine aittir.*
+
+Belirleyici adım 5 değil 4'tür. İkinci geçişe kadar consumer devam edip tombstone'u görebilirdi; ondan sonra topic, K7'nin hiç var olduğuna dair hiçbir iz içermez ve offset 501'den devam eden bir consumer'ın K7 girdisinin bayat olduğunu öğrenmesinin hiçbir yolu yoktur. Bu, [Leaderless Replikasyon](/distributed-systems/tr/data-management/replication/leaderless-replication/) sayfasında anlatılan, leaderless bir store'da temizlenmiş tombstone hatasının replica'lardan consumer'lara taşınmış hâlidir. Önlem: `delete.retention.ms`'i herhangi bir consumer'ın durabileceği süreden uzun tutun; bir consumer'ın gecikmesi bu süreyi aştığında devam etmeyin, store'u temizleyip offset 0'dan okuyarak yeniden kurun. Zaten etkilenmiş bir store için kurtarma da tam olarak bu yeniden kurulumdur ya da tam bir okumada bulunmayan key'leri silen bir mutabakattır.
+
+### Cleaner Durur
+
+Tetikleyici: bir log temizlenirken bozuk bir batch, cleaner'ın ayrıştıramadığı bir kayıt, bir broker hatası ya da bir segment için fazla küçük kalan bir offset map nedeniyle oluşan bir exception. Kafka 2.1'den önce böyle bir exception cleaner thread'ini öldürür ve broker'daki her log için compaction'ı durdururdu; KIP-346'dan bu yana cleaner partition'ı temizlenemez (uncleanable) olarak işaretler, bir uyarı log'lar ve diğer log'larla devam eder; IO hataları ise log dizinini yine çevrim dışı bırakır. Belirtiler: bir broker'da disk kullanımı doğrusal olarak büyürken aynı partition'lar diğer broker'larda düz kalır; `__consumer_offsets` partition'ları büyür, dolayısıyla bir failover sonrasında group koordinatörünün yüklemesi yavaşlar; Streams geri yüklemeleri uzar. Tespit: `kafka.log:type=LogCleanerManager` altında log dizini başına `uncleanable-partitions-count` ve `uncleanable-bytes`, `kafka.log:type=LogCleaner` altında `DeadThreadCount`, yükselen bir `time-since-last-run-ms` ve cleaner'ın log dosyasında "Marking its partition ... as uncleanable" satırı. Önlem: sıfırdan farklı her uncleanable sayısı ya da ölü thread için alarm kurun; nedeni düzeltin, ardından cleaner'ın yeniden denemesi için broker'ı yeniden başlatın. Bozulmuş bir replica için kurtarma, sağlıklı replica'nın doğru temizlendiğini doğruladıktan sonra bozuk replica'yı kaldırıp sağlıklı olandan yeniden replike olmasına izin vermektir.
+
+### Hiç Sıkıştırılmayan Bir Topic
+
+Tetikleyici: aktif segment'i `segment.ms` boyunca açık kalan, az trafikli bir compacted topic ya da yazmaların çoğu eski key'leri güncellemek yerine yeni key'lere gittiği için dirty ratio'su `min.cleanable.dirty.ratio`'nun altında kalan bir topic; ayrıca döngü başına toplam işi kapasitesini aşan bir cleaner. Belirtiler: topic canlı kümesinden iki katın çok üzerinde büyüktür, tombstone'lar ve üzerine yazılmış değerler haftalarca kalır, testere dişi deseni yoktur ya da periyodu uzar. Tespit: `kafka.log:type=LogCleanerManager` altında yüksek kalan `max-dirty-percent`, `kafka.log:type=LogCleaner` altında yapılandırılmış gecikmeye yaklaşan `max-compaction-delay-secs`, döngü periyoduna yaklaşan `max-clean-time-secs` ve map dolduğu için geçişlerin bölündüğünü gösteren, 100'de duran `max-buffer-utilization-percent`. Önlem: sakin topic'lerde `max.compaction.lag.ms`'i ayarlayın, cleaner thread'i ya da dedupe buffer ekleyin, disklerde pay varsa I/O sınırını yükseltin. Olay ID'si gibi kayıt başına benzersiz bir şeyle key'lenmiş bir topic hiçbir zaman anlamlı ölçüde sıkıştırılmaz; ayara değil delete retention'a ihtiyacı vardır.
+
+:::caution[Compaction anlamı değil byte'ları karşılaştırır]
+Cleaner, serileştirilmiş key'leri byte byte aynı olan kayıtları birleştirir. Key serializer'ını değiştirmek, bir JSON key'e alan eklemek, JSON alanlarının sırasını değiştirmek ya da bir Avro veya Protobuf key'inin şemasını evrimleştirmek aynı mantıksal key için yeni byte'lar üretir ve eski kayıtların üzerine bir daha hiç yazılmaz. Confluent serializer'larında key byte'ları şema ID'sini de içerir; dolayısıyla yeni bir key şeması kaydetmek de aynı etkiyi yaratır. Compacted bir topic'in key formatını değiştirilemez kabul edin; onu değiştirmek yeni bir topic demektir.
+:::
+
+### İki Partition'da Var Olan Key'ler
+
+Tetikleyici: compacted bir topic'e partition eklemek ya da partitioner'ını değiştiren bir producer. Kafka partition eklendiğinde mevcut kayıtları taşımaz; dolayısıyla artık yeni bir partition'a hash'lenen bir key orada yeni kayıtlar alırken eski son değeri eski partition'da kalır, üzerine hiç yazılmaz ve hiç silinmez. Belirtiler: offset 0'dan yeniden kurulum yapan bir consumer aynı key için iki değer görür ve store'una hangisinin gireceği, partition'ları okuma sırasındaki rastlantısal iç içe geçmeye bağlıdır; dolayısıyla iki yeniden kurulum birbiriyle çelişebilir. Silmeler daha kötüdür: yeni partition'daki bir tombstone eski partition'da hiçbir şeyi silmez. Tespit: her key'in en son görüldüğü partition'ı izleyen ve birden fazla partition'da görülen key'leri raporlayan bir yeniden kurulum işi. Önlem: compacted bir topic'in partition sayısını asla yerinde değiştirmeyin; istenen sayıda partition'a sahip yeni bir topic oluşturup güncel state'i tam bir okumayla ona yeniden üreterek ve consumer'ları taşıyarak geçiş yapın. Partition hareketinin mekaniği [Kafka Mimarisi](/distributed-systems/tr/communication/async-messaging/kafka-architecture/) sayfasında ele alınır.
+
+### Geçmiş Olarak Kullanılan Compacted Topic
+
+Tetikleyici: key başına son değerden başka bir şey hesaplayan yeni bir consumer, bir yeniden işleme işi ya da bir analitik backfill, compacted bir topic'i offset 0'dan okur. Belirtiler: sayımlar, toplamlar ve geçişe dayalı çıktılar canlı işinkinden düşüktür ve fark eski veri için büyür. Tespit: iş, ihtiyaç duyduğu retention politikasını beyan eder ve başlangıçta topic'in `cleanup.policy`'sini kontrol eder; canlı işle mutabakat farkı gösterir. Önlem: olay geçmişini yeniden işleme ufkuna göre boyutlandırılmış delete retention'lı ayrı bir topic'te ya da bir tabloda tutun ve compacted state topic'ini ondan yayımlayın. Topic'in ömrü boyunca format değiştiren kayıtlar ikinci bir tehlike ekler: compacted bir topic, nadiren güncellenen her key'in hayatta kalan en eski kaydını tutar; dolayısıyla kayıtları şimdiye kadar kullanılmış her şema sürümüne yayılır. [Şema Evrimi ve Schema Registry](/distributed-systems/tr/communication/async-messaging/schema-evolution-registry/) sayfasının bu tür topic'ler için geçişli (transitive) uyumluluk şart koşmasının nedeni budur.
+
+### Hata İmzalarının Özeti
+
+| Hata | Belirti | Tespit | Önlem |
+|---|---|---|---|
+| Kaçırılan tombstone | Silinen key'ler bir consumer'ın store'unda kalır | Zaman cinsinden consumer gecikmesi ile `delete.retention.ms` karşılaştırması; key mutabakatı | Uzun tombstone retention'ı; gecikme onu aşınca yeniden kurulum |
+| Cleaner durdu | Tek broker'da doğrusal disk büyümesi, yavaş koordinatör yüklemeleri | `uncleanable-partitions-count`, `DeadThreadCount`, `time-since-last-run-ms` | Nedeni düzelt, broker'ı yeniden başlat, bozuk replica'yı yeniden replike et |
+| Hiç sıkıştırılmıyor | Topic canlı kümeden çok büyük, eski değerler kalıyor | `max-dirty-percent`, `max-compaction-delay-secs`, `max-buffer-utilization-percent` | `max.compaction.lag.ms`, daha fazla thread veya buffer, daha yüksek I/O sınırı |
+| Key byte'ları değişti | Mantıksal key başına iki kayıt hayatta kalır | Yeniden kurulum kaynaktakinden fazla key sayar | Değiştirilemez key formatı; yeni format için yeni topic |
+| Partition sayısı değişti | Key başına iki değer, deterministik olmayan yeniden kurulumlar | Birden fazla partition'da görülen key'ler | Yeni bir topic'e geçiş; asla yerinde yeniden partition'lama |
+| Geçmiş olarak kullanıldı | Toplamlar canlı sonuçlardan düşük | İş başlangıcında politika kontrolü; mutabakat | Delete retention'lı ayrı bir geçmiş topic'i |
+
+## Compacted Topic'in Doğru Store Olduğu Durumlar
+
+Compacted bir topic, dört koşul birlikte sağlandığında doğru seçimdir. Veri key'li state'tir: her kayıt, kendisinden önceki kaydı key'i için tamamen değiştirir; anlamı öncüllerine bağlı bir delta ya da olay değildir. Key uzayı sınırlıdır ya da silmelerle küçülür; böylece canlı küme, kirli baş için pay bırakarak broker disklerine sığar, çünkü tiered storage onu tutamaz. Consumer'lar yeniden kuruculardır: başlangıçta güncel state'in tamamına ihtiyaç duyan ve ardından değişiklikleri izleyen süreçler; cache'ler, materialized view'lar, yapılandırma dağıtımı, Streams state'i ve değişiklik verisi yakalamayla beslenen bir veritabanı tablosunun kopyaları gibi. Ve varsa silme gereksinimleri, `max.compaction.lag.ms`'i sınırlayarak ve downstream kopyaları ayrıca ele alarak karşılanabilir.
+
+Birkaç kesin durumda ise yanlış seçimdir. Kayıtlar geçmişi önemli olan olaylarsa, örneğin bir denetim log'u, event-sourced bir aggregate ya da yeniden işlemenin girdisi, compaction tam da ihtiyaç duyulan şeyi yok eder; bunları delete retention ile tutun ve faydalıysa [Event Sourcing](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-sourcing/) sayfasındaki desenleri izleyerek onlardan compacted bir state topic'i türetin. Her key yalnızca bir kez yazılıyorsa compaction yalnızca cleaner I/O'su ekler. Değerler büyükse ya da consumer'ların tekil key'lere bakması gerekiyorsa broker kötü bir key-value store'dur, çünkü yalnızca taranabilir; bir veritabanı ya da object store snapshot'ı daha iyi hizmet eder. Silmenin tüm kopyalarda kesin bir son tarihe kadar tamamlanması gerekiyorsa compaction çözümün bir parçası olabilir ama tamamı olamaz. Ve topoloji ileride daha fazla partition'a ihtiyaç duyabilecekse partition sayısı oluşturma anında cömertçe seçilmelidir, çünkü sonradan değiştirmek topic'i taşımak demektir.
+
+:::tip[Topic'i değil canlı kümeyi ölçün]
+Compacted bir topic için faydalı kapasite rakamı, son değerlerinin boyutudur ve hiçbir broker metriği bunu doğrudan raporlamaz. Topic'i offset 0'dan okuyup farklı key sayısını ve toplam değer byte'larını kaydeden periyodik bir işle izleyin ve bunu broker'ın raporladığı partition boyutlarıyla karşılaştırın. İkisi arasındaki oran, cleaner'ın yetişip yetişmediğini herhangi bir tekil cleaner metriğinden çok daha güvenilir biçimde gösterir; farklı key sayısı da key formatı değişikliklerini ve yeniden partition'lama hatalarını bir yeniden kurulumdan önce yakalar.
+:::
+
+## İleri Okuma
+
+- Apache Kafka, *Design: Log Compaction*, Apache Kafka dokümantasyonu (log compaction garantileri, cleaner yapılandırması ve compaction lag bölümü).
+- Jay Kreps, *The Log: What every software engineer should know about real-time data's unifying abstraction*, LinkedIn Engineering Blog, 2013.
+- Apache Kafka, *KIP-354: Add a Maximum Log Compaction Lag* ve *KIP-534: Retain tombstones and transaction markers for approximately delete.retention.ms milliseconds*, Apache Kafka Improvement Proposals.
+- Apache Kafka, *KIP-346: Improve LogCleaner behavior on error*, Apache Kafka Improvement Proposals.
+- Apache Pulsar, *Topic Compaction* (kavramlar ve cookbook), Apache Pulsar dokümantasyonu.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017, 11. bölüm (log compaction ve değişiklik verisi yakalama).

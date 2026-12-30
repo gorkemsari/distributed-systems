@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 109 / 346 done.
+Progress: 110 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -119,7 +119,7 @@ Progress: 109 / 346 done.
 | 107 | done | topic | deep | `data-processing/hybrid-architectures/commit-log-abstraction` | The Commit Log Abstraction: The Core Idea Behind Kafka/Pulsar | 2026-12-27, 5350 words |
 | 108 | done | topic | deep | `data-processing/hybrid-architectures/lambda-architecture` | Lambda Architecture: The Complexity of Batch + Speed Layers | 2026-12-28, 6114 words |
 | 109 | done | topic | deep | `data-processing/hybrid-architectures/kappa-architecture` | Kappa Architecture: Everything Is a Stream | 2026-12-29, 6320 words |
-| 110 | todo | topic | - | `data-processing/hybrid-architectures/log-compaction` | Log Compaction: Kafka Compacted Topics and Tombstones |  |
+| 110 | done | topic | deep | `data-processing/hybrid-architectures/log-compaction` | Log Compaction: Kafka Compacted Topics and Tombstones | 2026-12-30, 6480 words |
 | 111 | todo | topic | - | `data-processing/hybrid-architectures/change-data-capture` | Change Data Capture (CDC): Real-Time Synchronization |  |
 | 112 | todo | topic | - | `data-processing/hybrid-architectures/debezium` | Debezium: Practical Database CDC Implementation |  |
 | 113 | todo | chapter-overview | - | `data-processing/hybrid-architectures` | Hybrid Architectures and the Log Abstraction |  |

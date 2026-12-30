@@ -1,5 +1,296 @@
 ---
-title: "Log-Structured Merge and Compaction"
-sidebar:
-  order: 4
+title: "Log Compaction: Kafka Compacted Topics and Tombstones"
+description: "How Kafka's log cleaner keeps the latest record per key without moving offsets, when tombstones may vanish, and why compacted topics silently stop shrinking."
+lastUpdated: 2026-12-30
 ---
+
+Log compaction is a retention policy that discards a record only when a later record in the same partition carries the same key. Time- and size-based retention delete whole segments from the head of the log, regardless of content; compaction rewrites closed segments so that, eventually, at least the most recent record for every key survives, while every surviving record keeps its original offset and its original position relative to the others. A record whose key is present and whose value is null, called a tombstone, marks the key as deleted; after a configurable delay the cleaner removes the tombstone too, and the key disappears from the log entirely. In Kafka the policy is set per topic with `cleanup.policy=compact`, and it is executed by a pool of background threads on each broker, the log cleaner.
+
+The problem it solves is that a log used to carry state rather than events grows without bound while the state it describes does not. A topic carrying the current profile of 24 million customers receives an update every time a profile changes; after a year it may hold billions of records, but a consumer that wants to rebuild a cache of current profiles needs only 24 million of them. With delete retention, the operator has to choose between keeping all history, which makes every rebuild read the whole year, and deleting old segments, which loses the profile of every customer who has not changed recently. Compaction removes that choice: the log's size is bounded by the number of live keys times the record size, plus a configurable amount of uncompacted history, and a new consumer that reads from offset 0 to the end holds the complete current state. This is what makes a Kafka topic usable as the backing store for consumer group offsets, Kafka Streams state stores, Kafka Connect configuration, and the table topics produced by change data capture.
+
+The core trade-off is that compaction buys a bounded, replayable snapshot at the price of history and of timing guarantees. A compacted topic no longer answers "what happened"; it answers "what is the latest value", and only for consumers whose processing is a per-key overwrite. The cleaner runs when it decides a log is dirty enough, so the moment at which a superseded value physically disappears is not bounded unless the operator bounds it, which matters for both disk planning and legal erasure. And deletes are only safe for consumers that read the tombstone before it is removed, so a consumer that stops for longer than the tombstone retention period comes back with keys that no longer exist anywhere else.
+
+```mermaid
+flowchart LR
+    subgraph BEFORE["Before cleaning: offsets 0 to 6, all in closed segments"]
+        direction LR
+        b0["0 K1=a"] --> b1["1 K2=b"] --> b2["2 K1=c"] --> b3["3 K3=d"] --> b4["4 K2=null"] --> b5["5 K1=e"] --> b6["6 K4=f"]
+    end
+    subgraph AFTER["After one pass: offsets kept, gaps allowed"]
+        direction LR
+        a3["3 K3=d"] --> a4["4 K2=null"] --> a5["5 K1=e"] --> a6["6 K4=f"]
+    end
+    BEFORE -->|"log cleaner"| AFTER
+```
+*One partition before and after a cleaning pass. Offset 4 is a tombstone for K2; it survives this pass and is removed by a later one after the delete horizon.*
+
+Three properties of the picture carry the rest of the page. The surviving records are exactly those that were not superseded later in the partition, and they appear in the same relative order with the same offsets, so a consumer that had committed offset 2 can resume and the broker serves the next surviving offset, 3. The tombstone at offset 4 is still present even though K2 has no other record left: it must stay long enough for every consumer that holds K2 in its state to read it. And the result is not "one record per key" as a general rule; it is the outcome of one pass over closed segments. Records appended after the pass started, and everything in the active segment, are not touched, so at any moment a compacted partition contains a cleaned tail with at most one record per key followed by a dirty head with any number.
+
+## The Compaction Contract: What a Compacted Partition Promises
+
+A compacted topic is still a commit log in the sense of [The Commit Log Abstraction](/distributed-systems/en/data-processing/hybrid-architectures/commit-log-abstraction/): records are ordered by offset, committed records are immutable, and an offset names one record for the lifetime of the log. Compaction weakens exactly one property of that contract, the completeness of the retained prefix, and replaces it with a key-level guarantee. Kafka's documentation states the contract as four promises.
+
+### Four Guarantees, and the Head and Tail of the Log
+
+First, a consumer that stays caught up to within the head of the log sees every record that is written, with sequential offsets. The head is the uncleaned part of the log, from the cleaner's last checkpoint to the end; `min.compaction.lag.ms` sets a minimum age below which no record is eligible for cleaning, so a consumer whose lag stays below that age is guaranteed to see every intermediate update, not only the last. Second, ordering is never changed; compaction only removes records. Third, the offset of a record never changes. Fourth, a consumer that reads from the start of the log sees at least the final state of every key, in the order it was written, and sees every delete marker, provided it reaches the head within `delete.retention.ms` (24 hours by default).
+
+The boundary between the cleaned tail and the dirty head is the cleaner checkpoint, the offset up to which the last pass deduplicated the log, kept per partition in a `cleaner-offset-checkpoint` file in each log directory. Everything below it holds at most one record per key, apart from tombstones and transaction control records that are still inside their retention window. Everything above it is the log as producers wrote it. The active segment, the one currently receiving appends, is never cleaned, whatever its age; it becomes eligible only after it rolls, which happens when it reaches `segment.bytes`, or when its age reaches the smaller of `segment.ms` and `max.compaction.lag.ms`.
+
+### What Compaction Does Not Promise
+
+Compaction does not promise one record per key at any instant. A key updated many times since the last pass has many records in the head, and a consumer reading the head sees all of them. Code that assumes uniqueness, for example by counting records to count keys, is wrong on every compacted topic.
+
+It does not promise a time by which a superseded value disappears. With default settings, a partition is cleaned only when its dirty share reaches `min.cleanable.dirty.ratio` (0.5 by default), and a topic that receives few writes may never reach it, or may keep its active segment open for the full `segment.ms` (7 days by default). `max.compaction.lag.ms` adds an upper bound on eligibility, not on completion: the documentation describes it as a target rather than a hard guarantee, because a cleaner that is busy or broken does not meet it.
+
+It does not promise dense offsets. Consumers see gaps where records were removed, and a fetch at a removed offset returns the next surviving record. It does not promise anything across partitions or across topics: each partition is cleaned independently, so the latest value of a key is defined only within the partition the key hashes to, which is why the partition count of a compacted topic must not change (see the failure modes below). It does not promise that a key's history is retained in any form. And it does not promise that the intermediate states a consumer passes through while reading a compacted log ever existed. Suppose customer C1 is created at offset 0, order O1 referencing C1 is written at offset 1, and C1 is updated at offset 9. After compaction offset 0 is gone, so a consumer that has read up to offset 5 holds an order whose customer does not exist yet, a state that no reader of the original log ever saw. Only the state at the head is meaningful; consumers that act on intermediate states during a bootstrap, such as enforcing foreign-key relationships between keys, must wait until they have caught up.
+
+:::note[Two mechanisms, one word]
+LSM-tree compaction merges sorted runs of key-ordered files to bound read amplification and reclaim space, and it is covered in [SSTables, Memtable, and Compaction Strategies](/distributed-systems/en/data-management/storage-engines/sstables-memtable-compaction/). Kafka's log compaction keeps the latest record per key in a log ordered by offset; there are no sorted levels, no key ranges, and no point lookups by key. The broker cannot answer "what is the value of K1" without a full scan; that requires a store built by a consumer. Revision-history compaction in etcd, covered in [etcd in Kubernetes](/distributed-systems/en/kubernetes/fundamentals/etcd-cluster-state/), discards old revisions below a cutoff and is closer to time-based retention than to Kafka's key-based policy.
+:::
+
+### Why the Latest-Value Fold Survives Compaction
+
+A consumer of a log is a deterministic fold: state after `n` records is `apply(state after n-1, record n)`. Compaction is safe exactly for folds where `apply` is a per-key overwrite: the new state for key `k` depends only on the latest record for `k`, a tombstone sets `k` to absent, and other keys are untouched. Formally, two records `r1` then `r2` with the same key satisfy `apply(apply(s, r1), r2) = apply(s, r2)`. Under that condition, removing `r1` does not change the fold's result, because `r2` overwrites whatever `r1` produced and no other key observed `r1`.
+
+The argument extends to consumers that resume from the middle of the log. Take a consumer that has applied the uncompacted log up to offset `p` and then reads the compacted log from `p` to the head. For each key `k`, let `last(k)` be the offset of its latest record. If `last(k)` is below `p`, the consumer already applied it and no later record of `k` exists to read. If `last(k)` is at or above `p` and is a value, the cleaner never removes the latest record of a key, so the consumer reads it and ends with the correct value; earlier records for `k` above `p` that survived because they were still in the head are applied first and overwritten. The only case that fails is a latest record that is a tombstone, at or above `p`, which the cleaner has already removed. The consumer then keeps the value it applied before `p`, a key that the source has deleted. That single hole is what `delete.retention.ms` bounds: a tombstone remains in the log for at least that long after it was first cleaned, so a consumer that travels from `p` to the head in less time sees it.
+
+The condition also names the consumers for which compaction is wrong. A fold that counts updates, sums deltas, keeps an audit trail, or reacts to each transition (send an email when status changes to shipped) depends on records that compaction removes. On a compacted topic such a consumer is correct only while it stays within `min.compaction.lag.ms` of the head, and a rebuild from offset 0 produces a different, smaller answer. This is why the reprocessing analysis in [Kappa Architecture](/distributed-systems/en/data-processing/hybrid-architectures/kappa-architecture/) treats a compacted topic as unusable history for views that depend on every change.
+
+## Inside the Log Cleaner: Anatomy of One Pass
+
+The cleaner is a set of `log.cleaner.threads` threads per broker (1 by default) that repeatedly choose a log, deduplicate its dirty section, and rewrite its closed segments. A pass reads and writes only local segment files; it does not involve the controller, the partition leader, or any network traffic.
+
+```mermaid
+flowchart TD
+    S["Pick eligible log with highest dirty ratio"] --> M["Scan dirty head from checkpoint, build offset map: hash of key to latest offset"]
+    M --> F{"Map full before end of head?"}
+    F -->|"yes"| E["End this pass at last fully mapped offset"]
+    F -->|"no"| G["Group closed segments into batches up to segment.bytes"]
+    E --> G
+    G --> C["Recopy each group: keep a record unless the map holds a later offset for its key"]
+    C --> T["Apply delete horizon to tombstones and transaction markers"]
+    T --> W["Write .cleaned file, rename to .swap, replace old segments"]
+    W --> K["Advance cleaner checkpoint, release log"]
+    K --> S
+```
+*One cleaning pass over one partition replica. The map is built from the dirty head only, but the recopy covers every closed segment, the clean tail included.*
+
+The diagram contains the two facts that drive the cleaner's cost. The map is built from the dirty head, but the recopy reads the whole log below the end of the pass, because a record anywhere in the tail may have been superseded by a record in the head. A pass therefore costs I/O proportional to the total size of closed segments, not to the amount of new data, which is why the cleaner waits until a meaningful fraction of the log is dirty. And the replacement of segments happens only after the new ones are complete on disk, so a crash at any step leaves either the old segments or the new ones, never a mixture.
+
+### Choosing the Dirtiest Log
+
+For every compacted partition, the cleaner manager computes the dirty ratio: bytes in closed segments above the cleaner checkpoint, divided by all bytes in closed segments. A partition is eligible when its ratio is at least `min.cleanable.dirty.ratio`, or when its oldest dirty record is older than `max.compaction.lag.ms`; records younger than `min.compaction.lag.ms` are excluded from the dirty section. Among eligible partitions, a thread takes the one with the highest ratio, on the reasoning that a pass recopies the whole log and the dirtiest log reclaims the most bytes per byte recopied. If nothing is eligible, the thread sleeps for `log.cleaner.backoff.ms` (15 seconds by default).
+
+The ratio is the main lever between disk and I/O. At the default 0.5, the closed segments of a partition grow to about twice their cleaned size before a pass runs. A lower ratio cleans more often and keeps the log smaller, at the cost of rereading the same clean tail more often; a higher one saves cleaner I/O and costs disk.
+
+### The Offset Map
+
+The deduplication structure is a fixed-size open-addressing hash table, the offset map. Each entry is the 16-byte MD5 hash of the record's key bytes plus an 8-byte offset, 24 bytes in total. Its memory comes from `log.cleaner.dedupe.buffer.size` (128 MiB by default), shared evenly among cleaner threads, and filled only to `log.cleaner.io.buffer.load.factor` (0.9 by default). With the defaults and one thread, the map holds `134,217,728 * 0.9 / 24`, about 5.03 million distinct keys per pass. If the dirty head contains more distinct keys than that, the pass stops mapping at the last offset that fit, cleans up to that point, and leaves the rest for the next pass. Depending on the broker version, a single segment with more distinct keys than the map can hold has been reported to fail the pass for that log instead of splitting it, with an error naming `log.cleaner.dedupe.buffer.size`; sizing the buffer above the largest per-segment key count avoids the question.
+
+The map stores hashes, not keys, so two different keys with the same hash would make the cleaner discard one of them. With a 128-bit hash and `n` keys per pass, the collision probability is about `n^2 / 2^129`; for 5 million keys that is roughly `3.7 * 10^-26`, far below the rate of undetected disk corruption. Hashing the raw key bytes has a more practical consequence: compaction compares serialized keys, not logical keys, so any change in how a key is serialized creates a new key as far as the cleaner is concerned.
+
+### Recopying, Grouping, and Swapping Segments
+
+The recopy walks the closed segments from the oldest. For each record batch it keeps a record if the map has no entry for its key, or if the entry's offset is not greater than the record's own offset; otherwise the record has been superseded and is dropped. Surviving records keep their offsets, so the rewritten batch has gaps but the same base offset semantics, and the offset and time indexes are rebuilt for the new file. Several small segments are grouped into one output segment as long as the group stays within `segment.bytes` and the index limits, so a heavily compacted old tail does not degrade into thousands of tiny files.
+
+The output is written to a file with a `.cleaned` suffix, renamed to `.swap` once complete, and then swapped into the log in place of the input segments, which are scheduled for deletion. On restart, the broker completes any swap it finds and discards any `.cleaned` file, which is what makes a crash mid-pass harmless. During the pass the partition needs disk space for one output group beside its inputs. Reads by consumers continue throughout, because consumers read through the log's segment list and the swap replaces entries in that list atomically. Throughput can be limited with `log.cleaner.io.max.bytes.per.second`, which caps the sum of the cleaner's read and write I/O and is unlimited by default.
+
+### Replicas Compact Independently
+
+Compaction is not replicated. Each broker runs its own cleaner over its own replicas, at its own pace, so at any moment the leader and its followers may hold different subsets of a partition's records. This is safe because compaction never removes the latest record of a key and never moves an offset: every replica's content, read from offset 0, folds to the same per-key state, and the offsets that consumers commit are meaningful on every replica. Replication itself fetches from the follower's log end offset, which lies in the leader's uncleaned head in normal operation; a new or far-behind replica that fetches from the start receives the leader's already-compacted segments, gaps included. A consequence for operations is that disk usage, cleaner lag, and cleaner failures are per broker, not per partition, and must be monitored that way.
+
+### Transactions, Idempotent Producers, and Control Records
+
+Transactional and idempotent producers add records that are not ordinary key-value pairs, and the cleaner handles each kind explicitly. Records belonging to aborted transactions are discarded during cleaning, regardless of whether their keys were superseded, because no read-committed consumer could ever return them. Transaction commit and abort markers are control batches without user keys; the cleaner keeps a marker as long as any record of its transaction remains, then applies the same delete horizon as for tombstones. And because the broker tracks the last sequence number of each producer to reject duplicate retries, the cleaner keeps the header of the last batch written by each producer whose state is still retained, even when every record inside it has been removed. The mechanism behind these producer IDs and markers is covered in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/); for this page it is enough that compaction preserves what that mechanism needs and removes what it has made unreachable.
+
+## Tombstones and the Delete Horizon
+
+A tombstone is the only way to remove a key from a compacted topic. It is an ordinary record with a key and a null value; on a compacted topic it supersedes every earlier record for the key like any other update, and it is itself removed only after the cleaner has passed over it once and a retention period has elapsed. Kafka rejects records without a key on compacted topics, since the cleaner would have no way to decide what supersedes them; a record with an empty but non-null value is not a tombstone and is retained like any value.
+
+```mermaid
+stateDiagram-v2
+    [*] --> InActiveSegment: tombstone appended
+    InActiveSegment --> DirtyClosed: segment rolls
+    DirtyClosed --> CleanedWithHorizon: first pass removes older values, sets horizon now plus delete.retention.ms
+    CleanedWithHorizon --> CleanedWithHorizon: later pass before horizon, tombstone kept
+    CleanedWithHorizon --> Removed: later pass after horizon
+    Removed --> [*]
+```
+*Lifecycle of one tombstone in one replica. Every arrow out of a cleaned state requires a cleaner pass, so the time spent in each state depends on dirty ratio and compaction lag settings.*
+
+The diagram shows why deletion takes two passes and why both depend on the cleaner's schedule rather than on the clock alone. The first pass over the tombstone's segment removes every older record for the key, which is the moment the deleted value physically disappears from that replica, and stamps the tombstone with its delete horizon. The tombstone then remains through any number of later passes until one runs after the horizon. If the partition receives few writes, that later pass may come long after the horizon, so tombstones on quiet topics routinely outlive `delete.retention.ms` by days; this is a cost in disk, not in correctness.
+
+### How the Horizon Is Recorded
+
+Before Kafka 3.1, the cleaner estimated a tombstone's age from the last-modified time of the segment containing it. Because cleaning merges segments and the merged file inherits a timestamp from one of its inputs, the estimate could be too early, removing tombstones before consumers saw them (KAFKA-4545), or too late, keeping some tombstones indefinitely (KAFKA-8522). KIP-534, released in 3.1, records the horizon in the batch itself: on the first pass the cleaner sets a delete-horizon flag in the batch attributes and stores the horizon timestamp in the batch header, and later passes compare the current time with that stored value. Transaction markers use the same mechanism. On a cluster older than 3.1, the effective tombstone lifetime should be treated as approximate in both directions.
+
+### Erasure Latency: How Long a Deleted Value Really Lives
+
+Teams often use tombstones to satisfy deletion requests and then discover that the timing is undefined. A value written before a tombstone survives on a replica until the first cleaning pass that covers the tombstone's segment. That requires, in sequence, that the active segment containing the tombstone rolls (at `segment.bytes`, or the smaller of `segment.ms` and `max.compaction.lag.ms`), that the partition becomes eligible (dirty ratio reached, or `max.compaction.lag.ms` exceeded), and that a cleaner thread on that broker reaches it in its queue. With defaults on a quiet topic, the first step alone can take 7 days and the second may never happen. Setting `max.compaction.lag.ms` makes both steps bounded by that value plus queueing time, on every replica. It does not touch copies outside the topic: consumer caches, sinks, backups of broker disks, mirrored clusters, and any downstream topic derived from this one have their own lifetimes.
+
+:::danger[A tombstone is not an erasure guarantee]
+On a compacted topic with default settings, a value superseded by a tombstone can stay on disk for weeks and, on a topic that never reaches its dirty ratio, indefinitely. If deletion has a legal deadline, set `max.compaction.lag.ms` and `segment.ms` below it with margin, alert on `max-compaction-delay-secs` and on uncleanable partitions, and treat every downstream copy as a separate erasure problem. Encrypting values with a per-key key and deleting the key (crypto-shredding) is the only approach that makes deletion independent of the cleaner.
+:::
+
+## Running Compacted Topics: Sizing, Configuration, and Real Systems
+
+Compaction settings interact with each other and with the write rate, so they are easiest to reason about with numbers. The scenario below sizes one topic; every number in it is illustrative.
+
+### Worked Example: A Customer Profile Topic
+
+Assume a `customer-profiles` topic with 24 million keys, an average record of 1 KB including key and overhead, 12 partitions, replication factor 3, and three brokers, so each broker holds 12 partition replicas. Updates arrive at 1,200 per second, uniformly spread over keys: 1.2 MB/s for the topic, 0.1 MB/s, or 0.36 GB per hour, per partition. The live set is 2 million keys per partition, 2 GB.
+
+Disk footprint follows from the dirty ratio. After a pass, the closed segments of a partition hold roughly its live set, 2 GB. New writes accumulate in the head at 0.36 GB per hour, and the partition becomes eligible when dirty bytes equal clean bytes, at about 4 GB, which takes `2 GB / 0.36 GB per hour`, about 5.6 hours. On top of that sits the active segment, up to 1 GiB, which at 0.1 MB/s rolls about every 3 hours, and during a pass one output group of up to 1 GiB exists beside its inputs. The worst case per replica is therefore about 6 GB against a 2 GB live set, and a broker should be provisioned for roughly three times the live data it hosts, not for the live data alone.
+
+```mermaid
+xychart-beta
+    title "Closed-segment bytes of one partition replica (illustrative)"
+    x-axis "Hours" [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]
+    y-axis "GB on disk" 0 --> 5
+    line [2.0, 2.72, 3.44, 2.16, 2.88, 3.6, 2.32, 3.04, 3.76, 2.48, 3.2, 3.92]
+    line [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+```
+*Upper line: closed segments sampled every 2 hours, growing at 0.36 GB per hour and cut back to the live set by a pass roughly every 5.6 hours. Lower line: the live set. The active segment and the temporary copy during a pass come on top.*
+
+The sawtooth is the shape to expect on any healthy compacted topic, and its two parameters are diagnostic. The amplitude is set by `min.cleanable.dirty.ratio`: at 0.5 the peak is twice the trough. The period is set by the write rate divided by the live size, so a topic whose period lengthens without a change in traffic has a cleaner that is falling behind. A line that keeps climbing without ever dropping is a cleaner that has stopped for this partition.
+
+Cleaner throughput follows from the pass structure. Building the map reads the 2 GB dirty head; with uniformly spread updates that head contains about 1.3 million distinct keys, comfortably inside the default map's 5.03 million entries, so one pass covers it. The recopy reads all 4 GB of closed segments and writes back about 2 GB of survivors. A pass therefore moves about 8 GB. With the cleaner throttled to 50 MB/s, a value chosen to protect producer and consumer traffic, one pass takes 160 seconds, and the broker's 12 replicas need `12 * 160 = 1,920` seconds of cleaner time every 5.6 hours (20,000 seconds), about 10% of one thread. The same topic with 100-byte records and the same byte rate would carry ten times as many distinct keys per head, about 13 million, and would need three passes per cycle with the default buffer, or a buffer of about `13,000,000 * 24 / 0.9`, roughly 350 MB, to clean in one.
+
+Erasure latency follows from segment roll and eligibility. A tombstone written at time zero waits up to 3 hours for its segment to roll and up to another 5.6 hours for the dirty ratio, plus up to half an hour in the broker's cleaner queue, so old values are gone from each replica within about 9 hours in this topic. A `consents` topic with the same settings but one update per minute per partition would never fill a 1 GiB segment, would roll only after 7 days, and might wait months for its dirty ratio; with `max.compaction.lag.ms` set to one day, the bound becomes about one day plus queueing.
+
+Bootstrap time is the benefit. A new consumer group reads between 3 and 5 GB per partition; at an illustrative 25 MB/s per partition consumer it holds the full current state in about 2 to 3.5 minutes. Under delete retention keeping 30 days, the same topic holds `1.2 MB/s * 30 days`, about 3.1 TB or 259 GB per partition, and a rebuild at the same rate takes about 2.9 hours, while still missing every customer who did not change in the last 30 days.
+
+### Parameters That Decide Behavior
+
+| Parameter | Scope | Default | Effect | Tuning guidance |
+|---|---|---|---|---|
+| `cleanup.policy` | Topic | `delete` | `compact`, `delete`, or `compact,delete` (compaction plus time or size deletion) | Use `compact,delete` only when old keys may be dropped by age, as in windowed state |
+| `min.cleanable.dirty.ratio` | Topic | 0.5 | Dirty share that makes a log eligible | Lower for smaller disk footprint at more I/O |
+| `min.compaction.lag.ms` | Topic | 0 | Records younger than this are never cleaned | Set to the maximum tolerated consumer lag if consumers must see every update |
+| `max.compaction.lag.ms` | Topic | Unbounded | Forces roll and eligibility after this age | Set when deletion or disk has a deadline; quiet topics need it most |
+| `delete.retention.ms` | Topic | 1 day | Minimum tombstone lifetime after its first cleaning | Longer than the longest consumer outage you will tolerate |
+| `segment.ms`, `segment.bytes` | Topic | 7 days, 1 GiB | When the never-cleaned active segment rolls | Smaller segments shorten the uncleanable window and add files |
+| `log.cleaner.threads` | Broker | 1 | Parallel passes per broker | Raise when cleaner time per cycle approaches the cycle period |
+| `log.cleaner.dedupe.buffer.size` | Broker | 128 MiB | Offset map memory, shared by threads | Size to the largest dirty head's distinct key count times 24 bytes |
+| `log.cleaner.io.max.bytes.per.second` | Broker | Unlimited | Caps cleaner read plus write I/O | Set a cap on shared disks so passes do not hurt fetch latency |
+
+The configuration below creates the profile topic with the choices the worked example motivates.
+
+```shell
+# Values are illustrative; broker-level cleaner settings are configured separately.
+kafka-topics.sh --bootstrap-server broker:9092 --create --topic customer-profiles \
+  --partitions 12 --replication-factor 3 \
+  --config cleanup.policy=compact \
+  --config min.insync.replicas=2 \
+  --config min.cleanable.dirty.ratio=0.5 \
+  --config max.compaction.lag.ms=86400000 \
+  --config delete.retention.ms=604800000
+# max.compaction.lag.ms: every value superseded for more than 1 day is eligible.
+# delete.retention.ms: a consumer may be down for up to 7 days without missing deletes.
+```
+
+The tombstone retention of 7 days is chosen against the longest outage of any consumer that keeps a copy of the state; it costs disk proportional to the delete rate, which for profile data is small. The partition count is chosen once: it defines which partition owns each key for the life of the topic.
+
+### Where Kafka Itself Depends on Compaction
+
+Several internal and ecosystem topics are compacted, and their behavior under a stalled cleaner explains many incidents that do not look like compaction problems. Consumer group offsets live in `__consumer_offsets`, keyed by group, topic, and partition; offset expiry is implemented by writing tombstones. When a broker becomes coordinator for a group, it loads that group's partition of the topic, and a partition that has not been cleaned makes the load, and therefore every coordinator failover, proportionally slower. Transaction coordinator state lives in the compacted `__transaction_state`. Kafka Connect requires its configuration, offset, and status topics to be compacted, and Schema Registry stores schemas in a compacted `_schemas` topic. In each case the topic is the system of record for a small, keyed state, and its consumer is a process that must rebuild that state on startup.
+
+Kafka Streams backs each persistent state store with a compacted changelog topic. When a task moves to a new instance, the store is restored by reading its changelog, so restoration time is the compacted size of the changelog divided by the restore rate, the same arithmetic as the bootstrap estimate above. Windowed stores use `compact,delete`, with retention set from the window retention plus `windowstore.changelog.additional.retention.ms` (one day by default), because old windows are never superseded by a newer key and would otherwise remain forever. How Streams tasks and stores map onto topics is covered in [Kafka Streams vs. ksqlDB](/distributed-systems/en/case-studies/apache-kafka/kafka-streams-ksqldb/). Change data capture pipelines publish the current row image per primary key, and their table topics are commonly compacted so that a new consumer gets one image per row; see [Change Data Capture](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/) and [Debezium](/distributed-systems/en/data-processing/hybrid-architectures/debezium/).
+
+Not every Kafka-internal log uses compaction. The KRaft metadata log, `__cluster_metadata`, bounds its size with periodic snapshots of the metadata state (KIP-630) rather than key-based cleaning, because its records are not independent per-key overwrites. And tiered storage does not support compacted topics: the Kafka documentation lists "no support for compacted topics" among its limitations, so a compacted topic's full live set must fit on broker disks. A later proposal, KIP-1272, aims to lift that restriction; whether it applies depends on the version in use.
+
+### Compaction in Pulsar
+
+Apache Pulsar implements the same semantics with a different storage model, described in [Pulsar vs. Kafka](/distributed-systems/en/communication/async-messaging/pulsar-vs-kafka/). Compaction runs in two passes over the topic, the first recording the latest message ID per key and the second copying those messages into a new BookKeeper ledger. When the new ledger is closed, the topic's metadata records it together with the compaction horizon, the last message ID it covers. The original backlog is not rewritten. Readers and consumers that enable read-compacted read the compacted ledger below the horizon and the regular topic above it; readers that do not enable it read the full backlog as retention allows. An empty payload acts as a tombstone. Compaction is triggered manually through the admin interface or automatically when a topic's backlog exceeds the broker's configured compaction threshold. The model trades extra storage, since the history and the compacted view coexist until retention removes the history, for the ability to serve both views from one topic.
+
+### Comparison of Retention Designs
+
+| Design | What is kept | Bootstrap cost | Deletes | When to prefer |
+|---|---|---|---|---|
+| Kafka `delete` retention | Every record younger than the retention bound | Proportional to retention window | Only by age; keys older than the window are lost | Event streams where history matters and state is rebuilt elsewhere |
+| Kafka `compact` | Latest record per key plus uncleaned head | Proportional to live keys | Tombstones, removed after `delete.retention.ms` | Keyed current state with a bounded key space, consumed by rebuilders |
+| Kafka `compact,delete` | Latest record per key, and only within the time bound | Proportional to recent live keys | Tombstones and age | Windowed or expiring state, such as session or window stores |
+| Pulsar topic compaction | Compacted ledger plus original backlog under retention | Proportional to live keys for read-compacted readers | Empty-payload tombstones | One topic serving both full history and latest-value readers |
+| Delete retention plus external snapshot | Recent log and a periodic snapshot in a database or object store | Snapshot load plus replay of recent log | Handled in the snapshot store | Large values, point lookups, or legal deletion deadlines |
+
+The last row is the alternative most often overlooked. Compaction couples the snapshot to the log, which is convenient but makes the broker carry the full live set forever and gives no key lookup. When values are large, when consumers need random access by key, or when erasure needs a hard deadline, a snapshot held in a store designed for it, plus a log with ordinary retention, is often the better split; the same idea for event-sourced aggregates is the subject of [Snapshots](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/snapshots/).
+
+## Failure Modes and Operations
+
+Compaction failures share an unpleasant property: the topic keeps working. Producers write, consumers read, and the evidence accumulates slowly in disk usage, in keys that should not exist, or in a rebuild that takes ten times longer than it did last quarter.
+
+### Missed Tombstones and Resurrected Keys
+
+Trigger: a consumer that keeps a copy of the topic's state, such as a cache, a search index, or a Streams store restored from a checkpoint, stops or falls behind for longer than `delete.retention.ms`, and during that time a key is deleted and its tombstone is removed. Symptoms: after the consumer catches up, deleted entities are still present in its store, and nothing in the topic explains them; a full rebuild of the store from offset 0 makes them disappear. Detection: consumer lag expressed as time, compared continuously with the topic's `delete.retention.ms`; for critical stores, a periodic reconciliation that compares the set of keys in the store with the set obtained by reading the topic from the beginning.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Producer
+    participant T as Compacted topic
+    participant CL as Cleaner
+    participant C as Cache builder
+    C->>T: Read up to offset 500, K7=active applied
+    Note over C: Consumer stops for 3 days
+    P->>T: Offset 620, K7=null tombstone
+    CL->>T: Pass 1 removes old K7 values, horizon = now + 1 day
+    CL->>T: Pass 2 after horizon removes tombstone at 620
+    rect rgba(220, 80, 80, 0.15)
+    C->>T: Resume from committed offset 501
+    T-->>C: Offsets 501 onward, no record for K7
+    Note over C: K7 stays active in cache forever
+    end
+```
+*A consumer outage longer than the tombstone retention. The cleaner behaves correctly at every step; the cache is wrong because its resume position predates a delete it can no longer read.*
+
+The decisive step is 4, not 5. Until the second pass, the consumer could still have resumed and seen the tombstone; after it, the topic contains no trace that K7 ever existed, and a consumer resuming from offset 501 has no way to learn that its K7 entry is stale. This is the same failure as a purged tombstone in a leaderless store, described in [Leaderless Replication](/distributed-systems/en/data-management/replication/leaderless-replication/), translated from replicas to consumers. Mitigation: set `delete.retention.ms` longer than any consumer may be stopped; when a consumer's lag exceeds it, do not resume, rebuild instead, by clearing the store and reading from offset 0. Recovery for an already affected store is exactly that rebuild, or a reconciliation that deletes keys absent from a full read.
+
+### The Cleaner Stops
+
+Trigger: an exception while cleaning one log, caused by a corrupted batch, a record the cleaner cannot parse, a broker bug, or an offset map too small for a segment. Before Kafka 2.1 such an exception killed the cleaner thread and stopped compaction for every log on the broker; since KIP-346 the cleaner marks the partition as uncleanable, logs a warning, and continues with other logs, while IO errors still take the log directory offline. Symptoms: disk usage on one broker grows linearly while the same partitions on other brokers stay flat; `__consumer_offsets` partitions grow, so group coordinator loading after a failover gets slower; Streams restorations take longer. Detection: `uncleanable-partitions-count` and `uncleanable-bytes` per log directory under `kafka.log:type=LogCleanerManager`, `DeadThreadCount` under `kafka.log:type=LogCleaner`, a rising `time-since-last-run-ms`, and the cleaner's log file containing "Marking its partition ... as uncleanable". Mitigation: alert on any nonzero uncleanable count or dead thread; fix the cause, then restart the broker so the cleaner retries. Recovery for a corrupted replica is to remove it and let it re-replicate from a healthy replica, after confirming the healthy one cleans correctly.
+
+### A Topic That Never Compacts
+
+Trigger: a low-traffic compacted topic whose active segment stays open for `segment.ms`, or a topic whose dirty ratio stays below `min.cleanable.dirty.ratio` because most writes go to new keys rather than updating old ones; also a cleaner whose total work per cycle exceeds its capacity. Symptoms: the topic is larger than its live set by much more than a factor of two, tombstones and superseded values persist for weeks, and the sawtooth pattern is missing or its period grows. Detection: `max-dirty-percent` staying high under `kafka.log:type=LogCleanerManager`, `max-compaction-delay-secs` under `kafka.log:type=LogCleaner` approaching the configured lag, `max-clean-time-secs` approaching the cycle period, and `max-buffer-utilization-percent` at 100, which means passes are being split because the map is full. Mitigation: set `max.compaction.lag.ms` on quiet topics, add cleaner threads or dedupe buffer, raise the I/O cap if disks have headroom. A topic keyed by something unique per record, such as an event ID, will never compact meaningfully; it needs delete retention, not tuning.
+
+:::caution[Compaction compares bytes, not meaning]
+The cleaner collapses records whose serialized keys are identical bytes. Changing the key serializer, adding a field to a JSON key, reordering JSON fields, or evolving the schema of an Avro or Protobuf key produces new bytes for the same logical key, and the old records are then never superseded. With the Confluent serializers the key bytes also embed the schema ID, so registering a new key schema has the same effect. Treat the key format of a compacted topic as immutable; changing it means a new topic.
+:::
+
+### Keys That Exist in Two Partitions
+
+Trigger: adding partitions to a compacted topic, or a producer that switches partitioner. Kafka does not move existing records when partitions are added, so a key that now hashes to a new partition gets new records there while its old latest value stays in the old partition, never superseded and never removed. Symptoms: a consumer rebuilding from offset 0 sees two values for the same key, and which one ends up in its store depends on the interleaving of partitions it happens to read, so two rebuilds can disagree. Deletes are worse: a tombstone in the new partition removes nothing in the old one. Detection: a rebuild job that tracks the partition each key was last seen in and reports keys seen in more than one. Mitigation: never change the partition count of a compacted topic in place; migrate by creating a new topic with the desired count, re-producing the current state into it from a full read, and moving consumers. The partition-movement mechanics are covered in [Kafka Architecture](/distributed-systems/en/communication/async-messaging/kafka-architecture/).
+
+### Compacted Topic Used as History
+
+Trigger: a new consumer, a reprocessing job, or an analytics backfill that computes something other than latest-value-per-key reads a compacted topic from offset 0. Symptoms: counts, sums, and transition-based outputs are lower than the live job's, with the discrepancy growing for older data. Detection: the job declares the retention policy it requires and checks the topic's `cleanup.policy` at start; reconciliation against the live job shows the gap. Mitigation: keep event history in a separate topic with delete retention sized to the reprocessing horizon, or in a table, and publish the compacted state topic from it. Records that change format over the topic's life add a second hazard: a compacted topic keeps the oldest surviving record of every rarely updated key, so its records span every schema version ever used, which is why [Schema Evolution and Schema Registry](/distributed-systems/en/communication/async-messaging/schema-evolution-registry/) requires transitive compatibility for such topics.
+
+### Summary of Failure Signatures
+
+| Failure | Symptom | Detection | Mitigation |
+|---|---|---|---|
+| Missed tombstone | Deleted keys persist in a consumer's store | Consumer lag in time vs. `delete.retention.ms`; key reconciliation | Long tombstone retention; rebuild when lag exceeds it |
+| Cleaner stopped | Linear disk growth on one broker, slow coordinator loads | `uncleanable-partitions-count`, `DeadThreadCount`, `time-since-last-run-ms` | Fix cause, restart broker, re-replicate corrupted replica |
+| Never compacts | Topic far larger than live set, old values persist | `max-dirty-percent`, `max-compaction-delay-secs`, `max-buffer-utilization-percent` | `max.compaction.lag.ms`, more threads or buffer, higher I/O cap |
+| Key bytes changed | Two records per logical key survive | Rebuild counts more keys than the source has | Immutable key format; new topic for a new format |
+| Partition count changed | Two values per key, nondeterministic rebuilds | Keys seen in more than one partition | Migrate to a new topic; never repartition in place |
+| Used as history | Aggregates lower than live results | Policy check at job start; reconciliation | Separate history topic with delete retention |
+
+## When a Compacted Topic Is the Right Store
+
+A compacted topic is the right choice when four conditions hold together. The data is keyed state, where each record fully replaces the previous record for its key, rather than a delta or an event whose meaning depends on its predecessors. The key space is bounded, or shrinks through deletes, so the live set fits on broker disks with room for the dirty head; tiered storage cannot hold it. The consumers are rebuilders: processes that need the full current state at startup and then follow changes, such as caches, materialized views, configuration distribution, Streams state, and replicas of a database table fed by change data capture. And the deletion requirements, if any, can be met by bounding `max.compaction.lag.ms` and handling downstream copies separately.
+
+It is the wrong choice in several precise cases. When the records are events whose history matters, such as an audit log, an event-sourced aggregate, or the input to reprocessing, compaction destroys exactly what is needed; keep them with delete retention and derive a compacted state topic if one is useful, following the patterns in [Event Sourcing](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-sourcing/). When each key is written once, compaction only adds cleaner I/O. When values are large or consumers need to look up single keys, the broker is a poor key-value store because it can only be scanned; a database or object store snapshot serves better. When deletion must complete by a hard deadline across all copies, compaction can be one part of the solution but cannot be all of it. And when the topology may need more partitions later, the partition count has to be chosen generously at creation, because changing it later means migrating the topic.
+
+:::tip[Measure the live set, not the topic]
+The useful capacity number for a compacted topic is the size of its latest values, which no broker metric reports directly. Track it by running a periodic job that reads the topic from offset 0 and records distinct keys and total value bytes, and compare it with the partition sizes reported by the broker. The ratio between the two tells you whether the cleaner keeps up far more reliably than any single cleaner metric, and the distinct key count catches key-format changes and repartitioning mistakes before a rebuild does.
+:::
+
+## Further Reading
+
+- Apache Kafka, *Design: Log Compaction*, Apache Kafka documentation (section on log compaction guarantees, cleaner configuration, and compaction lag).
+- Jay Kreps, *The Log: What every software engineer should know about real-time data's unifying abstraction*, LinkedIn Engineering Blog, 2013.
+- Apache Kafka, *KIP-354: Add a Maximum Log Compaction Lag*, and *KIP-534: Retain tombstones and transaction markers for approximately delete.retention.ms milliseconds*, Apache Kafka Improvement Proposals.
+- Apache Kafka, *KIP-346: Improve LogCleaner behavior on error*, Apache Kafka Improvement Proposals.
+- Apache Pulsar, *Topic Compaction* (concepts and cookbook), Apache Pulsar documentation.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017, chapter 11 (log compaction and change data capture).
