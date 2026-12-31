@@ -1,5 +1,349 @@
 ---
 title: "Change Data Capture (CDC): Real-Time Synchronization"
-sidebar:
-  order: 5
+description: How log-based CDC turns a database's commit log into an ordered change stream, joins it to a snapshot without locks, and fails on retention and failover.
+lastUpdated: 2026-12-31
 ---
+
+Change data capture (CDC) is the practice of observing every committed change to a database and emitting it, in commit order, as a stream of records that other systems consume: caches, search indexes, warehouses, other services. The source keeps working as an ordinary transactional database; the stream is a by-product of its commits. The production form reads the database's own replication log (PostgreSQL's write-ahead log, MySQL's binary log, MongoDB's oplog), so the stream contains exactly what the database committed, in the order it committed it, including deletes and including changes made by scripts, migrations, and programs that nobody remembered to instrument.
+
+The problem it solves is keeping derived copies of data in step with a system of record without dual writes. An application that commits to its database and then updates a search index or publishes an event has two writes that can fail independently: a crash, a timeout, or a reordered retry between them leaves the copy permanently different from the source, and the mismatch does not heal when load drops. Polling the database for recently changed rows avoids the second write but misses deletes, misses intermediate states, and, as shown below, can miss committed rows outright. CDC removes both problems by deriving the stream from the one place where the database has already decided what happened and in what order.
+
+The core trade-off is fidelity against coupling. A log-based CDC stream is complete and correctly ordered because it is the database's internal record of its own writes; for the same reason it exposes the database's physical schema as a contract, ties the stream's retention to the source's disk, and makes the capture process a privileged participant in the database's replication machinery whose failures can stop the primary or silently drop changes. Every derived store fed by CDC is eventually consistent with the source: it answers with data that is correct as of some earlier commit.
+
+```mermaid
+flowchart LR
+    APP["Applications, scripts, migrations"] --> DB[("Source database")]
+    DB --> LOG["Replication log: WAL, binlog, oplog"]
+    LOG --> CAP["Capture process"]
+    CAP -->|"confirm position"| LOG
+    CAP --> T1["orders changes topic"]
+    CAP --> T2["customers changes topic"]
+    T1 --> C1["Cache invalidator"]
+    T1 --> C2["Search indexer"]
+    T2 --> C2
+    T1 --> C3["Warehouse loader"]
+    T2 --> C4["Other service read model"]
+```
+*Log-based CDC: one capture process reads the source's replication log, publishes per-table change topics, and confirms its position back to the source so the log is retained until it has been read.*
+
+Three features of this topology recur below. Every writer reaches the stream, because it is cut from the log rather than from application code; that is what makes CDC complete. The position fed back to the source lets the capture process resume after a restart, and also lets a stalled one make the source retain log without bound. And fanning one ordered log out into topics and partitions is where total commit order becomes per-key order and where transaction boundaries are lost unless something carries them explicitly. The log being fanned out is the abstraction described in [The Commit Log Abstraction](/distributed-systems/en/data-processing/hybrid-architectures/commit-log-abstraction/); this page is about how a database's private log becomes such a public one.
+
+## Three Ways to Capture Changes, and Why Only the Log Sees Everything
+
+Capture methods differ in where they observe the change: in the table's current contents, in the writing transaction, or in the database's log. They differ in which changes they can see at all, which matters more than their performance.
+
+### Query-Based Capture and the Commit-Time Hole
+
+Query-based capture adds a modification timestamp or a monotonically increasing version column to each table and periodically runs a query such as "rows whose `updated_at` is greater than the last value I saw". It needs no privileges beyond read access and works on any database, which is why so many batch ETL tools use it. It has three structural blind spots. A deleted row is no longer there to be selected, so deletes are invisible unless the application switches to soft deletes. A row updated three times between polls is seen once, in its final state, so the intermediate states are lost; that is acceptable for a replica of current state and fatal for anything that counts transitions. And the timestamp is assigned when the statement runs, while visibility begins when the transaction commits, so a transaction that runs longer than the gap between its write and the next poll is skipped permanently.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as Transaction T1
+    participant DB as Database
+    participant P as Poller
+    T->>DB: BEGIN, UPDATE row 42 set updated_at = 10:00:00
+    Note over T,DB: T1 keeps working, not yet committed
+    P->>DB: SELECT where updated_at > 09:59:55
+    DB-->>P: nothing new, row 42 not yet visible
+    Note over P: Poller advances its mark to 10:00:05
+    T->>DB: COMMIT at 10:00:07
+    P->>DB: SELECT where updated_at > 10:00:05
+    DB-->>P: nothing, row 42 has updated_at 10:00:00
+    Note over P: Row 42 change is never captured
+```
+*The commit-time hole: a row stamped before the poller's mark but committed after it is invisible to every later poll.*
+
+In step 1 the transaction stamps the row with its statement time, 10:00:00. In steps 3 and 4 the poller runs under snapshot or read-committed visibility and cannot see the uncommitted row, so it correctly returns nothing, and then advances its high-water mark to the time of the poll. In step 6 the transaction commits, and from step 7 onward every poll asks for rows newer than 10:00:05, which row 42 is not. The usual repair is to poll with an overlap ("rows newer than the mark minus five minutes") and deduplicate, which narrows the hole to transactions longer than the overlap but never closes it, and which multiplies the work of every poll. Sequence-number columns fail the same way, because sequences are allocated in statement order and committed in another, and application-set timestamps add clock skew on top.
+
+### Trigger-Based Capture
+
+Trigger-based capture installs row-level triggers that write each change into an audit or change table within the same transaction. It sees deletes and every intermediate state, and because the change row commits or aborts with the data row, it is complete. The costs are on the write path: every insert, update, and delete performs a second write into an indexed table, roughly doubling write amplification for captured tables, and the change table must be read and purged by some consumer, which reintroduces polling one level down. Change rows are ordered by sequence allocation, not commit, so readers still need a visibility rule to avoid skipping late commits. Trigger capture is the fallback where log access is impossible.
+
+### Log-Based Capture
+
+Log-based capture reads the log the database already writes for durability and replication. The [Write-Ahead Log](/distributed-systems/en/data-management/storage-engines/write-ahead-log/) page explains why every change must reach that log before it is acknowledged, and [Leader-Based Replication](/distributed-systems/en/data-management/replication/leader-based-replication/) explains how logical, row-based log records let a follower run a different version or engine. A CDC process is such a follower that happens not to be a database: it registers with the source, receives row-level change records in commit order, converts them into a neutral event format, and publishes them. Because the log is the database's own decision about what committed and in which order, the stream inherits completeness, commit order, and delete visibility at no cost to the write path beyond whatever extra detail the log must carry (for example, full before-images of updated rows).
+
+The price is privilege and coupling: replication rights, log format and retention settings that become part of the pipeline's correctness, and a source that retains log on the capture process's behalf.
+
+| Capture method | Sees deletes | Sees every intermediate state | Can miss committed changes | Extra write-path cost | When to prefer |
+|---|---|---|---|---|---|
+| Query-based polling | No, without soft deletes | No | Yes, long transactions and skewed clocks | Index on the timestamp column | Periodic bulk extracts where minutes of staleness and lost deletes are acceptable |
+| Trigger-based | Yes | Yes | Only if readers ignore late commits | One extra indexed write per change | No log access is available, or per-change audit rows are wanted inside the database anyway |
+| Log-based | Yes | Yes | No, while the position is retained | Larger log records for full row images | Any continuous, complete feed of a database's changes |
+
+## The Change Stream Contract
+
+A change stream is only useful if consumers know precisely what it promises. The promises below hold for log-based capture from a single-leader database; the real-systems section shows where specific databases strengthen or weaken them.
+
+### What a Change Event Carries
+
+Each event describes one row-level change and carries the table and the row's primary key, which becomes the record key in the output topic; an operation type (create, update, delete, plus a distinct "read" type for rows emitted by a snapshot rather than by the log); the row's state after the change; optionally, its state before the change; the source position, which is the log sequence number (LSN) in PostgreSQL, the binary log file and offset or a global transaction identifier (GTID) in MySQL, or a resume token in MongoDB; the commit timestamp recorded by the source; and the transaction identifier. Two timestamps usually appear, the source's commit time and the capture process's processing time, and choosing the wrong one for event-time windowing is a classic bug analyzed in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/).
+
+The before-image is not free, and its presence is a source-side setting rather than a capture-side one. PostgreSQL logs the old values of a row only to the extent of the table's replica identity: by default the old primary key, with `REPLICA IDENTITY FULL` the entire old row, with `USING INDEX` the columns of a chosen unique index, and with `NOTHING` no old values at all, which also prevents updates and deletes from being published by logical replication. MySQL's `binlog_row_image` defaults to `FULL`, logging every column before and after; `MINIMAL` logs only the columns needed to identify the row and the columns that changed. A consumer that must know the old value, for example to remove a row from an index bucket when its indexed column changes, needs the full before-image, and minimal logging cannot supply it retroactively.
+
+### What the Stream Guarantees
+
+Four properties hold while the capture process's position is retained by the source. The stream is complete: every committed change to a captured table appears, because every committed change is in the log. It contains only committed changes, in the common configuration: PostgreSQL's logical decoding assembles each transaction and hands it to the output plugin when it commits, and MySQL writes a transaction's row events to the binary log as part of its commit, so aborted work never appears. It is in commit order: the database serializes commits into its log, and the capture process reads the log sequentially, so for any two changes, the one that committed first is emitted first. And each event carries a position that is strictly increasing along the stream, which is what makes resumption and deduplication possible.
+
+Delivery from the source is at least once. PostgreSQL's documentation states that a logical slot emits each change once in normal operation, but that the slot's position is persisted only at checkpoint, so after a crash recent changes are sent again and clients are responsible for handling duplicates. The capture process adds its own window: it publishes events and then confirms its position, and a crash between the two replays the unconfirmed events. Exactly-once output to a log such as Kafka requires the publish and the stored position to be one atomic step on the output side, covered in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/); without it, consumers must deduplicate.
+
+### What the Stream Does Not Guarantee
+
+Several properties are routinely assumed and do not hold. The stream is not a total order once it is partitioned: changes are routed by primary key, so order holds per key but two changes to different keys in different partitions can be consumed in either order. Transaction atomicity does not survive fan-out: a transaction that updates an order and its line items produces events in two topics, and a consumer of one topic can observe the order's new state before the line items exist in its copy. Some capture tools can emit transaction boundary markers with per-transaction event counts, which lets a consumer buffer until a transaction is complete, at the cost of building that buffering; [Debezium](/distributed-systems/en/data-processing/hybrid-architectures/debezium/) covers one such implementation. There is no order across databases, even across logical databases on one server, because each has its own stream and position. Schema changes are not necessarily events: PostgreSQL's logical decoding does not decode DDL, so a consumer learns that a column appeared only when a row with the new shape arrives. And the events carry no domain meaning: a row update to `orders.status` says that a column changed, not that an order was shipped, and inferring business intent from row diffs is fragile.
+
+Finally, a derived store gives no read-your-writes guarantee: the user's write is visible there only after the capture, publish, and apply delay. Where that matters, the write's log position can travel with the session and the read can wait until the store has applied it, the token technique in [Replication Lag Problems](/distributed-systems/en/data-management/replication/replication-lag/).
+
+### Why Per-Key Application Converges
+
+A simple apply rule makes consumers correct despite duplicates, replays, and restarts. Store, alongside each derived row, the source position of the event that produced it, and apply an incoming event only if its position is greater than the stored one; for deletes, keep a tombstone row with its position for at least as long as an older event for that key could still arrive. Then the derived row for each key always equals the after-image of the highest-position event seen for that key. Duplicates and replayed ranges do nothing, because their positions are not greater, and because each key's events share one partition in commit order, the highest position seen is the latest committed state once the consumer catches up. The rule is idempotent and order-insensitive per key, so it absorbs every delivery anomaly the source and the log introduce. Idempotent consumers in general are covered in [The Inbox Pattern and Idempotent Consumers](/distributed-systems/en/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/); the CDC-specific point is that the source already supplies a monotonic version in the position, so no counter needs to be invented.
+
+The rule has one hole: a change to a primary key. Most capture tools represent it as a delete of the old key and a create of the new key, which are routed to different partitions and may be applied in either order. A consumer that maintains something keyed by a non-primary attribute, such as a uniqueness index on email, can briefly hold both keys or neither. Tables whose primary keys change in place are rare and worth treating as special.
+
+:::caution[Positions are per source, not per cluster]
+The apply-if-newer rule compares positions from one source log. A PostgreSQL LSN is a byte offset into one server's WAL history and a MySQL binary log offset is meaningful only within one file on one server. After a failover, a restore, or a migration to a new cluster, positions can restart or jump, and comparing a new position with one stored from the old source can discard valid changes. Record a source epoch (server identity, timeline, or GTID set) with each stored position, and compare positions only within one epoch.
+:::
+
+## Bootstrapping: Joining a Snapshot to a Live Stream
+
+A new consumer needs the current state of the table, not only future changes, and the log rarely holds the table's full history: PostgreSQL recycles WAL after checkpoints, MySQL purges binary logs after a retention period, and MongoDB's oplog is a capped collection. So every CDC pipeline starts with a snapshot, a full read of the existing rows, and must hand off from the snapshot to the stream without losing or reordering any change. The correctness condition for the handoff is per-key monotonicity: for every key, the consumer must never apply a state older than one it has already applied.
+
+```mermaid
+stateDiagram-v2
+    [*] --> InitialSnapshot: slot or position created
+    InitialSnapshot --> Streaming: snapshot rows emitted, start at snapshot position
+    Streaming --> Streaming: read change, publish, confirm position
+    Streaming --> IncrementalSnapshot: new table added or repair requested
+    IncrementalSnapshot --> Streaming: last chunk emitted
+    Streaming --> Stopped: connector down
+    Stopped --> Streaming: restart, position still retained
+    Stopped --> PositionLost: log purged or slot invalidated
+    Streaming --> PositionLost: failover without the slot
+    PositionLost --> InitialSnapshot: full resnapshot
+```
+*Lifecycle of a capture process. Every path back from a lost position goes through a full snapshot.*
+
+The state machine shows why snapshots are not a one-time setup cost: a lost position always leads back to a full snapshot, and adding a table or repairing a copy needs an incremental one. A snapshot that is slow, locks tables, or cannot be resumed makes every recovery path slow and disruptive.
+
+### The Consistent-Snapshot Handoff
+
+The classic handoff takes a snapshot that is exactly consistent with one log position `P`, emits every row in it, and then streams changes from `P`. PostgreSQL supports this directly: creating a logical replication slot over the replication protocol can export a snapshot whose contents are precisely the commits before the slot's starting point, and a transaction that imports it reads the table as of that point. On MySQL, the capture tool opens a consistent-snapshot transaction and records the binary log position at that moment, which historically required a brief global read lock to stop the position from moving while the two were paired. The correctness argument is direct: the snapshot contains the effect of exactly the commits before `P`, the stream contains exactly the commits from `P` onward, and every key's snapshot value is therefore older than every streamed change to it.
+
+The cost is that the snapshot is one long transaction. On PostgreSQL it holds back the oldest visible transaction horizon for its whole duration, so vacuum cannot remove dead row versions anywhere in the database and tables bloat under update-heavy load; the mechanism is covered in [Weak Isolation and MVCC](/distributed-systems/en/data-management/consistency-models/weak-isolation-mvcc/). On MySQL it keeps InnoDB undo history alive. The source must retain every change written meanwhile, consumers see silence followed by a burst, and a crash restarts the whole snapshot.
+
+### Watermark-Based Chunked Snapshots
+
+LinkedIn's Databus (2012) moved the snapshot off the source into a separate bootstrap service that serves a consistent snapshot plus later changes. Netflix's DBLog, described by Andreakis and Papapanagiotou in 2020, replaced the single long snapshot with small chunks interleaved into the live stream. The tables are read in primary-key order, one bounded chunk at a time, each chunk an ordinary short query with no locks, and each chunk is merged into the stream at a point where it cannot violate per-key monotonicity. The point is marked in the log itself by writes to a one-row watermark table.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Capture process
+    participant DB as Source database
+    participant L as Change log
+    participant O as Output stream
+    C->>C: pause log processing
+    C->>DB: write low watermark UUID to watermark table
+    C->>DB: SELECT next chunk where pk > last_pk LIMIT n
+    DB-->>C: chunk rows held in memory
+    C->>DB: write high watermark UUID to watermark table
+    C->>C: resume log processing
+    L->>C: events before low watermark
+    C->>O: emit them unchanged
+    L->>C: low watermark seen, window opens
+    rect rgba(200, 120, 0, 0.15)
+        L->>C: change to key 17, key 17 is in the chunk
+        C->>C: drop key 17 from the chunk
+        C->>O: emit the change to key 17
+    end
+    L->>C: high watermark seen, window closes
+    C->>O: emit remaining chunk rows as snapshot reads
+    Note over C,O: continue streaming, then take the next chunk
+```
+*DBLog's watermark algorithm for one chunk: the shaded window is where log events and chunk rows can conflict, and conflicting chunk rows are dropped.*
+
+Steps 1 to 6 are brief: two single-row writes and one indexed range query. Events before the low watermark (steps 7 and 8) committed before the chunk query started and are emitted as usual. Inside the window (steps 9 to 12), an event for a key that is also in the chunk discards the chunk's copy of that row. At the high watermark (steps 13 and 14), the surviving chunk rows are emitted.
+
+The correctness argument is a case split on each key in the chunk. If some change to the key committed inside the window, the chunk row is dropped and the change is emitted instead. That change is at least as new as the chunk's copy: either the change committed before the query read the row, in which case the query saw the same value, or it committed after, in which case it is newer. Either way, no older state follows a newer one. If no change to the key committed inside the window, the chunk's value is exactly the key's state throughout the window: it is newer than or equal to everything emitted before the low watermark and older than everything that will arrive after the high watermark, so emitting it at the high watermark keeps the key's sequence monotonic. The argument requires that the chunk query sees all changes committed before it runs, which read-committed isolation provides for a single-statement transaction, that tables have a primary key with an efficient range scan, and that the database emits changes in commit order. Because chunk progress is stored externally, a snapshot can be paused, resumed after a crash from the last completed chunk, or run for one table while streaming continues. Debezium's incremental snapshots adopt the same approach, with a signaling table through which operators request them.
+
+:::note[Snapshot rows are not history]
+A snapshot emits each row once, in its current state, typed as a read rather than a create. A consumer that counts creates, or that treats the stream as a complete history, will undercount every row that existed before capture began and misreport its creation time as the snapshot time. Historical questions ("how many orders were created last March") belong to the source or a warehouse that was loaded with history, not to a CDC stream that started this week.
+:::
+
+### Worked Example: Bootstrapping and Retention for an Orders Database
+
+The following numbers are illustrative. Assume a PostgreSQL primary with an `orders` table of 400 million rows averaging 1 KB, so 400 GB of row data. The primary generates WAL at an average of 20 MB/s, which is 72 GB per hour, and its WAL volume has 200 GB of free space. The capture process can read a snapshot at 50 MB/s without hurting production queries and can decode and publish WAL at 60 MB/s. Captured tables see 5,000 row changes per second.
+
+A consistent single-transaction snapshot reads 400 GB at 50 MB/s, which takes 8,000 seconds, about 2.2 hours. During those 2.2 hours the slot retains everything written: 20 MB/s times 8,000 s is 160 GB of WAL, leaving 40 GB of headroom on the volume, and the database's vacuum horizon is pinned for the same 2.2 hours. If anything delays the snapshot by another 2,000 seconds, about 33 minutes, the volume is full. Once the snapshot finishes, the capture process starts 160 GB behind and drains the backlog at its 60 MB/s decode rate minus the 20 MB/s still being generated, a net 40 MB/s, which takes 4,000 seconds, a little over an hour. The total time from start to a current stream is roughly 3.3 hours.
+
+A chunked snapshot with 10,000-row chunks (about 10 MB) makes 40,000 chunk queries of a fraction of a second each. Reading still takes about 2.2 hours, but the stream stays current, WAL retention stays near steady-state lag instead of reaching 160 GB, the vacuum horizon is pinned for one chunk at most, and a crash costs one chunk.
+
+The steady-state stream size depends on the replica identity. With the default identity, an update event carries the after-image plus a small envelope; assume about 1.3 KB per event, so 5,000 changes per second produce about 6.5 MB/s into the output log. With `REPLICA IDENTITY FULL`, each event carries both images, about 2.5 KB, so the same workload produces about 12.5 MB/s, and the WAL itself grows because the old row is now logged too. Nearly doubling the stream is the price of before-images; pay it on the tables whose consumers need them, not on every table by default.
+
+The dominant risk is a capture outage. With no consumer reading, the slot retains WAL at 72 GB per hour, and the 200 GB of free space lasts about 2.8 hours before the primary can no longer write WAL and stops accepting writes. PostgreSQL's `max_slot_wal_keep_size` bounds how much WAL a slot may retain; set to 150 GB, it would invalidate the slot after about 2.1 hours (150 GB at 20 MB/s is 7,500 seconds) instead of letting the primary's disk fill. That converts a database outage into a pipeline outage and a resnapshot of about 2.2 hours.
+
+```mermaid
+xychart-beta
+    title "WAL retained by a stalled slot at 20 MB/s (illustrative)"
+    x-axis "Hours since capture stopped" [0, 1, 2, 3, 4, 5]
+    y-axis "Retained WAL (GB)" 0 --> 400
+    line [0, 72, 144, 216, 288, 360]
+    line [200, 200, 200, 200, 200, 200]
+    line [150, 150, 150, 150, 150, 150]
+```
+*Retained WAL grows linearly while the capture process is down (rising line). The flat lines are the free space on the WAL volume (200 GB) and a 150 GB slot retention cap. Without the cap, the primary stops when the rising line crosses 200 GB.*
+
+Without a cap, the crossing at 2.8 hours is a primary outage; with one, the crossing at 2.1 hours is a slot invalidation and a resnapshot. Which is worse depends on what the database serves, but the decision belongs in advance, with the cap set below the free space by at least the WAL a busy hour can produce, and with an alert at a fraction of the cap that leaves time to repair the capture process before either line is crossed.
+
+## CDC Against the Alternatives: Coupling, Semantics, and Cost
+
+CDC is one of several ways to make other systems learn about a database's changes. They differ in where the event is defined, what it means, and what breaks when the source schema changes.
+
+| Approach | Completeness and order | Event semantics | Coupling to source schema | Source cost | When to prefer |
+|---|---|---|---|---|---|
+| Dual write from application | Neither: crash between writes loses or invents changes | Whatever the code publishes | None, code chooses the payload | One extra network write per change | Never for data that must match; acceptable only for best-effort notifications |
+| Query-based polling | Misses deletes and late commits | Current row state | High: the table is the contract | Repeated range scans | Bulk extracts tolerant of loss and staleness |
+| Log-based CDC of business tables | Complete, commit order per key | Row diffs | High: columns become the public schema | Log retention, larger log records | Derived data owned by the same team: caches, search, warehouse, replicas |
+| Outbox table captured by CDC | Complete, commit order per key | Domain events designed for consumers | Low: the outbox schema is the contract | One extra insert per business transaction | Integration events between services or teams |
+| Event sourcing | Complete by construction | Domain events are the system of record | Low, but every reader shares the event schema | Event store replaces the table store | Domains whose history is the product, such as ledgers and workflows |
+
+The middle rows are the decision most teams face. CDC of business tables is complete and cheap to adopt, but it turns the table's columns into an interface: renaming a column or splitting a table breaks consumers the owners may not know exist, and the events describe storage rather than intent, so one "order shipped" action that updates four rows in three tables must be reassembled from row diffs across topics. The [Outbox Pattern](/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/) avoids both problems by writing an explicit event row into an outbox table in the same transaction as the business change; CDC then captures only the outbox table. It keeps CDC's completeness and ordering and replaces the row-diff contract with an event contract the owning team designs and versions. Compatibility rules for either contract are covered in [Schema Evolution and Schema Registry](/distributed-systems/en/communication/async-messaging/schema-evolution-registry/).
+
+My position: raw-table CDC is right when producer and consumer belong to one team or the consumer is a mechanical copy (cache, search index, warehouse table, migration target) meant to track the source's schema; between teams, the outbox should be the default, because teams that expose raw tables to other services end up freezing their schema, which defeats the point of a separate service. [Event Sourcing](/distributed-systems/en/microservice-patterns/event-sourcing-cqrs/event-sourcing/) sits further along the same axis: there the event log is the system of record and tables are derived, whereas with CDC the tables are the system of record and the log is derived.
+
+A cross-service query model built from CDC streams, the [Materialized View](/distributed-systems/en/microservice-patterns/data-management-patterns/materialized-view/) pattern, inherits per-key order but not cross-table atomicity. CDC-driven [cache invalidation](/distributed-systems/en/data-management/distributed-caching/cache-invalidation/) is one of its strongest uses because it covers every writer.
+
+## How Real Databases Expose Their Change Streams
+
+The contract above is the common core; each database adds its own retention model, failover behavior, and image semantics, and those differences decide how the pipeline fails.
+
+### PostgreSQL: Logical Decoding and Replication Slots
+
+PostgreSQL produces a change stream when `wal_level` is set to `logical`, which makes WAL records carry enough information to reconstruct row changes. A logical replication slot records how far one consumer has confirmed reading and makes the server retain WAL, and the system catalog rows needed to decode it, until that consumer moves on; slots persist across disconnections and restarts. An output plugin converts decoded changes into a wire format: `pgoutput` is built in and used by native logical replication and most CDC tools, and third-party plugins such as `wal2json` produce JSON. Changes are grouped per transaction and handed to the plugin at commit, so a large transaction is buffered and spilled to disk while it runs, controlled by `logical_decoding_work_mem`; since PostgreSQL 14, plugins can opt into streaming large in-progress transactions, in which case the consumer receives uncommitted changes and must handle a later abort. Publications choose which tables are included.
+
+The slot is primary-local state, which made failover the weakest point of PostgreSQL CDC for years: a promoted physical replica had no copy of the logical slot, so a capture process reconnecting to the new primary had nowhere to resume. PostgreSQL 16 allowed logical decoding from a standby. PostgreSQL 17 added failover slots: a slot created with the `failover` option is synchronized to standbys that set `sync_replication_slots`, which also requires `hot_standby_feedback`, a `primary_slot_name`, and a database name in `primary_conninfo`; setting `synchronized_standby_slots` on the primary makes logical decoding wait until named physical standbys have received the WAL, so that a consumer is never ahead of the standby that will replace the primary. On versions before 17, failover requires an external slot-synchronization tool or a resnapshot.
+
+```sql
+-- On the primary: allow logical decoding (restart required).
+ALTER SYSTEM SET wal_level = 'logical';
+-- Bound WAL a stalled slot may pin; choose against free disk, not by default.
+ALTER SYSTEM SET max_slot_wal_keep_size = '150GB';
+-- Capture full before-images only where consumers need them.
+ALTER TABLE orders REPLICA IDENTITY FULL;
+CREATE PUBLICATION cdc_orders FOR TABLE orders, order_lines;
+-- Lag and retention per slot: alert on retained bytes and wal_status.
+SELECT slot_name, active, wal_status,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS unconfirmed_bytes
+FROM pg_replication_slots WHERE slot_type = 'logical';
+```
+
+The monitoring query distinguishes two lags. `confirmed_flush_lsn` is how far the consumer has confirmed; `restart_lsn` is the oldest WAL the slot still needs, which can trail the confirmed position because decoding must restart at the beginning of the oldest transaction still in progress at that point. Retained bytes measured from `restart_lsn` is what fills the disk; `wal_status` becomes `unreserved` and then `lost` as a slot approaches and passes `max_slot_wal_keep_size`.
+
+### MySQL: The Binary Log
+
+MySQL's binary log in `ROW` format, the default since 5.7.7, is a stream of row events grouped by transaction, written at commit. A capture process connects as if it were a replica, with its own server ID, and requests the log from a position. The position is either a file name and offset, which is meaningful only on the server that wrote the file, or a GTID set, which identifies transactions globally and lets a consumer resume against a different server after failover as long as that server has the same transactions. GTID mode is therefore close to mandatory for CDC against a replicated MySQL deployment.
+
+MySQL's retention model is the opposite of PostgreSQL's. Binary logs are purged by age (`binlog_expire_logs_seconds`, 30 days by default in 8.0) or size, regardless of whether any consumer has read them. A stalled consumer cannot fill the source's disk, but if it is down longer than the retention period, or if an operator purges logs early, its position no longer exists and it must resnapshot.
+
+### MongoDB: Change Streams over the Oplog
+
+MongoDB exposes change streams on replica sets and sharded clusters, built on the oplog. Each event's `_id` is a resume token that can be passed back to resume after that event, and the server emits periodic high-watermark tokens when no events occur, so idle consumers can still advance. The oplog is a capped collection, so a token whose operation has been overwritten can no longer be resumed: the same lost-position outcome as MySQL's purge. Update events carry only the changed fields by default. The `updateLookup` option adds the full document, but it is the current majority-committed version at the time the event is processed, not the version produced by this update, so two quick updates can both arrive carrying the second's document. Since MongoDB 6.0, collections can store pre- and post-images (`changeStreamPreAndPostImages`), which give exact images at the cost of extra storage with its own expiry. On a sharded cluster, `mongos` opens a stream on every shard and merges them.
+
+### SQL Server, DynamoDB, and Cassandra
+
+SQL Server's CDC feature is log-based on the producer side and query-based on the consumer side. A capture job reads the transaction log through the replication log reader and writes changes into per-table change tables; consumers query those tables by LSN range. The job's defaults are documented as a 5-second polling interval and a cleanup retention of 4,320 minutes, three days, after which change rows are deleted. Consumers poll a complete, commit-ordered change table rather than the business table, which avoids the commit-time hole at the price of writing every change twice.
+
+DynamoDB Streams is native CDC for a managed key-value store. AWS documents that each modification appears once in the stream with no duplicates, that the records for each item appear in the same order as the modifications to that item, and that records are retained for 24 hours. Order is per item, not per table, and the stream is sharded; the 24-hour retention is the outage budget for any consumer.
+
+Cassandra shows what CDC looks like without a single leader. With `cdc_enabled` set and a table flagged with `cdc = true`, each node hard-links its commit-log segments into a `cdc_raw` directory and records in an index file how far each segment is durable. Each replica logs the mutations it received, so a consumer reading every node sees each write up to the replication factor times, with no order across replicas beyond the write timestamps; it must deduplicate and resolve order itself. If consumers fall behind and the space reserved by `cdc_total_space` fills, the documentation warns that writes to CDC-enabled tables are rejected. Backpressure from a lagging consumer becomes write unavailability at the source, the same coupling as PostgreSQL's disk fill in a different shape.
+
+## Failure Modes and Operations
+
+CDC failures fall into two groups: the capture process stops and the source suffers, or the pipeline keeps running and derived data silently diverges. The second is worse because nothing alerts on it by default.
+
+### Slot Retention Fills the Primary
+
+Trigger: the capture process stops reading while its slot remains, through a crash loop, a credentials change, a downstream outage that blocks publishing, or a decommissioned pipeline whose slot nobody dropped. A subtler trigger is an idle source: if the captured database receives no writes while other databases on the same PostgreSQL server do, the consumer receives no events, never confirms a newer position, and the slot pins WAL generated by the other databases. Symptoms: the WAL volume grows while table sizes do not; if it fills, the primary stops accepting writes. Detection: retained bytes per slot from the query above, `wal_status`, and the `active` flag; the generic WAL-retention mechanism and an abandoned-slot timeline are on the [Leader-Based Replication](/distributed-systems/en/data-management/replication/leader-based-replication/) page. Mitigation: alert at a fraction of `max_slot_wal_keep_size`, set that cap deliberately, drop slots as part of decommissioning a pipeline, and for idle sources have the capture process periodically write a heartbeat row so its position advances. Recovery: if the primary is down for space, either add disk or drop the slot and accept a resnapshot.
+
+:::tip[An idle source still needs traffic]
+The most confusing slot-retention incidents involve a pipeline that is healthy and current but captures a quiet database on a busy server. The consumer is caught up on every change it can see, yet retained WAL climbs, because confirmation advances only when events arrive. A heartbeat table that the capture process updates every few seconds gives it events to confirm; several CDC tools have a built-in option for exactly this.
+:::
+
+### Lost Position and the Silent Gap
+
+Trigger: the source no longer holds the log from the consumer's position. The loud version is a purge: the MySQL binary log or MongoDB oplog rolled past the position, or a PostgreSQL slot was invalidated by its retention cap, and the capture process fails at startup with an error saying the position is unavailable. The quiet version is a failover without slot synchronization, which on PostgreSQL before version 17 is the default. The new primary has no slot, and a capture process that is configured to create a missing slot does so at the new primary's current position, silently skipping every change committed between its last confirmed position on the old primary and the moment of creation.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Old primary
+    participant B as Standby
+    participant C as Capture process
+    participant K as Output log
+    A->>C: changes up to LSN 500
+    C->>K: publish up to LSN 500
+    C->>A: confirm LSN 500
+    A->>B: WAL streamed to standby up to LSN 540
+    A->>C: changes 501 to 520 decoded, not yet published
+    Note over A: Old primary crashes
+    B->>B: promoted, no logical slot exists here
+    C->>B: reconnect, slot not found
+    C->>B: create new slot at current LSN 545
+    rect rgba(200, 0, 0, 0.12)
+        Note over C,K: Commits 501 to 540 never published, no error raised
+    end
+    B->>C: changes from LSN 545 onward
+    C->>K: publish from 545
+```
+*A failover without slot synchronization: the capture process recreates its slot at the new primary's current position and the derived stores silently miss every change in between.*
+
+In step 5 the capture process holds decoded changes it has not yet published; they die with the old primary's slot. Steps 7 to 9 are the dangerous part: the slot is merely missing, and recreating it is how a new pipeline starts, so nothing distinguishes a failover from a first start. The shaded window holds changes that committed, replicated to the standby, and exist in the new primary's tables, but will never appear in the stream, while the pipeline reports itself healthy.
+
+:::danger[Never auto-create a slot on an existing pipeline]
+A capture process that finds its slot missing on a pipeline that has already published data must stop and alert, not create a new slot. Creating one silently discards every change since the last confirmed position. Configure the tool to fail when the slot is missing, use failover slots on PostgreSQL 17 or later, and after any failover where slot continuity cannot be proven, run an incremental snapshot of every captured table to repair the derived stores.
+:::
+
+Detecting the quiet version requires reconciliation, because the stream holds no evidence of the gap: row counts and checksums over key ranges, compared between source and each derived store on a schedule and after every failover; a slot created after the pipeline's first published event is also a red flag. Recovery is an incremental snapshot of every affected table, applied with apply-if-newer so repaired rows do not overwrite newer changes.
+
+### Duplicates, Replays, and Non-Idempotent Effects
+
+Trigger: a capture restart after a crash, a slot position that was persisted only at the last checkpoint, a publish that succeeded before a lost acknowledgment, or a consumer that restarts from an older offset. Symptoms: derived rows are correct if the consumer applies by position, but side effects triggered per event (an email, a webhook, a counter increment) happen twice. Detection: duplicate source positions within a topic, counted by a consumer that tracks the highest position per key. Mitigation: make every consumer apply-if-newer on the source position, and route side effects through an idempotency key derived from the source position and table. Recovery: none is needed for state; for side effects, compensation.
+
+### Schema Changes Break the Pipeline
+
+Trigger: a column is dropped, renamed, or retyped, or a migration rewrites a table. PostgreSQL's stream carries no DDL, so the first sign may be an undecodable event; MySQL capture tools parse DDL from the binary log and keep a schema history to decode older events. Symptoms: deserialization errors and a stalled consumer, or a consumer that silently drops a renamed field. Detection: schema registry compatibility failures and consumer error rates per topic. Mitigation: treat captured tables as published interfaces, apply expand-and-contract migrations (add the new column, backfill, move readers, then drop the old one), and enforce compatibility in a registry. Recovery: fix the consumer, then reprocess from the earliest failed offset.
+
+### Large Transactions and Bulk Updates
+
+Trigger: a backfill or migration updates tens of millions of rows in one transaction, or a mass delete purges old data. Logical decoding buffers and spills the transaction, then releases tens of millions of events at commit. Symptoms: lag that jumps at the commit, spill files on the source, flooded topics, and overloaded downstream stores. Detection: `spill_bytes` and `spill_txns` in `pg_stat_replication_slots` (PostgreSQL 14 and later), consumer lag per topic, and the size of the largest transaction. Mitigation: run backfills in bounded batches with separate commits, exclude purge jobs from capture where downstream copies do not need them, and protect downstream stores with [Backpressure](/distributed-systems/en/resilience/flow-control/backpressure/). Recovery: let the burst drain while watching downstream saturation; if a mass delete was not meant to propagate, the derived stores need a restore, not a replay.
+
+### Time Travel from a Naive Bootstrap
+
+Trigger: a snapshot taken with an ordinary query while streaming continues, merged without a consistent position or watermarks, so a row read at time `t` and emitted late overwrites a change committed after `t`. Symptoms: occasional derived rows older than the source's. Detection: reconciliation by key. Mitigation: a consistent handoff or watermark chunking. Recovery: re-run the snapshot correctly.
+
+| Failure | Symptom | Detection | Mitigation |
+|---|---|---|---|
+| Slot retention | WAL volume grows, primary stops on full disk | Retained bytes per slot, `wal_status`, `active` | Retention cap, alerts, heartbeat for idle sources, drop unused slots |
+| Purged position | Capture fails at startup, position unavailable | Connector error, consumer offline longer than retention | Retention longer than worst-case outage, faster resnapshot |
+| Failover gap | None visible, derived stores silently missing changes | Reconciliation, slot newer than pipeline | Failover slots, fail on missing slot, incremental resnapshot |
+| Duplicates | Repeated side effects | Repeated positions per key | Apply-if-newer, idempotency keys from positions |
+| Schema change | Deserialization errors or dropped fields | Registry checks, consumer errors | Expand-and-contract migrations, compatibility rules |
+| Bulk transaction | Lag spike at commit, downstream flood | `spill_bytes`, topic lag | Batched backfills, exclusions, backpressure |
+| Naive bootstrap | Older values overwrite newer | Reconciliation against source versions | Consistent handoff or watermarks |
+
+## When CDC Is the Right Synchronization Mechanism
+
+Use log-based CDC when a database remains the system of record and other systems must hold a complete, ordered copy of some of its data: caches and search indexes that must reflect every writer, warehouse tables loaded continuously, read models, and zero-downtime migrations that keep a new store in sync until cutover. It is also the safe transport for the outbox pattern. Use it only when the pipeline's owners can operate the source's replication machinery: monitor slots or retention, plan for failover, and run reconciliation.
+
+Do not use raw-table CDC as the interface between services owned by different teams; publish designed events through an outbox instead, and capture the outbox. Do not use CDC when consumers need synchronous consistency with the write, such as enforcing a uniqueness rule in a derived index or showing a user their own write without a position token; the lag is structural. Do not use it to reconstruct business intent from row changes across several tables when the producer could emit the intent directly. Do not enable it on a database whose disk headroom, retention, or failover tooling cannot absorb a stalled consumer, unless a retention cap and a fast resnapshot path are in place, because the failure modes above turn a pipeline problem into a source outage or a silent gap. And do not treat a CDC stream as complete history: it starts at its first snapshot, and retention policies downstream, such as [Log Compaction](/distributed-systems/en/data-processing/hybrid-architectures/log-compaction/), which keeps only the latest state per key, determine how much of it survives.
+
+Neighbors commonly confused with CDC: database replication applies the same log to another copy of the same database; the commit log that carries CDC events has its own contract; reprocessing by replay is [Kappa Architecture](/distributed-systems/en/data-processing/hybrid-architectures/kappa-architecture/), which CDC can feed; and the connector framework and topic layout of the most widely used open-source implementation are on the [Debezium](/distributed-systems/en/data-processing/hybrid-architectures/debezium/) page.
+
+## Further Reading
+
+- Andreas Andreakis and Ioannis Papapanagiotou, *DBLog: A Watermark Based Change-Data-Capture Framework*, arXiv:2010.12597, 2020.
+- Shirshanka Das et al., *All Aboard the Databus! LinkedIn's Scalable Consistent Change Data Capture Platform*, ACM Symposium on Cloud Computing (SoCC), 2012.
+- PostgreSQL Global Development Group, *Logical Decoding* and *Logical Replication Failover*, PostgreSQL 17 documentation.
+- MongoDB, *Change Streams*, MongoDB Manual.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017, chapter 11 (change data capture and event logs).

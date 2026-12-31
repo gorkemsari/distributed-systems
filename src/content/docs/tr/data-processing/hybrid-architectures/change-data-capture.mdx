@@ -1,6 +1,349 @@
 ---
 title: "Değişiklik Verisi Yakalama (CDC): Gerçek Zamanlı Senkronizasyon"
-description: ""
-sidebar:
-  order: 5
+description: Log tabanlı CDC'nin commit log'u sıralı bir değişiklik akışına nasıl çevirdiği, snapshot'la kilitsiz birleşmesi ve retention ile failover'da nasıl bozulduğu.
+lastUpdated: 2026-12-31
 ---
+
+Değişiklik verisi yakalama (change data capture, CDC), bir veritabanına commit edilen her değişikliği gözlemleyip commit sırasıyla, başka sistemlerin tükettiği bir kayıt akışı olarak yayımlama pratiğidir: cache'ler, arama index'leri, veri ambarları, diğer servisler. Kaynak, sıradan bir transactional veritabanı olarak çalışmaya devam eder; akış, commit'lerinin bir yan ürünüdür. Üretimdeki biçimi veritabanının kendi replikasyon log'unu okur (PostgreSQL'in write-ahead log'u, MySQL'in binary log'u, MongoDB'nin oplog'u). Böylece akış, veritabanının commit ettiği şeyi tam olarak, commit ettiği sırayla içerir; silmeler de, kimsenin enstrümante etmeyi hatırlamadığı script'lerin, migration'ların ve programların yaptığı değişiklikler de buna dahildir.
+
+Çözdüğü problem, verinin türetilmiş kopyalarını dual write (çift yazma) olmadan bir kayıt sistemiyle (system of record) senkron tutmaktır. Veritabanına commit edip ardından bir arama index'ini güncelleyen ya da bir olay yayımlayan uygulamanın birbirinden bağımsız başarısız olabilen iki yazması vardır: ikisi arasındaki bir çökme, timeout ya da sırası değişmiş bir retry, kopyayı kaynaktan kalıcı olarak farklı bırakır ve bu uyumsuzluk yük azaldığında kendiliğinden düzelmez. Veritabanını yakın zamanda değişen satırlar için yoklamak (polling) ikinci yazmayı ortadan kaldırır, ama silmeleri ve ara durumları kaçırır ve aşağıda gösterileceği gibi commit edilmiş satırları tamamen kaçırabilir. CDC, akışı veritabanının ne olduğuna ve hangi sırayla olduğuna zaten karar verdiği tek yerden türeterek her iki problemi de ortadan kaldırır.
+
+Asıl denge, sadakat ile bağımlılık (coupling) arasındadır. Log tabanlı bir CDC akışı eksiksiz ve doğru sıralıdır, çünkü veritabanının kendi yazmalarının iç kaydıdır; aynı nedenle veritabanının fiziksel şemasını bir sözleşme olarak dışarı açar, akışın saklama süresini kaynağın diskine bağlar ve yakalama sürecini, hataları primary'yi durdurabilen ya da değişiklikleri sessizce düşürebilen, veritabanının replikasyon mekanizmasında ayrıcalıklı bir katılımcı hâline getirir. CDC ile beslenen her türetilmiş depo kaynakla nihai olarak tutarlıdır (eventually consistent): daha önceki bir commit itibarıyla doğru olan veriyle yanıt verir.
+
+```mermaid
+flowchart LR
+    APP["Applications, scripts, migrations"] --> DB[("Source database")]
+    DB --> LOG["Replication log: WAL, binlog, oplog"]
+    LOG --> CAP["Capture process"]
+    CAP -->|"confirm position"| LOG
+    CAP --> T1["orders changes topic"]
+    CAP --> T2["customers changes topic"]
+    T1 --> C1["Cache invalidator"]
+    T1 --> C2["Search indexer"]
+    T2 --> C2
+    T1 --> C3["Warehouse loader"]
+    T2 --> C4["Other service read model"]
+```
+*Log tabanlı CDC: tek bir yakalama süreci kaynağın replikasyon log'unu okur, tablo başına değişiklik topic'leri yayımlar ve konumunu kaynağa geri onaylar; böylece log okunana kadar saklanır.*
+
+Bu topolojinin üç özelliği aşağıda tekrar tekrar karşımıza çıkar. Her yazan akışa ulaşır, çünkü akış uygulama kodundan değil log'dan kesilir; CDC'yi eksiksiz yapan budur. Kaynağa geri bildirilen konum, yakalama sürecinin yeniden başlatmadan sonra kaldığı yerden devam etmesini sağlar; aynı mekanizma, takılmış bir sürecin kaynağa log'u sınırsızca saklatmasına da yol açar. Ve tek bir sıralı log'u topic'lere ve partition'lara dağıtmak, toplam commit sırasının anahtar başına sıraya dönüştüğü ve bir şey açıkça taşımadıkça transaction sınırlarının kaybolduğu noktadır. Dağıtılan log, [Commit Log Soyutlaması](/distributed-systems/tr/data-processing/hybrid-architectures/commit-log-abstraction/) sayfasında anlatılan soyutlamadır; bu sayfa, bir veritabanının özel log'unun nasıl böyle herkese açık bir log'a dönüştüğüyle ilgilidir.
+
+## Değişiklikleri Yakalamanın Üç Yolu ve Neden Yalnızca Log Her Şeyi Görür
+
+Yakalama yöntemleri, değişikliği nerede gözlemlediklerine göre ayrılır: tablonun mevcut içeriğinde, yazan transaction'ın içinde ya da veritabanının log'unda. Hangi değişiklikleri görebildikleri konusunda ayrışırlar ve bu, performanslarından daha önemlidir.
+
+### Sorgu Tabanlı Yakalama ve Commit Zamanı Boşluğu
+
+Sorgu tabanlı yakalama her tabloya bir değişiklik zaman damgası ya da monoton artan bir versiyon sütunu ekler ve periyodik olarak "`updated_at` değeri son gördüğümden büyük satırlar" gibi bir sorgu çalıştırır. Okuma erişimi dışında ayrıcalık gerektirmez ve her veritabanında çalışır; birçok batch ETL aracının bunu kullanmasının nedeni budur. Üç yapısal kör noktası vardır. Silinmiş bir satır artık seçilecek yerde değildir; uygulama soft delete'e geçmedikçe silmeler görünmez. İki yoklama arasında üç kez güncellenen bir satır son hâliyle bir kez görülür; ara durumlar kaybolur, ki bu mevcut durumun bir kopyası için kabul edilebilir, geçişleri sayan her şey için ise ölümcüldür. Ve zaman damgası ifade çalıştığında atanır, görünürlük ise transaction commit edildiğinde başlar; dolayısıyla yazması ile bir sonraki yoklama arasındaki aralıktan uzun süren bir transaction kalıcı olarak atlanır.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as Transaction T1
+    participant DB as Database
+    participant P as Poller
+    T->>DB: BEGIN, UPDATE row 42 set updated_at = 10:00:00
+    Note over T,DB: T1 keeps working, not yet committed
+    P->>DB: SELECT where updated_at > 09:59:55
+    DB-->>P: nothing new, row 42 not yet visible
+    Note over P: Poller advances its mark to 10:00:05
+    T->>DB: COMMIT at 10:00:07
+    P->>DB: SELECT where updated_at > 10:00:05
+    DB-->>P: nothing, row 42 has updated_at 10:00:00
+    Note over P: Row 42 change is never captured
+```
+*Commit zamanı boşluğu: yoklayıcının işaretinden önce damgalanıp ondan sonra commit edilen bir satır, sonraki hiçbir yoklamada görünmez.*
+
+1. adımda transaction satırı ifade zamanı olan 10:00:00 ile damgalar. 3. ve 4. adımlarda yoklayıcı snapshot ya da read-committed görünürlüğüyle çalışır ve commit edilmemiş satırı göremez; dolayısıyla doğru biçimde hiçbir şey döndürmez ve ardından yüksek su işaretini (high-water mark) yoklama zamanına ilerletir. 6. adımda transaction commit edilir ve 7. adımdan itibaren her yoklama 10:00:05'ten yeni satırları ister; 42 numaralı satır bunlardan biri değildir. Olağan onarım, bir örtüşmeyle yoklamak ("işaretten beş dakika öncesinden yeni satırlar") ve tekilleştirmektir; bu, boşluğu örtüşmeden uzun süren transaction'lara daraltır ama hiçbir zaman kapatmaz ve her yoklamanın işini katlar. Sıra numarası sütunları da aynı şekilde başarısız olur, çünkü sequence'lar ifade sırasıyla tahsis edilip başka bir sırayla commit edilir; uygulamanın atadığı zaman damgaları ise üstüne saat kaymasını (clock skew) ekler.
+
+### Trigger Tabanlı Yakalama
+
+Trigger tabanlı yakalama, her değişikliği aynı transaction içinde bir denetim (audit) ya da değişiklik tablosuna yazan satır düzeyinde trigger'lar kurar. Silmeleri ve her ara durumu görür ve değişiklik satırı veri satırıyla birlikte commit ya da abort edildiği için eksiksizdir. Maliyeti yazma yolundadır: her insert, update ve delete index'li bir tabloya ikinci bir yazma yapar, yakalanan tablolar için yazma büyütmesini (write amplification) kabaca ikiye katlar, ve değişiklik tablosunu bir tüketicinin okuyup temizlemesi gerekir, ki bu da yoklamayı bir seviye aşağıda geri getirir. Değişiklik satırları commit'e göre değil sequence tahsisine göre sıralanır; okuyucuların geç commit'leri atlamamak için yine bir görünürlük kuralına ihtiyacı vardır. Trigger ile yakalama, log erişiminin mümkün olmadığı yerlerde başvurulan yedek yöntemdir.
+
+### Log Tabanlı Yakalama
+
+Log tabanlı yakalama, veritabanının dayanıklılık ve replikasyon için zaten yazdığı log'u okur. [Write-Ahead Log (WAL)](/distributed-systems/tr/data-management/storage-engines/write-ahead-log/) sayfası her değişikliğin onaylanmadan önce neden bu log'a ulaşması gerektiğini, [Lider Tabanlı Replikasyon](/distributed-systems/tr/data-management/replication/leader-based-replication/) sayfası ise mantıksal, satır tabanlı log kayıtlarının bir follower'ın farklı bir sürüm ya da motor çalıştırmasına nasıl izin verdiğini açıklar. Bir CDC süreci, veritabanı olmayan böyle bir follower'dır: kaynağa kaydolur, satır düzeyinde değişiklik kayıtlarını commit sırasıyla alır, bunları nötr bir olay formatına çevirir ve yayımlar. Log, veritabanının neyin hangi sırayla commit edildiğine dair kendi kararı olduğu için akış; eksiksizliği, commit sırasını ve silmelerin görünürlüğünü, log'un taşıması gereken ek ayrıntı (örneğin güncellenen satırların tam önceki görüntüsü) dışında yazma yoluna hiçbir maliyet getirmeden devralır.
+
+Bedeli ayrıcalık ve bağımlılıktır: replikasyon hakları, pipeline'ın doğruluğunun parçası hâline gelen log formatı ve saklama ayarları, ve yakalama süreci adına log saklayan bir kaynak.
+
+| Yakalama yöntemi | Silmeleri görür | Her ara durumu görür | Commit edilmiş değişikliği kaçırabilir | Yazma yoluna ek maliyet | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Sorgu tabanlı yoklama | Hayır, soft delete olmadan | Hayır | Evet, uzun transaction'lar ve kaymış saatler | Zaman damgası sütununda index | Dakikalarca bayatlığın ve kayıp silmelerin kabul edilebildiği periyodik toplu çekimler |
+| Trigger tabanlı | Evet | Evet | Yalnızca okuyucular geç commit'leri yok sayarsa | Değişiklik başına index'li bir ek yazma | Log erişimi yoksa ya da değişiklik başına denetim satırları zaten veritabanı içinde isteniyorsa |
+| Log tabanlı | Evet | Evet | Hayır, konum saklandığı sürece | Tam satır görüntüleri için daha büyük log kayıtları | Bir veritabanının değişikliklerinin sürekli ve eksiksiz her beslemesi |
+
+## Değişiklik Akışının Sözleşmesi
+
+Bir değişiklik akışı ancak tüketiciler neyi vaat ettiğini tam olarak bildiğinde işe yarar. Aşağıdaki vaatler tek lider'li bir veritabanından log tabanlı yakalama için geçerlidir; gerçek sistemler bölümü, belirli veritabanlarının bunları nerede güçlendirdiğini ya da zayıflattığını gösterir.
+
+### Bir Değişiklik Olayı Neler Taşır
+
+Her olay satır düzeyinde tek bir değişikliği tanımlar ve şunları taşır: tablo ve satırın primary key'i, ki bu çıkış topic'inde kayıt anahtarı olur; bir işlem türü (create, update, delete, ayrıca log'dan değil snapshot'tan gelen satırlar için ayrı bir "read" türü); satırın değişiklik sonrası durumu; isteğe bağlı olarak değişiklik öncesi durumu; kaynak konumu, yani PostgreSQL'de log sıra numarası (log sequence number, LSN), MySQL'de binary log dosyası ve offset'i ya da global transaction tanımlayıcısı (GTID), MongoDB'de ise bir resume token; kaynağın kaydettiği commit zaman damgası; ve transaction tanımlayıcısı. Genellikle iki zaman damgası bulunur: kaynağın commit zamanı ve yakalama sürecinin işleme zamanı. Olay zamanı pencereleme için yanlış olanı seçmek, [Olay Zamanı ve İşleme Zamanı](/distributed-systems/tr/data-processing/stream-processing/event-time-vs-processing-time/) sayfasında incelenen klasik bir hatadır.
+
+Önceki görüntü (before-image) bedava değildir ve varlığı yakalama tarafının değil kaynak tarafının bir ayarıdır. PostgreSQL bir satırın eski değerlerini yalnızca tablonun replica identity'si ölçüsünde loglar: varsayılan olarak eski primary key'i, `REPLICA IDENTITY FULL` ile eski satırın tamamını, `USING INDEX` ile seçilen unique index'in sütunlarını, `NOTHING` ile ise hiç eski değer loglamaz; bu son seçenek, update ve delete'lerin logical replication ile yayımlanmasını da engeller. MySQL'in `binlog_row_image` ayarı varsayılan olarak `FULL`'dur ve her sütunu önce ve sonra hâliyle loglar; `MINIMAL` yalnızca satırı tanımlamak için gereken sütunları ve değişen sütunları loglar. Eski değeri bilmesi gereken bir tüketici, örneğin index'lenen sütunu değiştiğinde bir satırı index kovasından çıkarması gereken bir tüketici, tam önceki görüntüye ihtiyaç duyar ve minimal loglama bunu geriye dönük olarak sağlayamaz.
+
+### Akış Neyi Garanti Eder
+
+Yakalama sürecinin konumu kaynakta saklandığı sürece dört özellik geçerlidir. Akış eksiksizdir: yakalanan bir tabloya yapılan her commit edilmiş değişiklik akışta yer alır, çünkü her commit edilmiş değişiklik log'dadır. Yaygın yapılandırmada yalnızca commit edilmiş değişiklikleri içerir: PostgreSQL'in logical decoding'i her transaction'ı toplar ve commit edildiğinde output plugin'e verir, MySQL ise bir transaction'ın satır olaylarını commit'inin parçası olarak binary log'a yazar; dolayısıyla abort edilen iş hiç görünmez. Commit sırasındadır: veritabanı commit'leri log'una serileştirir ve yakalama süreci log'u sırayla okur; herhangi iki değişiklikten önce commit edilen önce yayımlanır. Ve her olay, akış boyunca kesin olarak artan bir konum taşır; kaldığı yerden devam etmeyi ve tekilleştirmeyi mümkün kılan budur.
+
+Kaynaktan teslimat en az bir kezdir (at least once). PostgreSQL dokümantasyonu, mantıksal bir slot'un normal işleyişte her değişikliği bir kez yaydığını, ancak slot'un konumunun yalnızca checkpoint'te kalıcı hâle getirildiğini, dolayısıyla bir çökmeden sonra son değişikliklerin yeniden gönderildiğini ve tekrarları ele almanın istemcilerin sorumluluğu olduğunu belirtir. Yakalama süreci kendi penceresini ekler: olayları yayımlar, ardından konumunu onaylar; ikisi arasındaki bir çökme onaylanmamış olayları yeniden oynatır. Kafka gibi bir log'a tam olarak bir kez (exactly-once) çıktı, yayımlama ile saklanan konumun çıkış tarafında tek bir atomik adım olmasını gerektirir; bu, [Tam Olarak Bir Kez Semantiği](/distributed-systems/tr/case-studies/apache-kafka/exactly-once-semantics/) sayfasında ele alınır; bu olmadan tüketiciler tekilleştirme yapmak zorundadır.
+
+### Akış Neyi Garanti Etmez
+
+Birkaç özellik rutin olarak varsayılır ama geçerli değildir. Akış partition'lara bölündüğünde toplam bir sıra değildir: değişiklikler primary key'e göre yönlendirilir; sıra anahtar başına korunur, ama farklı partition'lardaki farklı anahtarlara yapılan iki değişiklik herhangi bir sırayla tüketilebilir. Transaction atomikliği dağıtıma dayanmaz: bir siparişi ve kalemlerini güncelleyen bir transaction iki topic'te olay üretir ve topic'lerden birinin tüketicisi, kalemler kendi kopyasında henüz yokken siparişin yeni durumunu görebilir. Bazı yakalama araçları, transaction başına olay sayılarıyla birlikte transaction sınır işaretleri yayabilir; bu, tüketicinin bir transaction tamamlanana kadar tampona almasına imkân verir, bedeli de bu tamponlamayı inşa etmektir; böyle bir uygulamayı [Debezium](/distributed-systems/tr/data-processing/hybrid-architectures/debezium/) sayfası ele alır. Veritabanları arasında sıra yoktur, tek sunucudaki mantıksal veritabanları arasında bile, çünkü her birinin kendi akışı ve konumu vardır. Şema değişiklikleri her zaman olay değildir: PostgreSQL'in logical decoding'i DDL'i decode etmez; tüketici bir sütunun ortaya çıktığını ancak yeni biçimde bir satır geldiğinde öğrenir. Ve olaylar alan (domain) anlamı taşımaz: `orders.status` üzerindeki bir satır güncellemesi bir sütunun değiştiğini söyler, bir siparişin kargolandığını değil; satır farklarından iş niyeti çıkarmak kırılgandır.
+
+Son olarak, türetilmiş bir depo kendi yazdığını okuma (read-your-writes) garantisi vermez: kullanıcının yazması orada ancak yakalama, yayımlama ve uygulama gecikmesinden sonra görünür. Bunun önemli olduğu yerlerde yazmanın log konumu oturumla birlikte taşınabilir ve okuma, depo bu konumu uygulayana kadar bekleyebilir; bu, [Replikasyon Gecikme Sorunları](/distributed-systems/tr/data-management/replication/replication-lag/) sayfasındaki token tekniğidir.
+
+### Anahtar Başına Uygulama Neden Yakınsar
+
+Basit bir uygulama kuralı, tüketicileri tekrarlara, yeniden oynatmalara ve yeniden başlatmalara rağmen doğru kılar. Türetilmiş her satırın yanında onu üreten olayın kaynak konumunu saklayın ve gelen bir olayı yalnızca konumu saklanandan büyükse uygulayın; silmeler için, o anahtara ait daha eski bir olayın hâlâ gelebileceği süre boyunca konumuyla birlikte bir tombstone satırı tutun. Böylece her anahtar için türetilmiş satır her zaman o anahtar için görülen en yüksek konumlu olayın sonraki görüntüsüne eşit olur. Tekrarlar ve yeniden oynatılan aralıklar hiçbir şey yapmaz, çünkü konumları daha büyük değildir; her anahtarın olayları commit sırasıyla tek bir partition'da bulunduğu için de tüketici yetiştiğinde görülen en yüksek konum en son commit edilmiş durumdur. Kural anahtar başına idempotent ve sıradan bağımsızdır; dolayısıyla kaynağın ve log'un getirdiği her teslimat anomalisini emer. Genel olarak idempotent consumer'lar [Inbox Deseni ve Idempotent Consumer'lar](/distributed-systems/tr/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/) sayfasında ele alınır; CDC'ye özgü nokta, kaynağın konum içinde monoton bir versiyonu zaten sağlamasıdır, yani bir sayaç icat etmeye gerek yoktur.
+
+Kuralın tek bir açığı vardır: primary key değişikliği. Çoğu yakalama aracı bunu eski anahtarın silinmesi ve yeni anahtarın oluşturulması olarak temsil eder; bu ikisi farklı partition'lara yönlendirilir ve herhangi bir sırayla uygulanabilir. Primary olmayan bir özniteliğe göre anahtarlanmış bir şey tutan tüketici, örneğin e-posta üzerinde bir benzersizlik index'i, kısa bir süre her iki anahtarı da ya da hiçbirini tutabilir. Primary key'leri yerinde değişen tablolar nadirdir ve özel olarak ele alınmaya değer.
+
+:::caution[Konumlar küme başına değil kaynak başınadır]
+Yeniyse uygula (apply-if-newer) kuralı tek bir kaynak log'undan gelen konumları karşılaştırır. Bir PostgreSQL LSN'i tek bir sunucunun WAL geçmişi içindeki bir bayt offset'idir; bir MySQL binary log offset'i ise yalnızca tek sunucudaki tek bir dosya içinde anlamlıdır. Bir failover, bir geri yükleme ya da yeni bir kümeye taşınmadan sonra konumlar baştan başlayabilir ya da sıçrayabilir; yeni bir konumu eski kaynaktan saklanmış biriyle karşılaştırmak geçerli değişiklikleri atabilir. Saklanan her konumla birlikte bir kaynak dönemi (epoch: sunucu kimliği, timeline ya da GTID kümesi) kaydedin ve konumları yalnızca aynı dönem içinde karşılaştırın.
+:::
+
+## İlk Yükleme: Bir Snapshot'ı Canlı Akışa Bağlamak
+
+Yeni bir tüketicinin yalnızca gelecekteki değişikliklere değil, tablonun mevcut durumuna da ihtiyacı vardır ve log nadiren tablonun tüm geçmişini tutar: PostgreSQL WAL'i checkpoint'lerden sonra geri dönüştürür, MySQL binary log'ları bir saklama süresinden sonra temizler, MongoDB'nin oplog'u ise sınırlı boyutlu (capped) bir koleksiyondur. Bu nedenle her CDC pipeline'ı bir snapshot ile, yani mevcut satırların tam bir okumasıyla başlar ve snapshot'tan akışa hiçbir değişikliği kaybetmeden ya da sırasını bozmadan geçmelidir. Geçişin doğruluk koşulu anahtar başına monotonluktur: tüketici, hiçbir anahtar için daha önce uyguladığından daha eski bir durumu uygulamamalıdır.
+
+```mermaid
+stateDiagram-v2
+    [*] --> InitialSnapshot: slot or position created
+    InitialSnapshot --> Streaming: snapshot rows emitted, start at snapshot position
+    Streaming --> Streaming: read change, publish, confirm position
+    Streaming --> IncrementalSnapshot: new table added or repair requested
+    IncrementalSnapshot --> Streaming: last chunk emitted
+    Streaming --> Stopped: connector down
+    Stopped --> Streaming: restart, position still retained
+    Stopped --> PositionLost: log purged or slot invalidated
+    Streaming --> PositionLost: failover without the slot
+    PositionLost --> InitialSnapshot: full resnapshot
+```
+*Bir yakalama sürecinin yaşam döngüsü. Kaybolmuş bir konumdan geri dönen her yol tam bir snapshot'tan geçer.*
+
+Durum makinesi, snapshot'ların neden tek seferlik bir kurulum maliyeti olmadığını gösterir: kaybolan bir konum her zaman tam bir snapshot'a geri götürür, bir tablo eklemek ya da bir kopyayı onarmak ise artımlı (incremental) bir snapshot gerektirir. Yavaş, tabloları kilitleyen ya da kaldığı yerden devam ettirilemeyen bir snapshot, her kurtarma yolunu yavaş ve yıkıcı hâle getirir.
+
+### Tutarlı Snapshot ile Geçiş
+
+Klasik geçiş, tek bir log konumu `P` ile tam olarak tutarlı bir snapshot alır, içindeki her satırı yayımlar ve ardından değişiklikleri `P`'den itibaren akıtır. PostgreSQL bunu doğrudan destekler: replikasyon protokolü üzerinden mantıksal bir replikasyon slot'u oluşturmak, içeriği tam olarak slot'un başlangıç noktasından önceki commit'ler olan bir snapshot'ı dışa aktarabilir ve bu snapshot'ı içe aktaran bir transaction tabloyu o noktadaki hâliyle okur. MySQL'de yakalama aracı tutarlı-snapshot transaction'ı açar ve o andaki binary log konumunu kaydeder; bu, tarihsel olarak, ikisi eşlenirken konumun ilerlemesini durdurmak için kısa bir global okuma kilidi gerektirmiştir. Doğruluk argümanı doğrudandır: snapshot tam olarak `P`'den önceki commit'lerin etkisini, akış ise tam olarak `P`'den itibaren olan commit'leri içerir; dolayısıyla her anahtarın snapshot değeri, ona akıtılan her değişiklikten eskidir.
+
+Bedeli, snapshot'ın tek bir uzun transaction olmasıdır. PostgreSQL'de, süresi boyunca en eski görünür transaction ufkunu geride tutar; vacuum veritabanının hiçbir yerinde ölü satır versiyonlarını kaldıramaz ve güncelleme ağırlıklı yük altında tablolar şişer; mekanizma [Zayıf İzolasyon ve MVCC](/distributed-systems/tr/data-management/consistency-models/weak-isolation-mvcc/) sayfasında ele alınır. MySQL'de InnoDB undo geçmişini canlı tutar. Kaynak bu sırada yazılan her değişikliği saklamak zorundadır, tüketiciler önce sessizlik sonra bir patlama görür ve bir çökme bütün snapshot'ı baştan başlatır.
+
+### Watermark Tabanlı Parçalı Snapshot'lar
+
+LinkedIn'in Databus'ı (2012), snapshot'ı kaynaktan alıp tutarlı bir snapshot ile sonraki değişiklikleri sunan ayrı bir bootstrap servisine taşıdı. Andreakis ve Papapanagiotou'nun 2020'de tanımladığı Netflix DBLog ise tek uzun snapshot'ın yerine canlı akışın arasına serpiştirilmiş küçük parçalar (chunk) koydu. Tablolar primary key sırasıyla, her seferinde sınırlı bir parça olarak okunur; her parça kilit kullanmayan sıradan, kısa bir sorgudur ve her parça akışa, anahtar başına monotonluğu bozamayacağı bir noktada katılır. Bu nokta, tek satırlık bir watermark tablosuna yapılan yazmalarla log'un kendisinde işaretlenir.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Capture process
+    participant DB as Source database
+    participant L as Change log
+    participant O as Output stream
+    C->>C: pause log processing
+    C->>DB: write low watermark UUID to watermark table
+    C->>DB: SELECT next chunk where pk > last_pk LIMIT n
+    DB-->>C: chunk rows held in memory
+    C->>DB: write high watermark UUID to watermark table
+    C->>C: resume log processing
+    L->>C: events before low watermark
+    C->>O: emit them unchanged
+    L->>C: low watermark seen, window opens
+    rect rgba(200, 120, 0, 0.15)
+        L->>C: change to key 17, key 17 is in the chunk
+        C->>C: drop key 17 from the chunk
+        C->>O: emit the change to key 17
+    end
+    L->>C: high watermark seen, window closes
+    C->>O: emit remaining chunk rows as snapshot reads
+    Note over C,O: continue streaming, then take the next chunk
+```
+*DBLog'un tek bir parça için watermark algoritması: gölgeli pencere, log olaylarıyla parça satırlarının çakışabildiği yerdir ve çakışan parça satırları atılır.*
+
+1-6. adımlar kısadır: tek satırlık iki yazma ve index'li bir aralık sorgusu. Alt watermark'tan önceki olaylar (7. ve 8. adımlar) parça sorgusu başlamadan commit edilmiştir ve her zamanki gibi yayımlanır. Pencerenin içinde (9-12. adımlar), parçada da bulunan bir anahtara ait bir olay, parçadaki o satırın kopyasını atar. Üst watermark'ta (13. ve 14. adımlar) parçada kalan satırlar yayımlanır.
+
+Doğruluk argümanı, parçadaki her anahtar için bir durum ayrımıdır. Anahtara yapılan bir değişiklik pencere içinde commit edildiyse parça satırı atılır ve onun yerine değişiklik yayımlanır. Bu değişiklik en az parçanın kopyası kadar yenidir: ya sorgu satırı okumadan önce commit edilmiştir, bu durumda sorgu aynı değeri görmüştür, ya da sonra commit edilmiştir, bu durumda daha yenidir. Her iki durumda da daha eski bir durum daha yenisinin ardından gelmez. Pencere içinde anahtara hiçbir değişiklik commit edilmediyse, parçanın değeri pencere boyunca anahtarın durumunun tam kendisidir: alt watermark'tan önce yayımlanan her şeyden yeni ya da ona eşit, üst watermark'tan sonra gelecek her şeyden ise eskidir; dolayısıyla onu üst watermark'ta yayımlamak anahtarın dizisini monoton tutar. Argüman; parça sorgusunun çalışmadan önce commit edilen tüm değişiklikleri görmesini, ki tek ifadeli bir transaction için read committed izolasyonu bunu sağlar; tabloların verimli aralık taramasına sahip bir primary key'i olmasını; ve veritabanının değişiklikleri commit sırasıyla yaymasını gerektirir. Parça ilerlemesi harici olarak saklandığı için bir snapshot duraklatılabilir, bir çökmeden sonra son tamamlanan parçadan devam ettirilebilir ya da akış sürerken tek bir tablo için çalıştırılabilir. Debezium'un incremental snapshot'ları, operatörlerin onları talep ettiği bir sinyal tablosuyla aynı yaklaşımı benimser.
+
+:::note[Snapshot satırları geçmiş değildir]
+Bir snapshot her satırı mevcut hâliyle bir kez, create olarak değil read olarak yayımlar. Create'leri sayan ya da akışı eksiksiz bir geçmiş olarak gören bir tüketici, yakalama başlamadan önce var olan her satırı eksik sayar ve oluşturulma zamanını snapshot zamanı olarak yanlış raporlar. Geçmişe dair sorular ("geçen mart kaç sipariş oluşturuldu") kaynağa ya da geçmişle yüklenmiş bir veri ambarına aittir; bu hafta başlamış bir CDC akışına değil.
+:::
+
+### Çalışılmış Örnek: Bir Sipariş Veritabanında İlk Yükleme ve Saklama
+
+Aşağıdaki sayılar örnek amaçlıdır. 1 KB ortalamalı 400 milyon satırlık, yani 400 GB satır verisi olan bir `orders` tablosuna sahip bir PostgreSQL primary'si varsayın. Primary ortalama 20 MB/s, yani saatte 72 GB WAL üretir ve WAL birimi 200 GB boş alana sahiptir. Yakalama süreci, üretim sorgularına zarar vermeden snapshot'ı 50 MB/s hızla okuyabilir ve WAL'i 60 MB/s hızla decode edip yayımlayabilir. Yakalanan tablolar saniyede 5.000 satır değişikliği görür.
+
+Tek transaction'lı tutarlı bir snapshot 400 GB'ı 50 MB/s hızla okur; bu 8.000 saniye, yaklaşık 2,2 saat sürer. Bu 2,2 saat boyunca slot yazılan her şeyi saklar: 20 MB/s çarpı 8.000 s, 160 GB WAL eder; birimde 40 GB pay kalır ve veritabanının vacuum ufku da aynı 2,2 saat boyunca sabitlenir. Snapshot herhangi bir nedenle 2.000 saniye, yaklaşık 33 dakika daha gecikirse birim dolar. Snapshot bittiğinde yakalama süreci 160 GB geriden başlar ve birikmiş işi 60 MB/s decode hızından hâlâ üretilen 20 MB/s'yi çıkararak, net 40 MB/s ile eritir; bu 4.000 saniye, bir saatten biraz fazla sürer. Başlangıçtan güncel bir akışa kadar toplam süre kabaca 3,3 saattir.
+
+10.000 satırlık (yaklaşık 10 MB) parçalarla alınan parçalı bir snapshot, her biri saniyenin kesri kadar süren 40.000 parça sorgusu yapar. Okuma yine yaklaşık 2,2 saat sürer, ama akış güncel kalır, WAL saklama 160 GB'a ulaşmak yerine kararlı durum gecikmesine yakın kalır, vacuum ufku en fazla bir parça süresince sabitlenir ve bir çökme bir parçaya mal olur.
+
+Kararlı durumdaki akış boyutu replica identity'ye bağlıdır. Varsayılan identity ile bir update olayı sonraki görüntüyü ve küçük bir zarfı taşır; olay başına yaklaşık 1,3 KB varsayın; saniyede 5.000 değişiklik çıkış log'una yaklaşık 6,5 MB/s üretir. `REPLICA IDENTITY FULL` ile her olay iki görüntüyü de taşır, yaklaşık 2,5 KB; aynı iş yükü yaklaşık 12,5 MB/s üretir ve eski satır da loglandığı için WAL'in kendisi de büyür. Akışın neredeyse iki katına çıkması önceki görüntülerin bedelidir; bunu varsayılan olarak her tabloda değil, tüketicilerinin ihtiyaç duyduğu tablolarda ödeyin.
+
+Baskın risk bir yakalama kesintisidir. Okuyan bir tüketici olmadığında slot saatte 72 GB WAL saklar ve 200 GB boş alan, primary WAL yazamaz hâle gelip yazmaları kabul etmeyi bırakmadan önce yaklaşık 2,8 saat dayanır. PostgreSQL'in `max_slot_wal_keep_size` ayarı bir slot'un saklayabileceği WAL miktarını sınırlar; 150 GB'a ayarlanırsa, primary'nin diskinin dolmasına izin vermek yerine slot'u yaklaşık 2,1 saat sonra (20 MB/s ile 150 GB, 7.500 saniyedir) geçersiz kılar. Bu, bir veritabanı kesintisini bir pipeline kesintisine ve yaklaşık 2,2 saatlik bir yeniden snapshot'a dönüştürür.
+
+```mermaid
+xychart-beta
+    title "WAL retained by a stalled slot at 20 MB/s (illustrative)"
+    x-axis "Hours since capture stopped" [0, 1, 2, 3, 4, 5]
+    y-axis "Retained WAL (GB)" 0 --> 400
+    line [0, 72, 144, 216, 288, 360]
+    line [200, 200, 200, 200, 200, 200]
+    line [150, 150, 150, 150, 150, 150]
+```
+*Yakalama süreci kapalıyken saklanan WAL doğrusal olarak büyür (yükselen çizgi). Düz çizgiler WAL birimindeki boş alan (200 GB) ve 150 GB'lık slot saklama sınırıdır. Sınır olmadan, yükselen çizgi 200 GB'ı geçtiğinde primary durur.*
+
+Sınır yoksa 2,8 saatteki kesişme bir primary kesintisidir; sınır varsa 2,1 saatteki kesişme bir slot geçersizleşmesi ve yeniden snapshot'tır. Hangisinin daha kötü olduğu veritabanının neye hizmet ettiğine bağlıdır, ama karar önceden verilmelidir: sınır, boş alanın en az yoğun bir saatin üretebileceği WAL kadar altına konmalı ve sınırın bir kesrinde, herhangi bir çizgi geçilmeden önce yakalama sürecini onarmaya zaman bırakan bir alarm kurulmalıdır.
+
+## Alternatiflere Karşı CDC: Bağımlılık, Anlam ve Maliyet
+
+CDC, diğer sistemlerin bir veritabanının değişikliklerini öğrenmesinin birkaç yolundan biridir. Bunlar olayın nerede tanımlandığı, ne anlama geldiği ve kaynak şeması değiştiğinde neyin bozulduğu konusunda ayrışır.
+
+| Yaklaşım | Eksiksizlik ve sıra | Olay anlamı | Kaynak şemasına bağımlılık | Kaynak maliyeti | Ne zaman tercih edilmeli |
+|---|---|---|---|---|---|
+| Uygulamadan dual write | Hiçbiri: yazmalar arası çökme değişiklik kaybettirir ya da uydurur | Kod ne yayımlarsa | Yok, yükü kod seçer | Değişiklik başına ek bir ağ yazması | Eşleşmesi gereken veri için asla; yalnızca en iyi çaba bildirimleri için kabul edilebilir |
+| Sorgu tabanlı yoklama | Silmeleri ve geç commit'leri kaçırır | Mevcut satır durumu | Yüksek: tablo sözleşmedir | Tekrarlanan aralık taramaları | Kayba ve bayatlığa toleranslı toplu çekimler |
+| İş tablolarının log tabanlı CDC'si | Eksiksiz, anahtar başına commit sırası | Satır farkları | Yüksek: sütunlar herkese açık şema olur | Log saklama, daha büyük log kayıtları | Aynı ekibin sahip olduğu türetilmiş veri: cache'ler, arama, ambar, replikalar |
+| CDC ile yakalanan outbox tablosu | Eksiksiz, anahtar başına commit sırası | Tüketiciler için tasarlanmış alan olayları | Düşük: sözleşme outbox şemasıdır | İş transaction'ı başına ek bir insert | Servisler ya da ekipler arası entegrasyon olayları |
+| Event sourcing | Yapısı gereği eksiksiz | Alan olayları kayıt sistemidir | Düşük, ama her okuyucu olay şemasını paylaşır | Olay deposu tablo deposunun yerini alır | Geçmişin ürünün kendisi olduğu alanlar, örneğin defterler ve iş akışları |
+
+Ortadaki satırlar, çoğu ekibin karşılaştığı karardır. İş tablolarının CDC'si eksiksizdir ve benimsenmesi ucuzdur, ama tablonun sütunlarını bir arayüze çevirir: bir sütunu yeniden adlandırmak ya da bir tabloyu bölmek, sahiplerinin varlığından haberdar olmayabileceği tüketicileri bozar; olaylar niyeti değil depolamayı anlatır, bu yüzden üç tablodaki dört satırı güncelleyen tek bir "sipariş kargolandı" eyleminin topic'ler arası satır farklarından yeniden kurulması gerekir. [Outbox Deseni](/distributed-systems/tr/coordination/distributed-transactions/outbox-pattern/), iş değişikliğiyle aynı transaction içinde bir outbox tablosuna açık bir olay satırı yazarak iki problemi de önler; CDC ardından yalnızca outbox tablosunu yakalar. Bu, CDC'nin eksiksizliğini ve sıralamasını korur ve satır farkı sözleşmesini, sahibi olan ekibin tasarladığı ve versiyonladığı bir olay sözleşmesiyle değiştirir. Her iki sözleşme için uyumluluk kuralları [Şema Evrimi ve Schema Registry](/distributed-systems/tr/communication/async-messaging/schema-evolution-registry/) sayfasında ele alınır.
+
+Benim görüşüm şu: ham tablo CDC'si, üretici ve tüketici tek bir ekibe ait olduğunda ya da tüketici kaynağın şemasını izlemesi amaçlanan mekanik bir kopya (cache, arama index'i, ambar tablosu, migration hedefi) olduğunda doğrudur; ekipler arasında ise varsayılan outbox olmalıdır, çünkü ham tablolarını başka servislere açan ekipler sonunda şemalarını dondurur ve bu, ayrı bir servisin varlık nedenini boşa çıkarır. [Event Sourcing](/distributed-systems/tr/microservice-patterns/event-sourcing-cqrs/event-sourcing/) aynı eksende daha ileride durur: orada olay log'u kayıt sistemidir ve tablolar türetilir; CDC'de ise tablolar kayıt sistemidir ve log türetilir.
+
+CDC akışlarından kurulan servisler arası bir sorgu modeli, yani [Materialized View](/distributed-systems/tr/microservice-patterns/data-management-patterns/materialized-view/) deseni, anahtar başına sırayı devralır ama tablolar arası atomikliği devralmaz. CDC ile yürütülen [önbellek geçersizleştirme](/distributed-systems/tr/data-management/distributed-caching/cache-invalidation/), her yazanı kapsadığı için en güçlü kullanımlarından biridir.
+
+## Gerçek Veritabanları Değişiklik Akışlarını Nasıl Sunar
+
+Yukarıdaki sözleşme ortak çekirdektir; her veritabanı kendi saklama modelini, failover davranışını ve görüntü semantiğini ekler ve pipeline'ın nasıl bozulacağını bu farklar belirler.
+
+### PostgreSQL: Logical Decoding ve Replikasyon Slot'ları
+
+PostgreSQL, `wal_level` `logical` olarak ayarlandığında bir değişiklik akışı üretir; bu ayar, WAL kayıtlarının satır değişikliklerini yeniden kurmaya yetecek bilgiyi taşımasını sağlar. Mantıksal bir replikasyon slot'u, bir tüketicinin okumayı ne kadar ileriye kadar onayladığını kaydeder ve sunucunun WAL'i, ve onu decode etmek için gereken sistem kataloğu satırlarını, o tüketici ilerleyene kadar saklamasını sağlar; slot'lar bağlantı kopmalarından ve yeniden başlatmalardan sonra da yaşar. Bir output plugin, decode edilmiş değişiklikleri bir tel formatına çevirir: `pgoutput` yerleşiktir ve yerel logical replication ile çoğu CDC aracı tarafından kullanılır; `wal2json` gibi üçüncü taraf plugin'ler JSON üretir. Değişiklikler transaction başına gruplanır ve commit'te plugin'e verilir; dolayısıyla büyük bir transaction çalışırken tamponlanır ve `logical_decoding_work_mem` ile kontrol edilen eşikte diske taşırılır (spill). PostgreSQL 14'ten beri plugin'ler büyük, devam eden transaction'ları akıtmayı seçebilir; bu durumda tüketici commit edilmemiş değişiklikleri alır ve sonradan gelen bir abort'u ele almak zorundadır. Hangi tabloların dahil olacağını publication'lar belirler.
+
+Slot primary'ye yerel bir durumdur ve bu, failover'ı yıllarca PostgreSQL CDC'sinin en zayıf noktası yaptı: terfi ettirilen fiziksel replikada mantıksal slot'un kopyası yoktu, dolayısıyla yeni primary'ye yeniden bağlanan bir yakalama sürecinin devam edeceği bir yer yoktu. PostgreSQL 16, standby'dan logical decoding yapmaya izin verdi. PostgreSQL 17 failover slot'larını ekledi: `failover` seçeneğiyle oluşturulan bir slot, `sync_replication_slots` ayarını açan standby'lara senkronize edilir; bu ayrıca `hot_standby_feedback`, bir `primary_slot_name` ve `primary_conninfo` içinde bir veritabanı adı gerektirir. Primary'de `synchronized_standby_slots` ayarı, logical decoding'in adı verilen fiziksel standby'lar WAL'i alana kadar beklemesini sağlar; böylece bir tüketici, primary'nin yerini alacak standby'ın asla önüne geçmez. 17'den önceki sürümlerde failover, harici bir slot senkronizasyon aracı ya da yeniden snapshot gerektirir.
+
+```sql
+-- On the primary: allow logical decoding (restart required).
+ALTER SYSTEM SET wal_level = 'logical';
+-- Bound WAL a stalled slot may pin; choose against free disk, not by default.
+ALTER SYSTEM SET max_slot_wal_keep_size = '150GB';
+-- Capture full before-images only where consumers need them.
+ALTER TABLE orders REPLICA IDENTITY FULL;
+CREATE PUBLICATION cdc_orders FOR TABLE orders, order_lines;
+-- Lag and retention per slot: alert on retained bytes and wal_status.
+SELECT slot_name, active, wal_status,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS unconfirmed_bytes
+FROM pg_replication_slots WHERE slot_type = 'logical';
+```
+
+İzleme sorgusu iki gecikmeyi birbirinden ayırır. `confirmed_flush_lsn`, tüketicinin ne kadar ileriyi onayladığıdır; `restart_lsn` ise slot'un hâlâ ihtiyaç duyduğu en eski WAL'dir ve onaylanan konumun gerisinde kalabilir, çünkü decoding o noktada hâlâ devam eden en eski transaction'ın başından yeniden başlamak zorundadır. Diski dolduran, `restart_lsn`'den itibaren ölçülen saklanan baytlardır; bir slot `max_slot_wal_keep_size`'a yaklaşıp onu aştıkça `wal_status` önce `unreserved`, sonra `lost` olur.
+
+### MySQL: Binary Log
+
+MySQL'in 5.7.7'den beri varsayılan olan `ROW` formatındaki binary log'u, transaction'a göre gruplanmış ve commit'te yazılan bir satır olayları akışıdır. Bir yakalama süreci kendi server ID'siyle bir replikaymış gibi bağlanır ve log'u bir konumdan ister. Konum ya bir dosya adı ve offset'tir, ki bu yalnızca dosyayı yazan sunucuda anlamlıdır, ya da transaction'ları global olarak tanımlayan bir GTID kümesidir; bu da bir tüketicinin failover sonrasında, aynı transaction'lara sahip olduğu sürece farklı bir sunucuya karşı devam etmesini sağlar. Bu yüzden GTID modu, replikasyonlu bir MySQL kurulumuna karşı CDC için neredeyse zorunludur.
+
+MySQL'in saklama modeli PostgreSQL'inkinin tersidir. Binary log'lar, herhangi bir tüketicinin onları okuyup okumadığına bakılmaksızın yaşa (`binlog_expire_logs_seconds`, 8.0'da varsayılan 30 gün) ya da boyuta göre temizlenir. Takılmış bir tüketici kaynağın diskini dolduramaz; ama saklama süresinden uzun süre kapalı kalırsa ya da bir operatör log'ları erken temizlerse konumu artık yoktur ve yeniden snapshot almak zorundadır.
+
+### MongoDB: Oplog Üzerinde Change Stream'ler
+
+MongoDB, replica set'lerde ve sharded kümelerde oplog üzerine kurulu change stream'ler sunar. Her olayın `_id`'si, o olaydan sonra devam etmek için geri verilebilen bir resume token'dır; sunucu, olay olmadığında periyodik high-watermark token'ları üretir, böylece boşta duran tüketiciler de ilerleyebilir. Oplog sınırlı boyutlu bir koleksiyondur; işlemi üzerine yazılmış bir token'dan artık devam edilemez: MySQL'deki temizlemeyle aynı kayıp konum sonucu. Update olayları varsayılan olarak yalnızca değişen alanları taşır. `updateLookup` seçeneği tam belgeyi ekler, ama bu, o update'in ürettiği versiyon değil, olay işlendiği andaki güncel majority-committed versiyondur; dolayısıyla art arda iki hızlı update, ikisi de ikincinin belgesini taşıyarak gelebilir. MongoDB 6.0'dan beri koleksiyonlar önceki ve sonraki görüntüleri saklayabilir (`changeStreamPreAndPostImages`); bunlar, kendi süre dolumuyla ek depolama pahasına kesin görüntüler verir. Sharded bir kümede `mongos` her shard'da bir akış açar ve bunları birleştirir.
+
+### SQL Server, DynamoDB ve Cassandra
+
+SQL Server'ın CDC özelliği üretici tarafında log tabanlı, tüketici tarafında sorgu tabanlıdır. Bir capture job, transaction log'unu replikasyon log reader'ı aracılığıyla okur ve değişiklikleri tablo başına değişiklik tablolarına yazar; tüketiciler bu tabloları LSN aralığına göre sorgular. Job'un varsayılanları 5 saniyelik bir yoklama aralığı ve 4.320 dakikalık, yani üç günlük bir temizlik saklama süresi olarak belgelenmiştir; bu sürenin ardından değişiklik satırları silinir. Tüketiciler iş tablosunu değil, eksiksiz ve commit sıralı bir değişiklik tablosunu yoklar; bu, her değişikliği iki kez yazma pahasına commit zamanı boşluğunu önler.
+
+DynamoDB Streams, yönetilen bir anahtar-değer deposu için yerel CDC'dir. AWS, her değişikliğin akışta tekrar olmadan bir kez göründüğünü, her öğenin kayıtlarının o öğeye yapılan değişikliklerle aynı sırada göründüğünü ve kayıtların 24 saat saklandığını belgeler. Sıra tablo başına değil öğe başınadır ve akış shard'lara bölünmüştür; 24 saatlik saklama, her tüketicinin kesinti bütçesidir.
+
+Cassandra, tek bir lider olmadan CDC'nin neye benzediğini gösterir. `cdc_enabled` açıkken ve bir tablo `cdc = true` ile işaretlendiğinde, her düğüm commit-log segmentlerini bir `cdc_raw` dizinine hard link olarak bağlar ve her segmentin ne kadarının dayanıklı olduğunu bir index dosyasına kaydeder. Her replika aldığı mutation'ları loglar; dolayısıyla her düğümü okuyan bir tüketici her yazmayı replikasyon faktörü kadar kez görür ve replikalar arasında yazma zaman damgaları dışında bir sıra yoktur; tekilleştirmeyi ve sırayı tüketicinin kendisi çözmelidir. Tüketiciler geride kalır ve `cdc_total_space` ile ayrılan alan dolarsa, dokümantasyon CDC etkin tablolara yazmaların reddedileceği uyarısını yapar. Geride kalan bir tüketiciden gelen geri baskı, kaynakta yazma erişilemezliğine dönüşür; PostgreSQL'deki disk dolmasıyla aynı bağımlılık, farklı bir biçimde.
+
+## Hata Modları ve Operasyon
+
+CDC hataları iki gruba ayrılır: yakalama süreci durur ve kaynak zarar görür, ya da pipeline çalışmaya devam eder ve türetilmiş veri sessizce ayrışır. İkincisi daha kötüdür, çünkü varsayılan olarak hiçbir şey onun için alarm üretmez.
+
+### Slot Saklaması Primary'yi Doldurur
+
+Tetikleyici: yakalama süreci, slot'u yerinde dururken okumayı bırakır; bir çökme döngüsü, bir kimlik bilgisi değişikliği, yayımlamayı engelleyen bir aşağı akış kesintisi ya da slot'unu kimsenin silmediği hizmetten kaldırılmış bir pipeline nedeniyle. Daha sinsi bir tetikleyici boşta duran bir kaynaktır: yakalanan veritabanı hiç yazma almazken aynı PostgreSQL sunucusundaki diğer veritabanları alıyorsa, tüketici hiç olay almaz, daha yeni bir konumu hiç onaylamaz ve slot diğer veritabanlarının ürettiği WAL'i sabitler. Belirtiler: tablo boyutları büyümezken WAL birimi büyür; dolarsa primary yazmaları kabul etmeyi bırakır. Tespit: yukarıdaki sorgudan slot başına saklanan baytlar, `wal_status` ve `active` bayrağı; genel WAL saklama mekanizması ve terk edilmiş bir slot'un zaman çizelgesi [Lider Tabanlı Replikasyon](/distributed-systems/tr/data-management/replication/leader-based-replication/) sayfasındadır. Azaltma: `max_slot_wal_keep_size`'ın bir kesrinde alarm kurun, bu sınırı bilinçli belirleyin, bir pipeline'ı kaldırmanın parçası olarak slot'ları silin ve boşta duran kaynaklarda yakalama sürecinin konumunun ilerlemesi için periyodik olarak bir heartbeat satırı yazmasını sağlayın. Kurtarma: primary yer yüzünden kapalıysa ya disk ekleyin ya da slot'u silip yeniden snapshot'ı kabul edin.
+
+:::tip[Boşta duran bir kaynağın da trafiğe ihtiyacı vardır]
+Slot saklamasıyla ilgili en kafa karıştırıcı olaylar, sağlıklı ve güncel olan ama yoğun bir sunucudaki sessiz bir veritabanını yakalayan bir pipeline'ı içerir. Tüketici görebildiği her değişikliğe yetişmiştir, yine de saklanan WAL artar, çünkü onay yalnızca olaylar geldiğinde ilerler. Yakalama sürecinin birkaç saniyede bir güncellediği bir heartbeat tablosu ona onaylayacak olaylar verir; birçok CDC aracında tam da bunun için yerleşik bir seçenek vardır.
+:::
+
+### Kayıp Konum ve Sessiz Boşluk
+
+Tetikleyici: kaynak artık tüketicinin konumundan itibaren log'u tutmuyordur. Gürültülü versiyonu bir temizlemedir: MySQL binary log'u ya da MongoDB oplog'u konumun ötesine geçmiştir veya bir PostgreSQL slot'u saklama sınırı yüzünden geçersizleşmiştir ve yakalama süreci başlangıçta konumun mevcut olmadığını söyleyen bir hatayla düşer. Sessiz versiyonu, slot senkronizasyonu olmayan bir failover'dır; PostgreSQL 17 öncesinde bu varsayılan durumdur. Yeni primary'de slot yoktur ve eksik bir slot'u oluşturacak şekilde yapılandırılmış bir yakalama süreci bunu yeni primary'nin güncel konumunda yapar; eski primary'deki son onaylanmış konumu ile oluşturma anı arasında commit edilen her değişikliği sessizce atlar.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Old primary
+    participant B as Standby
+    participant C as Capture process
+    participant K as Output log
+    A->>C: changes up to LSN 500
+    C->>K: publish up to LSN 500
+    C->>A: confirm LSN 500
+    A->>B: WAL streamed to standby up to LSN 540
+    A->>C: changes 501 to 520 decoded, not yet published
+    Note over A: Old primary crashes
+    B->>B: promoted, no logical slot exists here
+    C->>B: reconnect, slot not found
+    C->>B: create new slot at current LSN 545
+    rect rgba(200, 0, 0, 0.12)
+        Note over C,K: Commits 501 to 540 never published, no error raised
+    end
+    B->>C: changes from LSN 545 onward
+    C->>K: publish from 545
+```
+*Slot senkronizasyonu olmayan bir failover: yakalama süreci slot'unu yeni primary'nin güncel konumunda yeniden oluşturur ve türetilmiş depolar aradaki her değişikliği sessizce kaçırır.*
+
+5. adımda yakalama süreci henüz yayımlamadığı decode edilmiş değişiklikleri tutmaktadır; bunlar eski primary'nin slot'uyla birlikte yok olur. 7-9. adımlar tehlikeli kısımdır: slot yalnızca eksiktir ve onu yeniden oluşturmak yeni bir pipeline'ın başlama biçimidir; dolayısıyla hiçbir şey bir failover'ı ilk başlangıçtan ayırmaz. Gölgeli pencere commit edilmiş, standby'a replike olmuş ve yeni primary'nin tablolarında bulunan ama akışta asla görünmeyecek değişiklikleri içerir; pipeline ise kendini sağlıklı olarak raporlar.
+
+:::danger[Mevcut bir pipeline'da slot'u asla otomatik oluşturmayın]
+Daha önce veri yayımlamış bir pipeline'da slot'unu eksik bulan bir yakalama süreci yeni bir slot oluşturmamalı, durup alarm vermelidir. Bir slot oluşturmak, son onaylanan konumdan bu yana her değişikliği sessizce atar. Aracı slot eksik olduğunda başarısız olacak şekilde yapılandırın, PostgreSQL 17 ve sonrasında failover slot'larını kullanın ve slot sürekliliğinin kanıtlanamadığı her failover'dan sonra türetilmiş depoları onarmak için yakalanan her tablonun incremental snapshot'ını alın.
+:::
+
+Sessiz versiyonu tespit etmek mutabakat (reconciliation) gerektirir, çünkü akış boşluğa dair hiçbir kanıt içermez: anahtar aralıkları üzerinden satır sayıları ve checksum'lar, kaynak ile her türetilmiş depo arasında bir takvime göre ve her failover'dan sonra karşılaştırılır; pipeline'ın ilk yayımlanan olayından sonra oluşturulmuş bir slot da bir uyarı işaretidir. Kurtarma, etkilenen her tablonun incremental snapshot'ıdır; onarılan satırların daha yeni değişikliklerin üzerine yazmaması için yeniyse uygula kuralıyla uygulanır.
+
+### Tekrarlar, Yeniden Oynatmalar ve Idempotent Olmayan Etkiler
+
+Tetikleyici: bir çökmeden sonra yakalama sürecinin yeniden başlaması, yalnızca son checkpoint'te kalıcı hâle getirilmiş bir slot konumu, onayı kaybolmadan önce başarılı olmuş bir yayımlama ya da daha eski bir offset'ten yeniden başlayan bir tüketici. Belirtiler: tüketici konuma göre uyguluyorsa türetilmiş satırlar doğrudur, ama olay başına tetiklenen yan etkiler (bir e-posta, bir webhook, bir sayaç artışı) iki kez gerçekleşir. Tespit: anahtar başına en yüksek konumu izleyen bir tüketicinin saydığı, bir topic içindeki tekrar eden kaynak konumları. Azaltma: her tüketicinin kaynak konumuna göre yeniyse uygula kuralını işletmesini sağlayın ve yan etkileri kaynak konumu ile tablodan türetilmiş bir idempotency anahtarı üzerinden geçirin. Kurtarma: durum için gerek yoktur; yan etkiler için telafi (compensation) gerekir.
+
+### Şema Değişiklikleri Pipeline'ı Bozar
+
+Tetikleyici: bir sütun silinir, yeniden adlandırılır ya da türü değişir veya bir migration bir tabloyu yeniden yazar. PostgreSQL'in akışı DDL taşımaz; dolayısıyla ilk işaret decode edilemeyen bir olay olabilir; MySQL yakalama araçları DDL'i binary log'dan ayrıştırır ve eski olayları decode etmek için bir şema geçmişi tutar. Belirtiler: deserialization hataları ve takılmış bir tüketici ya da yeniden adlandırılmış bir alanı sessizce düşüren bir tüketici. Tespit: schema registry uyumluluk hataları ve topic başına tüketici hata oranları. Azaltma: yakalanan tabloları yayımlanmış arayüzler olarak ele alın, genişlet-ve-daralt (expand-and-contract) migration'ları uygulayın (yeni sütunu ekleyin, geriye dönük doldurun, okuyucuları taşıyın, sonra eskisini silin) ve uyumluluğu bir registry'de zorunlu kılın. Kurtarma: tüketiciyi düzeltin, ardından başarısız olan en erken offset'ten yeniden işleyin.
+
+### Büyük Transaction'lar ve Toplu Güncellemeler
+
+Tetikleyici: bir backfill ya da migration tek bir transaction'da on milyonlarca satırı günceller veya toplu bir silme eski veriyi temizler. Logical decoding transaction'ı tamponlar ve diske taşırır, sonra commit'te on milyonlarca olayı bir anda salar. Belirtiler: commit'te sıçrayan gecikme, kaynakta spill dosyaları, taşan topic'ler ve aşırı yüklenmiş aşağı akış depoları. Tespit: `pg_stat_replication_slots` içindeki `spill_bytes` ve `spill_txns` (PostgreSQL 14 ve sonrası), topic başına tüketici gecikmesi ve en büyük transaction'ın boyutu. Azaltma: backfill'leri ayrı commit'lerle sınırlı parçalar hâlinde çalıştırın, aşağı akış kopyalarının ihtiyaç duymadığı temizlik işlerini yakalamanın dışında tutun ve aşağı akış depolarını [Geri Baskı](/distributed-systems/tr/resilience/flow-control/backpressure/) ile koruyun. Kurtarma: aşağı akış doygunluğunu izlerken patlamanın erimesine izin verin; toplu bir silmenin yayılması amaçlanmadıysa türetilmiş depoların yeniden oynatmaya değil, geri yüklemeye ihtiyacı vardır.
+
+### Saf Bir İlk Yüklemeden Zamanda Yolculuk
+
+Tetikleyici: akış devam ederken sıradan bir sorguyla alınan ve tutarlı bir konum ya da watermark olmadan birleştirilen bir snapshot; böylece `t` anında okunup geç yayımlanan bir satır, `t`'den sonra commit edilmiş bir değişikliğin üzerine yazar. Belirtiler: ara sıra kaynaktakinden eski türetilmiş satırlar. Tespit: anahtara göre mutabakat. Azaltma: tutarlı bir geçiş ya da watermark ile parçalama. Kurtarma: snapshot'ı doğru biçimde yeniden çalıştırın.
+
+| Hata | Belirti | Tespit | Azaltma |
+|---|---|---|---|
+| Slot saklaması | WAL birimi büyür, disk dolunca primary durur | Slot başına saklanan baytlar, `wal_status`, `active` | Saklama sınırı, alarmlar, boşta duran kaynaklar için heartbeat, kullanılmayan slot'ları silme |
+| Temizlenmiş konum | Yakalama başlangıçta düşer, konum mevcut değil | Connector hatası, saklama süresinden uzun kapalı kalan tüketici | En kötü kesintiden uzun saklama, daha hızlı yeniden snapshot |
+| Failover boşluğu | Görünür bir şey yok, türetilmiş depolar sessizce değişiklik kaçırır | Mutabakat, pipeline'dan yeni slot | Failover slot'ları, eksik slot'ta başarısız olma, incremental yeniden snapshot |
+| Tekrarlar | Tekrarlanan yan etkiler | Anahtar başına tekrar eden konumlar | Yeniyse uygula, konumlardan türetilen idempotency anahtarları |
+| Şema değişikliği | Deserialization hataları ya da düşen alanlar | Registry kontrolleri, tüketici hataları | Genişlet-ve-daralt migration'ları, uyumluluk kuralları |
+| Toplu transaction | Commit'te gecikme sıçraması, aşağı akış taşması | `spill_bytes`, topic gecikmesi | Parçalı backfill'ler, dışlamalar, geri baskı |
+| Saf ilk yükleme | Eski değerler yenilerin üzerine yazar | Kaynak versiyonlarına karşı mutabakat | Tutarlı geçiş ya da watermark'lar |
+
+## CDC Ne Zaman Doğru Senkronizasyon Mekanizmasıdır
+
+Bir veritabanı kayıt sistemi olarak kalırken diğer sistemlerin verisinin bir kısmının eksiksiz ve sıralı bir kopyasını tutması gerektiğinde log tabanlı CDC kullanın: her yazanı yansıtması gereken cache'ler ve arama index'leri, sürekli yüklenen ambar tabloları, okuma modelleri ve yeni bir depoyu geçişe (cutover) kadar senkron tutan kesintisiz migration'lar. Outbox deseni için de güvenli taşıma yoludur. Yalnızca pipeline'ın sahipleri kaynağın replikasyon mekanizmasını işletebiliyorsa kullanın: slot'ları ya da saklamayı izleyebiliyor, failover'ı planlayabiliyor ve mutabakat çalıştırabiliyorsa.
+
+Ham tablo CDC'sini farklı ekiplerin sahip olduğu servisler arasındaki arayüz olarak kullanmayın; bunun yerine tasarlanmış olayları bir outbox üzerinden yayımlayın ve outbox'ı yakalayın. Tüketicilerin yazmayla senkron tutarlılığa ihtiyaç duyduğu durumlarda, örneğin türetilmiş bir index'te benzersizlik kuralını zorlamak ya da bir kullanıcıya konum token'ı olmadan kendi yazmasını göstermek gerektiğinde, CDC kullanmayın; gecikme yapısaldır. Üretici niyeti doğrudan yayabilecekken iş niyetini birkaç tablodaki satır değişikliklerinden yeniden kurmak için kullanmayın. Disk payı, saklama ya da failover araçları takılmış bir tüketiciyi kaldıramayan bir veritabanında, bir saklama sınırı ve hızlı bir yeniden snapshot yolu yoksa, etkinleştirmeyin; çünkü yukarıdaki hata modları bir pipeline problemini bir kaynak kesintisine ya da sessiz bir boşluğa dönüştürür. Ve bir CDC akışını eksiksiz bir geçmiş olarak görmeyin: ilk snapshot'ıyla başlar ve ne kadarının hayatta kalacağını, anahtar başına yalnızca son durumu tutan [Log Compaction](/distributed-systems/tr/data-processing/hybrid-architectures/log-compaction/) gibi aşağı akış saklama politikaları belirler.
+
+CDC ile sıkça karıştırılan komşular şunlardır: veritabanı replikasyonu aynı log'u aynı veritabanının başka bir kopyasına uygular; CDC olaylarını taşıyan commit log'un kendi sözleşmesi vardır; yeniden oynatmayla yeniden işleme, CDC'nin besleyebildiği [Kappa Mimarisi](/distributed-systems/tr/data-processing/hybrid-architectures/kappa-architecture/)'dir; en yaygın açık kaynak uygulamanın connector çerçevesi ve topic düzeni ise [Debezium](/distributed-systems/tr/data-processing/hybrid-architectures/debezium/) sayfasındadır.
+
+## İleri Okuma
+
+- Andreas Andreakis ve Ioannis Papapanagiotou, *DBLog: A Watermark Based Change-Data-Capture Framework*, arXiv:2010.12597, 2020.
+- Shirshanka Das vd., *All Aboard the Databus! LinkedIn's Scalable Consistent Change Data Capture Platform*, ACM Symposium on Cloud Computing (SoCC), 2012.
+- PostgreSQL Global Development Group, *Logical Decoding* ve *Logical Replication Failover*, PostgreSQL 17 dokümantasyonu.
+- MongoDB, *Change Streams*, MongoDB Manual.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017, bölüm 11 (değişiklik verisi yakalama ve olay log'ları).
