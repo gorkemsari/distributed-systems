@@ -1,6 +1,299 @@
 ---
 title: "Debezium: Pratik Veritabanı CDC Uygulaması"
-description: ""
-sidebar:
-  order: 6
+description: Debezium'un veritabanı log'larını Kafka topic'lerine nasıl çevirdiği, tuttuğu offset, şema geçmişi ve slot durumu, snapshot ve sinyaller ve üretimdeki hataları.
+lastUpdated: 2027-01-01
 ---
+
+Debezium; PostgreSQL, MySQL, MariaDB, MongoDB, SQL Server, Oracle, Db2 ve diğer veritabanlarının replikasyon log'larını okuyup commit edilen her satır değişikliğini yapılandırılmış bir olay olarak yayımlayan açık kaynaklı bir değişiklik verisi yakalama (change data capture, CDC) platformudur. Ortak bir çekirdeği paylaşan bir source connector kümesidir: her connector kendi veritabanının replikasyon protokolünü konuşur, çekirdek ise snapshot'ları, olay zarflarını (envelope), şema takibini, heartbeat'leri, sinyalleri ve konum muhasebesini her veritabanı için aynı biçimde yürütür. Kurulumların çoğu connector'ları Kafka ile dış sistemler arasında veri taşıyan Kafka Connect çatısı içinde çalıştırır; böylece bir tablonun değişiklikleri bir Kafka topic'i olarak görünür. Aynı connector'lar başka mesajlaşma sistemlerine yayımlayan Debezium Server içinde ya da bir Java uygulamasına kütüphane olarak gömülü biçimde de çalışabilir.
+
+Log tabanlı CDC'nin genel mekanizması, garantileri ve veritabanı tarafındaki hata modları (polling'in commit zamanı boşluğu, değişiklik akışı sözleşmesi, tutarlı ve watermark tabanlı snapshot devirleri, replikasyon slot'u retention'ı, failover boşlukları) [Değişiklik Verisi Yakalama (CDC)](/distributed-systems/tr/data-processing/hybrid-architectures/change-data-capture/) sayfasında anlatılır. Bu sayfa, Debezium'un bu mekanizmanın üstüne ne eklediği ve bunun bedeliyle ilgilidir: durumunu nerede sakladığı, bir değişikliğin log'dan topic'e nasıl ilerlediği, olayın ve topic düzeninin neye benzediği, snapshot'ların ve sinyallerin nasıl yönetildiği ve bir Debezium hattının veritabanıyla hiç ilgisi olmayan biçimlerde nasıl bozulduğu.
+
+Asıl denge, operasyonel kaldıraç ile üç sisteme dağılmış durum arasındadır. Debezium, bir veritabanının özel log'unu özel kod yazmadan; devam ettirilebilir konumlara, artımlı snapshot'lara ve transaction işaretlerine sahip, belgelenmiş bir olay biçimine çevirir; açık kaynak dünyasında varsayılan tercih olmasının nedeni budur. Karşılığında çalışan bir hattın doğruluğu, üç farklı yerdeki üç durum parçasına bağlıdır: kaynak veritabanının tuttuğu bir konum (bir replikasyon slot'u ya da saklanan bir binary log), Connect cluster'ına ait bir Kafka topic'ine kaydedilen bir konum ve birçok veritabanı için başka bir Kafka topic'ine kaydedilen bir şema geçmişi. Debezium olaylarının çoğu, bu üçünden birinin diğerleriyle uyumunu yitirmesidir.
+
+```mermaid
+flowchart LR
+    DB[("Source database")] -->|"replication protocol"| CONN
+    subgraph CW["Kafka Connect worker"]
+        CONN["Debezium connector task"] --> CONV["Converter and SMTs"]
+        CONV --> PROD["Connect producer"]
+    end
+    PROD --> DATA["Change topics: prefix.schema.table"]
+    PROD --> OFF[("Connect offsets topic")]
+    CONN --> HIST[("Schema history topic")]
+    CONN --> HB["Heartbeat and transaction topics"]
+    CONN -.->|"flush confirmed position"| DB
+    DATA --> SINK["Consumers and sink connectors"]
+```
+*Kafka Connect içinde bir Debezium connector'ı: değişiklik olayları, offset'ler ve şema geçmişi üç farklı Kafka topic'inde yaşar ve kaynak konum veritabanına ancak offset'ler commit edildikten sonra onaylanır.*
+
+Kesikli oku takip edin: veritabanının log'u silebileceğini öğrendiği tek yol odur ve bu yol değişiklik topic'lerinden değil, offset topic'inden başlar. Değişiklik topic'leri üründür; offset topic'i ve şema geçmişi topic'i ise hattın onlarsız çalışamayacağı iç durumdur ve ikisinden birini kaybetmek, kaynak konumu kaybetmekle aynı etkiyi yaratır. Arama index'lerine ya da veri ambarlarına yazan sink connector'lar dahil tüketiciler yalnızca değişiklik topic'lerini görür.
+
+## Bir Connector'ın İçi: Log Okumasından Commit Edilmiş Offset'e
+
+Kafka Connect'teki bir Debezium connector'ının iki parçası vardır. Connector sınıfı yapılandırmayı doğrular ve kaç task çalıştırılacağına karar verir; task ise veriyi gerçekten okuyan ve Connect cluster'ındaki bir JVM süreci olan tek bir worker'a yerleştirilen birimdir. PostgreSQL ve MySQL connector'ları her zaman tek bir task çalıştırır, çünkü tek bir sıralı log'u tek bir replikasyon bağlantısı üzerinden okurlar ve izlenecek tam olarak bir konum vardır; `tasks.max` değerini birden büyük yapmak onları paralelleştirmez. SQL Server connector'ı, bir sunucudaki birden fazla veritabanını yakaladığında her veritabanı için bir task olmak üzere birden fazla task kullanabilir. Kapasite planlaması açısından sonuç nettir: tek bir tablonun değişiklik throughput'u, Connect cluster'ı ne kadar büyük olursa olsun, tek bir worker'daki tek bir task ile sınırlıdır.
+
+### Kayıt Yolu ve Offset Protokolü
+
+Task içinde bir streaming thread'i veritabanının replikasyon akışını okur, her değişikliği çözer (decode) ve bir olayı, kapasitesi `max.queue.size` kayıt olan (güncel sürümlerde varsayılan 8.192) bellek içi bir kuyruğa koyar. Kafka Connect, task'ın `poll()` metodunu bir döngü içinde çağırır ve her çağrı en fazla `max.batch.size` kayıt (varsayılan 2.048) boşaltır. Her kayıt, veritabanı konumunu tutan küçük bir eşleme olan bir source offset taşır (PostgreSQL için değişikliğin ve transaction'ının log sequence number'ı, LSN; MySQL için binary log dosyası, konum ve GTID kümesi). Connect kayıtları converter'dan ve connector üzerinde yapılandırılmış kayıt başına fonksiyonlar olan single message transform'lardan (SMT) geçirip producer'ına verir. Periyodik olarak, her `offset.flush.interval.ms` süresinde (Kafka Connect'te varsayılan 60 saniye), worker belirli bir noktaya kadarki tüm kayıtların Kafka tarafından onaylanmasını bekler ve ardından o connector için en son source offset'i offset topic'ine yazar. Connect, task'ın commit kancasını ancak bu yazma başarılı olduktan sonra çağırır ve PostgreSQL connector'ı sunucuya, replikasyon protokolü üzerinden slot'un commit edilmiş LSN'e ilerleyebileceğini ancak orada söyler (`flush.lsn.source` ile kontrol edilir, varsayılanı true).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DB as PostgreSQL slot
+    participant T as Debezium task
+    participant Q as Change event queue
+    participant W as Connect worker
+    participant K as Kafka brokers
+    DB->>T: change at LSN 1000
+    T->>Q: enqueue event, offset LSN 1000
+    W->>Q: poll, up to max.batch.size records
+    W->>K: produce change records
+    K-->>W: acks for records up to LSN 1000
+    Note over W: offset.flush.interval.ms elapses
+    W->>K: write offset LSN 1000 to offsets topic
+    K-->>W: offset write acknowledged
+    W->>T: commit hook
+    T->>DB: confirm flushed LSN 1000
+    Note over DB: WAL before the slot position may now be recycled
+```
+*Bir PostgreSQL connector'ından geçen tek bir değişiklik. Veritabanına WAL'ı serbest bırakması ancak 11. adımda, değişiklik Kafka'ya ulaştıktan (5. adım) ve offset'i kalıcı hâle geldikten (8. adım) sonra söylenir.*
+
+4 ile 11 arasındaki adımların sırası, doğruluk argümanının tamamını taşır. `P_pub` Kafka'nın kayıtlarını onayladığı en yüksek konum, `P_off` offset topic'inde saklanan konum, `P_src` ise veritabanına onaylanan konum olsun. Protokol her an `P_src <= P_off <= P_pub` koşulunu korur: bir offset ancak kayıtları onaylandıktan sonra yazılır, kaynak da ancak offset yazıldıktan sonra onaylanır. Dolayısıyla herhangi bir noktadaki bir çökme, yeniden başlayan task'ı yayımlanan konumda ya da onun gerisinde duran bir saklı offset'le ve log'u en az o noktadan itibaren hâlâ saklayan bir kaynakla bırakır; task bir değişiklik aralığını yeniden okur ve yeniden yayımlar, ama hiçbirini atlamaz. Protokolün veremediği şey exactly-once çıktıdır: çökme anında `P_off` ile `P_pub` arasında kalan her şey iki kez yayımlanır.
+
+### Exactly-Once Source Desteği
+
+Kafka 3.3 ile gelen KIP-618, Kafka Connect'in bir source task'ının kayıtlarını ve offset'lerini tek bir Kafka transaction'ı içinde yazmasını sağlar. Worker'ların (ara bir `preparing` adımı üzerinden) `exactly.once.source.support=enabled` ayarına geçirilmesi gerekir; bir connector da garantiyi karşılayamıyorsa doğrulamada başarısız olması için `exactly.once.support=required` ayarlayabilir. Transaction'larla `P_off` ve `P_pub` atomik olarak birlikte ilerler; bir çökme açık transaction'ı iptal eder ve `read_committed` izolasyonuyla okuyan tüketiciler, offset'leri saklanmamış kayıtları hiçbir zaman görmez. Debezium bu desteği 2.x serisinde connector connector ekledi; örneğin PostgreSQL dokümantasyonu desteğin streaming aşamasını kapsadığını, snapshot'ları kapsamadığını belirtir. Buna güvenmeden önce tam olarak kullandığınız connector'ın ve sürümün dokümantasyonunu kontrol edin ve tüketicileri her durumda idempotent tutun: garanti Kafka topic'inde biter ve dış bir depoya yazan bir tüketici, CDC sayfasındaki apply-if-newer kuralında anlatıldığı gibi kaynak konumuna göre uygulama yapmadıkça yeniden at-least-once'a döner. Genel transactional mekanizma [Exactly-Once Semantiği](/distributed-systems/tr/case-studies/apache-kafka/exactly-once-semantics/) sayfasında anlatılır.
+
+### Sayısal Örnek: Tekrarlar, Retention Gecikmesi ve Kuyruk Belleği
+
+Aşağıdaki sayılar örnek amaçlıdır. Saniyede 5.000 satır değişikliği yakalayan, zarf ve before-image dahil ortalama serileştirilmiş olayı 2 KB olan ve kaynağı tüm veritabanlarında toplam 20 MB/s WAL yazan bir PostgreSQL connector'ı varsayalım.
+
+Varsayılan 60 saniyelik offset flush aralığıyla offset topic'i, yayımlamanın 60 saniye artı flush'ın onayları beklediği süre kadar gerisinde kalabilir. Bir flush'tan hemen önceki bir çökme `5,000 * 60 = 300,000` olaya, yaklaşık 600 MB'a kadar yeniden oynatmaya yol açar ve her tüketici bunları tekrar olarak emmek zorundadır. Bu aynı zamanda slot'un Kafka'nın zaten tuttuğu şeyin bir dakikaya kadar gerisinde onaylandığı anlamına gelir; dolayısıyla kaynak, hattın gerçekte ihtiyaç duyduğunun ötesinde yaklaşık `20 MB/s * 60 s = 1.2 GB` WAL saklar. Sağlıklı bir hatta bu, diske kıyasla gürültüdür; ama saklanan WAL için kurulacak her alarm eşiğinin tolere etmesi gereken taban da budur. Aralığı 10 saniyeye indirmek, en kötü durumdaki yeniden oynatmayı 50.000 olaya, fazladan retention'ı 200 MB'a düşürür; bedeli altı kat daha fazla offset yazmasıdır ve tek bir connector için bu ihmal edilebilir düzeydedir.
+
+Bellek içi kuyruk, task'ın tamponlamasını sınırlar. Her biri yaklaşık 2 KB olan 8.192 olayla dolu bir kuyruk task başına kabaca 16 MB tutar ve bu zararsızdır; ama büyük metin ya da JSON sütunları olan bir tablo ortalama olayı 200 KB'a çıkarabilir ve o zaman dolu bir kuyruk tek bir JVM içinde 1,6 GB eder. Debezium'un `max.queue.size.in.bytes` ayarı kuyruğu sayı yerine boyutla sınırlar ve geniş satırlar için kullanılması gereken ayar budur.
+
+Throughput'un tek task tarafından belirlenen bir tavanı vardır. Serileştirme, SMT'ler ve üretim birlikte tek bir thread'de olay başına 100 mikrosaniye tutuyorsa task saniyede 10.000 olay civarında tıkanır; bu, varsayılan yükün iki katıdır. Kararlı durumda rahattır, ama beş milyon satırı tek seferde commit eden bir toplu güncellemenin boşaltılması yaklaşık 500 saniye sürer; bu sırada `MilliSecondsBehindSource` sekiz dakikaya doğru tırmanır ve her tüketici aynı gecikmeyi görür.
+
+## Değişiklik Olayı: Zarf, Anahtarlar, Topic'ler ve Tipler
+
+Her Debezium connector'ı aynı zarfı üretir ve tüketicilerin farklı veritabanlarındaki tabloları tek bir kod yoluyla işleyebilmesini sağlayan budur. Kaydın anahtarı (key), satırın primary key'idir; her key sütunu için bir alan içeren bir yapı olarak gelir. Primary key'i olmayan tablolar, `message.key.columns` kullanılacak sütunları belirtmedikçe null key'li kayıtlar üretir; null key ise Kafka'nın o tablonun değişikliklerini satır başına hiçbir sıralama olmadan partition'lara dağıtması demektir. Kaydın değeri (value) zarftır.
+
+| Alan | İçerik | Notlar |
+|---|---|---|
+| `before` | Değişiklikten önceki satır durumu | Yalnızca kaynağın eski değerleri logladığı ölçüde bulunur (PostgreSQL'de replica identity, MySQL'de `binlog_row_image`) |
+| `after` | Değişiklikten sonraki satır durumu | Silmelerde null |
+| `source` | Connector adı, veritabanı, şema, tablo, kaynak konum, commit zaman damgası, snapshot bayrağı | Konum alanları veritabanına göre değişir: PostgreSQL'de `lsn` ve `txId`, MySQL'de `file`, `pos`, `gtid` |
+| `op` | `c` oluşturma, `u` güncelleme, `d` silme, `r` snapshot okuması, `t` truncate, `m` logical decoding mesajı | Truncate'ler varsayılan olarak atlanır (`skipped.operations=t`) |
+| `ts_ms` | Connector'ın olayı işlediği zaman | Commit zamanı değildir; o `source.ts_ms` alanıdır |
+| `transaction` | Transaction kimliği, toplam sıra, tablo içindeki sıra | Yalnızca `provide.transaction.metadata=true` ile |
+
+Tablodaki iki ayrıntı tüketici hatalarının çoğuna yol açar. Üst düzeydeki `ts_ms` connector'ın işleme zamanı, `source.ts_ms` ise veritabanının commit zamanıdır; aradaki fark yakalama gecikmesidir ve olay zamanı pencerelerinde yanlış olanı kullanmak [Olay Zamanı ve İşlem Zamanı](/distributed-systems/tr/data-processing/stream-processing/event-time-vs-processing-time/) sayfasında anlatılan hatadır. Ayrıca bir silme iki kayıt üretir: `before` dolu ve `after` null olan silme olayı ve `tombstones.on.delete` true olduğu sürece (varsayılan) ardından gelen bir tombstone, yani aynı key'e ve null değere sahip bir kayıt. Tombstone, compacted bir topic'in o key'e ait tüm kayıtları sonunda silebilmesi için vardır; mekaniği [Log Compaction](/distributed-systems/tr/data-processing/hybrid-architectures/log-compaction/) sayfasındadır. Her değeri null kontrolü yapmadan deserialize eden tüketiciler ilk tombstone'da çöker.
+
+### Topic Düzeni ve Şemalar
+
+Yakalanan her tablo kendi topic'ini alır; adı `topic.prefix` ile şemanın (ya da veritabanının) ve tablonun birleşimidir, örneğin `orders.public.order_lines`. `topic.prefix` aynı zamanda connector'ın mantıksal sunucusunu offset'lerde, metriklerde ve heartbeat topic'inde adlandırır; bu nedenle kaynak başına benzersiz olmalı ve çalışan bir hat için asla değişmemelidir. Bu adı Debezium 2.0 getirdi ve eski `database.server.name` ayarının yerini aldı. Her olay primary key ile anahtarlandığı için bir satıra ait tüm değişiklikler commit sırasıyla tek bir partition'a düşer; CDC sözleşmesinin vaat ettiği anahtar başına sıralama budur. Tablolar arasında ya da bir tablonun partition'ları arasında sıra yoktur.
+
+Zarfın biçimi tablonun sütunlarından türetilir; dolayısıyla veritabanındaki her şema değişikliği olay şemasını da değiştirir. Kafka Connect'in JSON converter'ı şemalar açıkken kullanıldığında her mesaj tam şemasını satır içinde taşır ve bu çoğu zaman verinin kendisinden büyüktür. Üretim hatları, her sürümü bir kez saklayan ve uyumluluk kurallarını zorlayan bir schema registry ile birlikte Avro, Protobuf ya da JSON Schema kullanır; bu konu [Şema Evrimi ve Schema Registry](/distributed-systems/tr/communication/async-messaging/schema-evolution-registry/) sayfasında anlatılır. Registry uyumluluk kontrolleri, bir migration'ın tüketicileri bozmak üzere olduğunun en erken uyarısıdır.
+
+Tip eşlemesi, Debezium'un sadakatinin sürprize dönüştüğü yerdir. Varsayılan `decimal.handling.mode=precise`, `NUMERIC` ve `DECIMAL` sütunlarını Connect'in `Decimal` mantıksal tipiyle kodlar; bu, ölçeklenmemiş değeri tutan bir byte dizisidir ve ölçek şemada bulunur. JSON'u şema olmadan okuyan bir tüketici sayı yerine base64 bir string görür. `double` modu hassasiyet kaybettirir, `string` modu ise kesindir ama tipsizdir. Zaman sütunlarının da kendi `time.precision.mode` ayarı vardır. Bunları ilk tüketici yazılmadan önce hat başına seçin, çünkü sonradan değiştirmek her olayın şemasını değiştirir.
+
+### Transaction Sınırları ve Heartbeat'ler
+
+`provide.transaction.metadata=true` ile connector, her transaction için `topic.prefix.transaction` adlı bir topic'e bir `BEGIN` ve bir `END` olayı yazar; `END` olayı, transaction'ın tablo başına kaç değişiklik olayı ürettiğini listeler. Her değişiklik olayı da transaction kimliğini, tüm transaction içindeki konumunu (`total_order`) ve o transaction'ın kendi tablosuna ait olayları arasındaki konumunu (`data_collection_order`) taşır. Tablolar arası transaction atomikliğine ihtiyaç duyan bir tüketici, olayları `END` olayındaki sayılara ulaşılana kadar transaction kimliğine göre tamponlar ve ardından transaction'ın tamamını uygular. CDC sayfasının, bir şey sınırları açıkça taşımadıkça atomikliğin fan-out'tan sağ çıkmadığını söylerken kastettiği mekanizma budur; Debezium sınırları taşır, ama tamponlama ve bir topic diğerinin çok gerisindeyken ne yapılacağı kararı tüketicinin işi olarak kalır.
+
+Heartbeat'ler boşta kalan kaynağın retention problemini çözer. `heartbeat.interval.ms` sıfırdan büyük olduğunda (varsayılan 0 heartbeat'leri kapatır) connector, topic prefix'inin önüne `__debezium-heartbeat.` eklenmiş bir topic'e periyodik olarak bir kayıt yayımlar; bu kayıt güncel offset'i taşır ve böylece yakalanan hiçbir tablo değişmediğinde bile Connect'in offset commit etmesini, connector'ın da bir slot konumu onaylamasını sağlar. Ancak yakalanan veritabanı boştayken aynı PostgreSQL sunucusundaki başka veritabanları WAL yazıyorsa bu tek başına yetmez, çünkü slot çözülebilir hiçbir değişiklik görmez. Bu durum için `heartbeat.action.query` her heartbeat'te bir ifade çalıştırır; tipik olarak publication'a dahil tek satırlık bir heartbeat tablosunu günceller. Bu, yakalanan veritabanında bir değişiklik üretir ve slot'un ilerlemesini sağlar.
+
+:::tip[Heartbeat'ler aynı zamanda tazelik sondasıdır]
+Connector'ın kendisinin güncellediği bir heartbeat tablosu ucuz bir uçtan uca gecikme ölçümü sağlar: her aşağı akış deposunda görünen en son heartbeat satırının yaşı, her tüketici aşaması dahil hattın gerçek bayatlığıdır. `MilliSecondsBehindSource` bunu gösteremez, çünkü connector'da durur.
+:::
+
+## Pratikte Snapshot'lar: Modlar, Kilitler ve Sinyaller
+
+Debezium'un snapshot davranışı; ilk başlatmada, uzun bir kesintiden sonraki yeniden başlatmada ve bir tablo eklendiğinde ne olacağını belirler ve bunun büyük kısmı `snapshot.mode` ile sinyal mekanizması tarafından kontrol edilir.
+
+### Başlangıç Kararları ve Snapshot Modları
+
+Bir connector başlarken offset topic'inde kendi connector adı ve mantıksal sunucusu altında bir offset arar, ardından snapshot alıp almayacağına ve streaming'e nereden başlayacağına karar verir. PostgreSQL connector'ı şu değerleri kabul eder: `initial` (varsayılan: offset yoksa snapshot al, sonra stream et), `always` (her başlatmada snapshot), `initial_only` (snapshot al ve dur), `no_data` (şemayı ve konumu kaydet ama satır yayımlama; kullanımdan kaldırılan `never` değerinin yerini aldı) ve `when_needed` (offset yoksa ya da saklı konum sunucuda artık mevcut değilse snapshot al). MySQL connector'ı aynı aileye ek olarak, kaybolmuş bir şema geçmişini yeniden kuran bir kurtarma moduna sahiptir; bu mod eski sürümlerde `schema_only_recovery`, yenilerinde `recovery` adını taşır. `custom` modu ise kararı bir gerçekleme sınıfına bırakır.
+
+```mermaid
+flowchart TD
+    S["Connector starts"] --> O{"Offset stored for this connector?"}
+    O -->|"no"| M1{"snapshot.mode"}
+    M1 -->|"initial, when_needed, always"| SNAP["Snapshot tables, then stream from snapshot position"]
+    M1 -->|"no_data"| NOW["Stream from current position, no existing rows"]
+    O -->|"yes"| A{"Position still retained by source?"}
+    A -->|"yes"| M2{"snapshot.mode"}
+    M2 -->|"always"| SNAP
+    M2 -->|"others"| RES["Resume streaming from stored offset"]
+    A -->|"no"| M3{"snapshot.mode"}
+    M3 -->|"when_needed"| SNAP
+    M3 -->|"others"| FAIL["Fail with position unavailable error"]
+```
+*Bir Debezium connector'ının başlangıçta snapshot, devam etme ve başarısızlık arasında nasıl seçim yaptığı. Olaylarda önemli olan dal sağ alttakidir.*
+
+Sağ alttaki dal bilinçli bir tasarımdır: varsayılan `initial` modunda konumu silinmiş bir connector, bir boşluğu sessizce atlamak yerine yüksek sesle başarısız olur ve doğru varsayılan budur. `when_needed` aynı durumu otomatik bir tam yeniden snapshot'a çevirir; bu, anahtar bazında idempotent uygulama yapan tüketiciler için güvenli, büyük bir veritabanı için ise pahalıdır. Yani doğrulukla değil, kimin uyandırılacağıyla ilgili bir seçimdir. Mevcut bir hatta kullanıldığında tehlikeli olan `no_data` dalıdır: offset'lerini kaybetmiş ve `no_data` ile başlayan bir connector hiçbir hata vermeden güncel konumdan stream etmeye başlar; bu, CDC sayfasında yeniden oluşturulan bir replikasyon slot'unun yol açtığı sessiz boşluğun aynısıdır.
+
+İlk snapshot'ın kendisi tutarlı snapshot devrini izler. MySQL'de connector, global read lock'u yalnızca binary log konumunu ve tablo yapılarını okuyacak kadar tutar, ardından bırakır ve satırları consistent-snapshot transaction'ı içinde tarar. Amazon RDS ve Aurora'da olduğu gibi global read lock'a izin verilmeyen yerlerde tablo düzeyinde kilitlere geri düşer; bu kilitler satır taraması bitene kadar tutulur ve dolayısıyla yakalanan tablolara yazmaları çok daha uzun süre engeller. PostgreSQL'de connector, snapshot'ı slot'un başlangıç konumuyla eşleşen bir transaction içinde okur ve okumanın gerektirdiğinin ötesinde tablo kilidi almaz. `snapshot.max.threads` değerini birden büyük yapmak birden fazla tabloyu paralel okur; bu snapshot'ı kısaltır ama kaynak üzerindeki yükünü katlar.
+
+### Artımlı Snapshot'lar ve Sinyal Kanalı
+
+Artımlı snapshot'lar (incremental snapshot), Debezium'un CDC sayfasında anlatılan watermark'lı parçalı devir yönteminin gerçeklemesidir: tablolar primary key sırasıyla `incremental.snapshot.chunk.size` satırlık (varsayılan 1.024) parçalar hâlinde okunur, her parça connector'ın daha sonra log'da tanıdığı iki watermark yazmasıyla çevrelenir ve pencere içindeki bir değişiklikle çakışan parça satırları düşürülür. Debezium'un eklediği şey kontrol düzlemidir. Operatörler sinyal gönderir ve birincil kanal, kaynak veritabanında `signal.data.collection` ile adlandırılan; bir kimlik, bir sinyal tipi ve bir JSON yükü için sütunları olan bir sinyal tablosudur. Connector bu tabloya yapılan insert'leri log'da görür; bu yüzden tablo yakalamaya (PostgreSQL için publication'a) dahil olmalıdır. Diğer kanallar `signal.enabled.channels` ile açılabilir: bir Kafka topic'i, bir dosya ya da JMX.
+
+```sql
+-- Ask the connector to incrementally re-snapshot two tables.
+-- Rows are read in primary-key order, chunk by chunk, while streaming continues.
+INSERT INTO public.debezium_signal (id, type, data)
+VALUES ('repair-2027-01-01', 'execute-snapshot',
+        '{"data-collections": ["public.orders", "public.order_lines"], "type": "incremental"}');
+-- Other signal types include stop-snapshot, pause-snapshot and resume-snapshot.
+```
+
+Aynı sinyal üç üretim amacına hizmet eder: mevcut bir connector'a tam bir yeniden başlatma olmadan tablo eklemek, şüpheli bir boşluktan sonra türetilmiş bir depoyu onarmak ve mevcut bir topic'e abone olan yeni bir tüketiciyi doldurmak (backfill). Artımlı snapshot ilerlemesi connector'ın offset'lerinde saklanır; böylece bir yeniden başlatma son tamamlanan parçadan devam eder. Watermark yazmaları sinyal tablosuna yazma yetkisi gerektirir; salt okunur kalması gereken MySQL kaynakları için Debezium, tablo yazmaları yerine sunucudan okunan GTID kümelerini watermark olarak kullanan ve sinyalleri Kafka kanalıyla alan salt okunur bir varyant sunar.
+
+:::note[Artımlı snapshot olayları geçmiş değil, okumadır]
+Artımlı snapshot'ın yayımladığı satırlar, ilk snapshot satırları gibi `op = r` taşır ve aynı topic'te canlı `c`, `u` ve `d` olaylarıyla iç içe geçer. Tüketiciler `r` olayını güncel durumun bir upsert'ü olarak ele almalıdır. `r` olayını yok sayan ya da onu bir oluşturma olarak sayan bir tüketici, snapshot'ın dokunduğu her satırı eksik ya da çift sayar.
+:::
+
+Örnek amaçlı bir boyutlandırma: 400 milyon satırlık bir tablo, varsayılan parça boyutuyla `400,000,000 / 1,024`, yani yaklaşık 390.600 parça gerektirir. Her parça sorgu, watermark ve log gidiş-dönüşü olarak 40 ms tutuyorsa snapshot, Kafka ne kadar hızlı olursa olsun yaklaşık 15.600 saniye, yani 4,3 saatten biraz fazla sürer. Parça başına 8.192 satırda sayı yaklaşık 48.800 parçaya düşer; bir parça o zaman 120 ms tutarsa snapshot yaklaşık 98 dakika sürer. Daha büyük parçalar her watermark penceresini genişletir; böylece parçaya karşı daha fazla canlı değişiklik tamponlanır ve her aralık sorgusu kaynakları daha uzun süre tutar. Seçim yapmadan önce gerçek tablo üzerinde parça başına maliyeti ölçün.
+
+```mermaid
+xychart-beta
+    title "Incremental snapshot duration, 400M rows (illustrative)"
+    x-axis "Chunk size (rows)" [1024, 2048, 4096, 8192, 16384]
+    y-axis "Duration (hours)" 0 --> 5
+    line [4.34, 2.44, 1.49, 1.63, 1.36]
+    line [4.34, 2.17, 1.09, 0.54, 0.27]
+```
+*Alt çizgi: parça başına maliyet 40 ms'de sabit kalsaydı süre. Üst çizgi: aralık sorguları büyüdükçe parça başına varsayılan 40, 45, 55, 120 ve 200 ms maliyet. Tüm maliyetler varsayımdır.*
+
+İki çizgi ayrışır, çünkü parça maliyeti sabit değildir: belirli bir boyuttan sonra aralık taramaları cache'e sığmaz, tamponlanan canlı değişiklikler büyür ve eğri düzleşir ya da yukarı döner. Buradaki varsayılan maliyetler pratik optimumu 4.096 ile 16.384 satır arasına koyar; gerçek tablolar onu başka bir yere koyar ve ölçmenin amacı da budur.
+
+## Üretim İçin Bir Connector'ı Yapılandırmak
+
+Doğruluğu belirleyen ayarlar azdır; connector'ın onlarca seçeneğinin çoğu biçimleri ve filtreleri ayarlar. Aşağıdaki örnek, Kafka Connect'in REST API'sine gönderildiği hâliyle, üretimde önemli olan anahtarlara indirgenmiş bir PostgreSQL connector'ıdır.
+
+```json
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "database.hostname": "orders-db.internal",
+  "database.dbname": "orders",
+  "topic.prefix": "orders",
+  "plugin.name": "pgoutput",
+  "slot.name": "debezium_orders",
+  "publication.name": "dbz_orders",
+  "publication.autocreate.mode": "filtered",
+  "table.include.list": "public.orders,public.order_lines,public.debezium_signal,public.debezium_heartbeat",
+  "snapshot.mode": "initial",
+  "signal.data.collection": "public.debezium_signal",
+  "heartbeat.interval.ms": "10000",
+  "heartbeat.action.query": "UPDATE public.debezium_heartbeat SET ts = now() WHERE id = 1",
+  "provide.transaction.metadata": "true",
+  "max.queue.size.in.bytes": "268435456",
+  "event.processing.failure.handling.mode": "fail"
+}
+```
+
+`slot.name` ve `topic.prefix` birer kimliktir: çalışan bir hatta bunlardan birini değiştirmek yeni bir slot ya da yeni bir offset ad alanı yaratır ve connector ilk kez başlıyormuş gibi davranır. `publication.autocreate.mode=filtered`, veritabanındaki her tabloyu yayımlayan ve yükseltilmiş yetki gerektiren varsayılan `all_tables` yerine tam olarak dahil edilen tablolar için bir publication oluşturur; sıkı denetlenen veritabanlarında bunu `disabled` yapın ve publication'ı veritabanı sahibine oluşturtun. `plugin.name=pgoutput`, PostgreSQL 10 ve sonrasında yerleşik olarak gelen logical decoding eklentisini kullanır; böylece sunucuya hiçbir şey kurmak gerekmez. Kalan anahtarlar yukarıda ele alındı: boşta kalan veritabanları için action query'li heartbeat'ler, tüketiciler atomiklik istediğinde transaction metadata'sı, geniş satırlar için kuyrukta byte sınırı ve işlenemeyen olaylarda `fail`; bunun alternatifleri aşağıda tartışılıyor.
+
+Kafka Connect ayarları en az connector ayarları kadar önemlidir. `offset.flush.interval.ms`, daha önce hesaplanan tekrar penceresini belirler. Offset, config ve status topic'leri replike edilmiş (üretimde replication factor 3) ve compacted olmalıdır, çünkü Connect key başına yalnızca en son değeri saklar. MySQL, SQL Server, Oracle ve Db2 connector'larının kullandığı ve `schema.history.internal.kafka.topic` altında (Debezium 2.0 öncesinde `database.history.*` anahtarları) yapılandırılan şema geçmişi topic'i tam olarak bir partition'a sahip olmalıdır, çünkü başlangıçta sırayla yeniden oynatılır; ayrıca asla veri kaybetmemelidir, yani sonsuz retention'a ihtiyaç duyar ve broker'ın varsayılan retention'ına bağlı kalmamalıdır. Büyük satırlı tablolar için `max.request.size` gibi producer ayarlarının, broker'ların `message.max.bytes` ayarıyla birlikte yükseltilmesi gerekir.
+
+:::caution[Şema geçmişi topic'i sıradan bir topic değildir]
+Bir MySQL connector'ı, şema geçmişi topic'inde kayıtlı DDL ifadelerini yeniden oynatarak her tablonun bellek içi şemasını yeniden kurar, ardından binary log olaylarını bu şemaya göre çözer. Topic, broker'ın varsayılan zaman tabanlı retention'ıyla otomatik oluşturulduysa en eski DDL bir hafta sonra silinir ve bir sonraki yeniden başlatma, `CREATE` ifadesi gitmiş tabloları yeniden kuramaz. Topic'i kendiniz tek partition, `retention.ms=-1` ve replication factor 3 ile oluşturun ve her türlü temizlik aracının dışında tutun.
+:::
+
+## Hata Modları ve Operasyon
+
+Debezium hatları iki aileye ayrılarak bozulur: connector durur, ki bu gürültülüdür ve genellikle kurtarılabilir; ya da çalışmaya devam ederken çıktısı sessizce sapar, ki bu sessizdir ve mutabakat (reconciliation) gerektirir. Veritabanı tarafındaki retention ve failover hataları CDC sayfasındadır; aşağıdakiler Debezium'a ve Kafka Connect'e özgüdür.
+
+Temel sinyaller, Debezium'un connector ve aşama (snapshot ya da streaming) başına JMX metrikleridir; connector tipi ve `topic.prefix` ile adlandırılan bir MBean altında sunulurlar: `MilliSecondsBehindSource` (commit zamanından işleme zamanına), `MilliSecondsSinceLastEvent`, `QueueRemainingCapacity`, `Connected` ve snapshot'lar için `SnapshotRunning`, `SnapshotCompleted` ve `RemainingTableCount`. Bunların yanında Kafka Connect'in REST status endpoint'i connector ve task durumunu ayrı ayrı raporlar, kaynak veritabanı da slot başına saklanan log'u raporlar.
+
+### Çalışan Bir Connector'ın Arkasında Başarısız Bir Task
+
+Tetikleyici: task'ta bir istisna; örneğin retry'ları aşan kopmuş bir veritabanı bağlantısı, bir serileştirme hatası ya da aşırı büyük bir kayıt. Belirtiler: Connect task'ı `FAILED` olarak işaretler, connector'ın kendisi ise `RUNNING` kalır; bu yüzden connector durumunu izleyen panolar yeşil kalır. Değişiklik topic'leri büyümeyi bırakır ve replikasyon slot'u ilerlemeyi durdurur. Tespit: status endpoint'inden task durumu, yoğun olduğu bilinen bir kaynakta yükselen `MilliSecondsSinceLastEvent`, kaynakta yükselen saklı WAL. Önlem: connector durumuna değil task durumuna alarm kurun; Kafka Connect başarısız task'ları kendiliğinden yeniden başlatmaz, bu yüzden nedeni düzelttikten sonra restart endpoint'ini bir otomasyonun ya da operatörün çağırması gerekir. Kurtarma: task'ı yeniden başlatın; son commit edilmiş offset'ten devam eder ve tekrar penceresini yeniden oynatır.
+
+### Kaybolmuş ya da Kırpılmış Şema Geçmişi
+
+Tetikleyici: şema geçmişi topic'i sınırlı retention'la oluşturulmuş, partition'lara bölünmüş, bir cluster taşıması sırasında silinmiş ya da offset'ler yeni bir Connect cluster'ına taşınırken geride bırakılmıştır. Belirtiler: connector, saklı offset'leri kayıtlı şemayla uzlaştıramadığı için başlangıçta başarısız olur ya da daha kötüsü, binary log olaylarını yanlış sütun listesine göre çözer.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Op as Operator
+    participant C as MySQL connector
+    participant H as Schema history topic
+    participant B as MySQL binlog
+    C->>H: record CREATE TABLE orders on day 0
+    Note over H: topic auto-created with 7 day retention
+    C->>B: stream for weeks without restart
+    Note over H: day 7, segment with CREATE TABLE deleted
+    Op->>C: routine restart on day 30
+    C->>H: replay history to rebuild schemas
+    H-->>C: only DDL newer than day 23
+    C->>B: resume at stored binlog position
+    B-->>C: row event for table orders
+    rect rgba(200, 0, 0, 0.12)
+        Note over C: no schema for orders, connector fails
+    end
+    Op->>C: stop, delete history topic, start in recovery mode
+    C->>H: rewrite history from current table definitions
+    C->>B: resume streaming from stored offset
+```
+*Varsayılan retention'a sahip bir şema geçmişi topic'i, en eski DDL'in süresi dolduktan sonraki ilk yeniden başlatmada, yanlış yapılandırmadan haftalar sonra bozulur.*
+
+Bu hatayı pahalı kılan, neden ile belirti arasındaki zaman farkıdır: 2 ile 4 arasındaki adımlarda hiçbir metriğin gösterdiği bir sorun yoktur, çünkü geçmiş yalnızca başlangıçta okunur ve hata 10. adımda, ilgisiz bir yeniden başlatma sırasında ortaya çıkar. Kurtarma (11 ile 13 arasındaki adımlar), geçmişi güncel tablo tanımlarından yeniden yazan ve ardından saklı offset'ten streaming'e devam eden kurtarma snapshot modunu kullanır. Bu, ancak saklı offset ile şimdi arasında hiçbir şema değişikliği olmadıysa doğrudur; olduysa değişiklikten eski olaylar daha yeni şemayla çözülür ve güvenli yol, etkilenen tabloların yeni bir snapshot'ıdır. Tespit önleyicidir: dağıtımın bir parçası olarak geçmiş topic'inin partition sayısını ve `retention.ms` değerini kontrol edin ve connector yeniden başlatmalarını düzenli olarak test edin; böylece bozuk bir geçmiş bir olay sırasında değil, bir bakım penceresinde keşfedilir.
+
+:::danger[İşlenemeyen olayları atlamak veriyi sessizce kaybettirir]
+`event.processing.failure.handling.mode=warn` ya da `skip`, connector'ın işleyemediği her değişikliği düşürüp devam etmesine yol açar; Kafka Connect'in `errors.tolerance=all` ayarı da converter'da ya da bir transform'da başarısız olan kayıtlar için aynısını yapar. İkisi de hattı yeşil tutarken türetilmiş depolar o satırları kalıcı olarak kaçırır ve offset onları geçtiği için sonradan yeniden oynatılacak bir şey kalmaz. Connector için `fail` değerini koruyun, converter ve transform hatalarını yalnızca onu boşaltan bir süreç varsa bir dead letter topic'e yönlendirin ve atlanan her olayı bir mutabakat tetikleyicisi olarak ele alın.
+:::
+
+### Kaybolmuş ya da Sahipsiz Offset'ler
+
+Tetikleyici: connector yeniden adlandırılır, `topic.prefix` değiştirilir, hat farklı bir offset topic'ine sahip bir Connect cluster'ına taşınır ya da offset topic'inin kendisi kaybolur. Offset'ler connector adına ve mantıksal sunucuya göre anahtarlandığı için bunların her biri Debezium'a ilk başlatma gibi görünür. Belirtiler `snapshot.mode` değerine bağlıdır: `initial` ile tam bir yeniden snapshot her topic'i `r` olaylarıyla doldurur; `no_data` ile connector şimdiden itibaren stream eder ve son commit edilmiş offset'ten bu yana her değişikliği sessizce atlar; PostgreSQL'de yeni bir slot adı ikinci bir slot yaratırken eskisi WAL'ı tutmaya devam eder. Tespit: daha önce çalışmış bir connector'da başlayan bir snapshot, `pg_replication_slots` içinde yeni bir slot ya da saklı byte'ları büyüyen pasif eski bir slot. Önlem: connector adını, `topic.prefix` ve `slot.name` değerlerini değiştirilemez kabul edin ve Connect cluster'larını taşırken offset'leri açıkça kopyalayın (yeni Kafka Connect sürümleri, KIP-875 ile eklenen, connector offset'lerini okuyup değiştiren REST endpoint'leri sunar; eski sürümler offset topic'ine doğrudan yazmayı gerektirir). Kurtarma: atlanan bir aralık için etkilenen tablolara bir artımlı snapshot sinyali; sahipsiz bir slot için yeni hat doğrulandıktan sonra slot'u silmek.
+
+### Gerçek Değerlerin Üzerine Yazan TOAST Yer Tutucuları
+
+Tetikleyici: büyük değerleri satır dışında saklanan (TOAST, PostgreSQL'in aşırı büyük sütun değerlerini bir yan tabloda saklama mekanizması) ve varsayılan replica identity'ye sahip bir PostgreSQL tablosu. Bir güncelleme büyük sütunu değiştirmediğinde PostgreSQL onun değerini WAL'a yazmaz; dolayısıyla Debezium onu dahil edemez ve yerine `__debezium_unavailable_value` yer tutucusunu yayımlar. Belirtiler: `after` görüntüsünü tam satır olarak uygulayan bir aşağı akış deposu, bir doküman gövdesini ya da JSON blob'unu yer tutucu string'le değiştirir. Tespit: türetilmiş depolarda yer tutucuyu aramak ya da bir tüketicide saymak. Önlem: ya tüketicilerin yer tutucuyu "değişmedi, önceki değeri koru" olarak ele almasını sağlayın ya da eski değerlerin loglanması için etkilenen tablolarda `REPLICA IDENTITY FULL` ayarlayın; bunun WAL maliyeti CDC sayfasında hesaplanmıştır. Kurtarma: etkilenen tabloların artımlı bir snapshot'ı gerçek değerleri yeniden yazar.
+
+### Rebalance'lar ve Tek Task Duraklamaları
+
+Tetikleyici: bir Connect worker'ı katılır, ayrılır ya da yeniden başlar veya bir connector yapılandırması güncellenir. Grup rebalance olur ve bazı task'lar durup başka bir worker'da yeniden başlar. Bir PostgreSQL ya da MySQL connector'ının tek task'ı olduğu için bir rebalance, task yeniden çalışıp veritabanına yeniden bağlanana kadar hattın tamamını durdurur. Belirtiler: dağıtımlarla hizalı, aynı anda birçok connector'da görülen periyodik gecikme sıçramaları. Tespit: worker log'larındaki rebalance olayları, task yeniden başlatmaları ve kısa süreliğine düşen `Connected`. Önlem: Kafka Connect'in artımlı kooperatif rebalance'ı (Kafka 2.3'ten beri varsayılan) yalnızca etkilenen task'ları taşır, ama dağıtımlar yine de task taşır; büyük connector'ları, ilgisiz dağıtımların onları yeniden başlatmaması için ayrılmış Connect cluster'larında çalıştırın. Kurtarma: otomatiktir, ardından tekrar penceresi yeniden oynatılır.
+
+| Hata | Belirti | Tespit | Önlem |
+|---|---|---|---|
+| Başarısız task | Topic'ler büyümeyi bırakır, connector hâlâ `RUNNING` | Task durumu, `MilliSecondsSinceLastEvent`, saklı WAL | Task durumuna alarm, neden düzeltildikten sonra otomatik restart |
+| Şema geçmişi kaybı | Başlangıç hatası ya da yanlış çözülmüş olaylar | Geçmiş topic'inin partition'ları ve retention'ı, restart testleri | Tek partition, sonsuz retention, kurtarma modu ya da yeniden snapshot |
+| Atlanan olaylar | Görünür belirti yok, aşağı akışta eksik satırlar | Connector log'larındaki uyarılar, DLQ derinliği, mutabakat | `fail` modu, boşaltılan DLQ, artımlı snapshot |
+| Kaybolmuş offset'ler | Beklenmeyen snapshot ya da `no_data` ile sessiz boşluk | Yeni slot, eski bir connector'da snapshot metrikleri | Değiştirilemez kimlikler, açık offset taşıması |
+| TOAST yer tutucusu | Türetilmiş depolarda yer tutucu string'ler | Yer tutucu taraması | Yer tutucuyu tanıyan tüketiciler ya da `REPLICA IDENTITY FULL` |
+| Rebalance duraklaması | Dağıtımlarla hizalı gecikme sıçramaları | Rebalance log'ları, task yeniden başlatmaları | Ayrılmış Connect cluster'ları, kooperatif rebalance |
+| Aşırı büyük kayıt | Task record-too-large hatasıyla düşer | Status endpoint'indeki task trace'i | Producer `max.request.size` ve broker `message.max.bytes` değerlerini artırmak ya da sütunu dışlamak |
+
+## Debezium Ne Zaman Kullanılmalı ve Hangi Çalışma Ortamında
+
+Debezium'u, bir veritabanının kayıt sistemi olarak kalması ve diğer sistemlerin onun değişikliklerinin eksiksiz, commit sıralı bir akışına ihtiyaç duyması durumunda ve ekip üç durum parçasını birbiriyle uyumlu işletmeye hazırsa kullanın: kaynağın replikasyon slot'u ya da log retention'ı, offset deposu ve MySQL, SQL Server, Oracle ve Db2 için şema geçmişi. Kafka zaten entegrasyon omurgasıysa barındırıcı olarak Kafka Connect'i seçin, çünkü Connect task failover'ı, replike edilmiş offset'ler, sink connector'lar ve ortak bir operasyon modeli sağlar. Hedef başka bir mesajlaşma sistemiyse ve kaynak başına bir süreç çalıştırmak kabul edilebilirse Debezium Server'ı seçin; gömülü motoru ise yalnızca tek bir uygulama tek tüketiciyse ve offset'leri en az kendi yan etkileri kadar kalıcı biçimde saklayabiliyorsa tercih edin. Debezium aynı zamanda [Outbox Pattern](/distributed-systems/tr/coordination/distributed-transactions/outbox-pattern/) için olağan taşıyıcıdır: outbox event router SMT'si bir outbox tablosundaki satırları okur ve her birini sütunlarından birine göre seçilen bir topic'e yönlendirir; böylece servisler ham tablo farkları yerine tasarlanmış olaylar yayımlar.
+
+Hedef aynı veritabanı motorunun başka bir örneğiyse ve bir olay akışına ihtiyaç yoksa Debezium kullanmayın; native logical replication ya da fiziksel replikasyon daha basittir ve daha az hareketli parçası vardır. Ham Debezium tablo topic'lerini ekipler arasındaki sözleşme olarak açmayın; CDC sayfasında verilen bağımlılık nedenleri geçerlidir, onun yerine bir outbox yakalayın. Task durumunu, slot retention'ını ve şema geçmişini kimsenin izlemeyeceği yerde çalıştırmayın, çünkü sessiz hata modları (atlanan olaylar, `no_data` altında kaybolan offset'ler, yer tutucular) hata vermeden yanlış veri üretir. Tek bir sıcak tabloyu worker ekleyerek ölçeklemesini beklemeyin: bir kaynak log'u bir task demektir. Ve belirli connector, sürüm ve aşama bunu belgelemedikçe Debezium'dan exactly-once teslimat varsayan tüketiciler kurmayın; belgelese bile onları idempotent tutun, çünkü garanti Kafka topic'inde biter. Genel olarak teslimat semantiği [En Az Bir Kez, En Fazla Bir Kez ve Tam Olarak Bir Kez Semantiği](/distributed-systems/tr/communication/async-messaging/delivery-semantics/) sayfasında anlatılır.
+
+Debezium ile sıkça karıştırılan komşular: CDC mekanizması ve garantileri CDC sayfasına aittir; Kafka'nın kendi partition, offset ve consumer group modeli [Kafka Mimarisi](/distributed-systems/tr/communication/async-messaging/kafka-architecture/) sayfasındadır; Debezium'un at-least-once akışını doğru duruma çeviren tüketici tarafı tekilleştirme [Inbox Pattern ve Idempotent Tüketiciler](/distributed-systems/tr/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/) sayfasında anlatılır; CDC akışlarını bir geçiş (cutover) sırasında yeni bir depoyu senkron tutmak için kullanmak ise [Kesintisiz Veritabanı Migration'ları](/distributed-systems/tr/deployment/deployment-patterns/zero-downtime-db-migrations/) konusunun bir parçasıdır.
+
+### Debezium ve CDC Çalıştırmanın Diğer Yolları
+
+Debezium üç barındırıcıda çalışır; rakip araçlar ise durumun nerede yaşadığı ve çıktının ne olduğu konusunda farklı seçimler yapar.
+
+| Seçenek | Konumların ve geçmişin yaşadığı yer | Çıktı | Operasyonel maliyet | Ne zaman tercih edilmeli |
+|---|---|---|---|---|
+| Kafka Connect üzerinde Debezium | Connect offset topic'i, şema geçmişi topic'i, kaynak slot | Kafka topic'leri | Bir Connect cluster'ı, iç topic'leri, converter'lar ve registry | Kafka zaten entegrasyon omurgasıysa ve birçok tüketici akışları paylaşıyorsa |
+| Debezium Server | Yapılandırılabilir offset ve geçmiş depoları (dosya, Kafka, Redis ve diğerleri) | Kinesis, Pub/Sub, Pulsar, Redis Streams, NATS, HTTP ve diğer hedefler | Hat başına tek bağımsız süreç, Connect cluster'ı yok | Hedef Kafka değilse ve kaynak başına bir süreç kabul edilebilirse |
+| Uygulamaya gömülü Debezium Engine | Uygulamanın sağladığı offset deposu neyse | JVM içinde callback'ler | Yeniden başlatma, offset kalıcılığı ve failover uygulamanın sorumluluğunda | Tek bir servis değişikliklere süreç içinde ihtiyaç duyuyorsa ya da bir çatı onu gömüyorsa (Flink CDC kaynaklarını onun üzerine kurar) |
+| Native logical replication (PostgreSQL'den PostgreSQL'e) | Hedef veritabanındaki subscription durumu | Hedef tablolara uygulanan satırlar | En düşük, ara katman yok | Olay akışı gerekmeyen aynı motorlu replikalar ya da migration'lar |
+| Sorgu tabanlı source connector (örneğin JDBC source) | Connect offset'lerinde son zaman damgası ya da kimlik | Güncel satırların Kafka topic'leri | Yalnızca okuma erişimi | Silmeler ve ara durumlar önemli değilse ve log erişimi imkânsızsa |
+
+İlk üç satır tek bir kod tabanını ve tek bir olay biçimini paylaşır; bu yüzden bir ekip bir hattı tüketicilere dokunmadan aralarında taşıyabilir. Fark, offset kalıcılığının kimde olduğudur. Kafka Connect'te offset'ler ve geçmiş replike edilmiş Kafka topic'leridir ve task'lar worker'lar arasında otomatik olarak failover yapar. Dosya offset deposuyla çalışan Debezium Server'da offset'ler tek bir diskte durur ve o diski kaybetmek yeniden snapshot demektir. Gömülü motorda uygulama offset'leri en az aşağı akış etkisi kadar kalıcı bir yerde saklamak zorundadır; aksi hâlde yeniden başlatmada ya yeniden oynatır ya da atlar. Son iki satır, Debezium'un kıyaslandığı ölçütlerdir: hedef aynı veritabanının başka bir kopyası olduğunda native replikasyon daha basittir, polling ise kör noktalarını CDC sayfasının sıraladığı geri dönüş seçeneğidir.
+
+## İleri Okuma
+
+- Debezium Project, *Debezium Reference Documentation* (connector pages for PostgreSQL, MySQL, and MongoDB; incremental snapshots; signaling; transformations), version 3.x, debezium.io.
+- Chris Egerton, *KIP-618: Exactly-Once Support for Source Connectors*, Apache Kafka Improvement Proposal, Kafka 3.3 ile yayımlandı, 2022.
+- Apache Software Foundation, *Kafka Connect*, Apache Kafka dokümantasyonu.
+- Andreas Andreakis ve Ioannis Papapanagiotou, *DBLog: A Watermark Based Change-Data-Capture Framework*, arXiv:2010.12597, 2020.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017, 11. bölüm.

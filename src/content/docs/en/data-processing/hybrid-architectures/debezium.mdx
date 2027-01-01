@@ -1,5 +1,299 @@
 ---
 title: "Debezium: Practical Database CDC Implementation"
-sidebar:
-  order: 6
+description: How Debezium turns database logs into Kafka topics, which offsets, history and slot state it keeps, how it snapshots and signals, and how it fails.
+lastUpdated: 2027-01-01
 ---
+
+Debezium is an open-source change data capture (CDC) platform that reads the replication logs of PostgreSQL, MySQL, MariaDB, MongoDB, SQL Server, Oracle, Db2 and other databases and publishes every committed row change as a structured event. It is a set of source connectors with one shared core: each connector speaks its database's replication protocol, while the core handles snapshots, event envelopes, schema tracking, heartbeats, signals, and position bookkeeping the same way for every database. Most deployments run the connectors inside Kafka Connect, Kafka's framework for moving data between Kafka and external systems, so that a table's changes appear as a Kafka topic; the same connectors can also run in Debezium Server, which publishes to other messaging systems, or embedded as a library inside a Java application.
+
+The general mechanism of log-based CDC, its guarantees, and its database-side failure modes (the commit-time hole of polling, the change-stream contract, consistent and watermark-based snapshot handoffs, replication-slot retention, failover gaps) are covered in [Change Data Capture (CDC)](/distributed-systems/en/data-processing/hybrid-architectures/change-data-capture/). This page is about what Debezium adds on top of that mechanism and what it costs: where it stores its state, how a change moves from the log to a topic, what the event and the topic layout look like, how snapshots and signals are driven, and how a Debezium pipeline breaks in ways that have nothing to do with the database.
+
+The core trade-off is operational leverage against state scattered across three systems. Debezium turns a database's private log into a documented event format with resumable positions, incremental snapshots, and transaction markers, without custom code, which is why it is the default open-source choice. In exchange, a running pipeline's correctness depends on three pieces of state in three places: a position held by the source database (a replication slot or a retained binary log), a position recorded in a Kafka topic that the Connect cluster owns, and, for several databases, a schema history recorded in another Kafka topic. Most Debezium incidents are one of these three falling out of step with the others.
+
+```mermaid
+flowchart LR
+    DB[("Source database")] -->|"replication protocol"| CONN
+    subgraph CW["Kafka Connect worker"]
+        CONN["Debezium connector task"] --> CONV["Converter and SMTs"]
+        CONV --> PROD["Connect producer"]
+    end
+    PROD --> DATA["Change topics: prefix.schema.table"]
+    PROD --> OFF[("Connect offsets topic")]
+    CONN --> HIST[("Schema history topic")]
+    CONN --> HB["Heartbeat and transaction topics"]
+    CONN -.->|"flush confirmed position"| DB
+    DATA --> SINK["Consumers and sink connectors"]
+```
+*A Debezium connector in Kafka Connect: change events, offsets, and schema history live in three different Kafka topics, and the source position is confirmed back to the database only after offsets are committed.*
+
+Follow the dashed arrow: it is the only path by which the database learns that it may discard log, and it starts from the offsets topic, not from the change topics. The change topics are the product; the offsets topic and the schema history topic are internal state that the pipeline cannot run without, and losing either one has the same effect as losing the source position. Consumers, including sink connectors that write into search indexes or warehouses, see only the change topics.
+
+## Inside a Connector: From Log Read to Committed Offset
+
+A Debezium connector in Kafka Connect has two parts. The connector class validates configuration and decides how many tasks to run; a task is the unit that actually reads data and is scheduled on one worker, a JVM process in the Connect cluster. The PostgreSQL and MySQL connectors always run a single task, because they read one ordered log through one replication connection and there is exactly one position to track; `tasks.max` greater than one does not parallelize them. The SQL Server connector can use several tasks when it captures several databases on one server, one database per task. The consequence for capacity planning is blunt: a single table's change throughput is bounded by one task on one worker, regardless of how large the Connect cluster is.
+
+### The Record Path and the Offset Protocol
+
+Inside the task, a streaming thread reads the database's replication stream, decodes each change, and puts an event into an in-memory queue whose capacity is `max.queue.size` records (8,192 by default in current releases). Kafka Connect calls the task's `poll()` method in a loop, and each call drains up to `max.batch.size` records (2,048 by default). Each record carries a source offset, a small map holding the database position (for PostgreSQL the log sequence number, LSN, of the change and of its transaction; for MySQL the binary log file, position, and GTID set), and Connect hands the records through the converter and any single message transforms (SMTs, per-record functions configured on the connector) to its producer. Periodically, every `offset.flush.interval.ms` (60 seconds by default in Kafka Connect), the worker waits until all records up to some point have been acknowledged by Kafka and then writes the latest source offset for that connector into the offsets topic. Only after that write succeeds does Connect call the task's commit hook, and only there does the PostgreSQL connector tell the server, through the replication protocol, that the slot may advance to the committed LSN (controlled by `flush.lsn.source`, true by default).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DB as PostgreSQL slot
+    participant T as Debezium task
+    participant Q as Change event queue
+    participant W as Connect worker
+    participant K as Kafka brokers
+    DB->>T: change at LSN 1000
+    T->>Q: enqueue event, offset LSN 1000
+    W->>Q: poll, up to max.batch.size records
+    W->>K: produce change records
+    K-->>W: acks for records up to LSN 1000
+    Note over W: offset.flush.interval.ms elapses
+    W->>K: write offset LSN 1000 to offsets topic
+    K-->>W: offset write acknowledged
+    W->>T: commit hook
+    T->>DB: confirm flushed LSN 1000
+    Note over DB: WAL before the slot position may now be recycled
+```
+*One change through a PostgreSQL connector. The database is told to release WAL only in step 11, after the change is in Kafka (step 5) and its offset is durable (step 8).*
+
+The order of steps 4 to 11 carries the whole correctness argument. Let `P_pub` be the highest position whose records Kafka has acknowledged, `P_off` the position stored in the offsets topic, and `P_src` the position confirmed to the database. The protocol maintains `P_src <= P_off <= P_pub` at all times: an offset is written only after its records are acknowledged, and the source is confirmed only after the offset is written. A crash at any point therefore leaves the restarted task with a stored offset at or behind what was published, and a source that still retains log from at least that point, so the task re-reads and re-publishes a range of changes but never skips one. What the protocol cannot give is exactly-once output: everything between `P_off` and `P_pub` at the moment of the crash is published twice.
+
+### Exactly-Once Source Support
+
+Kafka 3.3 shipped KIP-618, which lets Kafka Connect write a source task's records and its offsets in one Kafka transaction. Workers must be rolled to `exactly.once.source.support=enabled` (through an intermediate `preparing` step), and a connector can set `exactly.once.support=required` to fail validation unless it can honor the guarantee. With transactions, `P_off` and `P_pub` move together atomically, so a crash aborts the open transaction and consumers reading with `read_committed` isolation never see the records whose offsets were not stored. Debezium added support for this in the 2.x series, connector by connector; the PostgreSQL documentation, for example, describes it as covering the streaming phase and not snapshots. Check the documentation of the exact connector and version before relying on it, and keep consumers idempotent anyway: the guarantee ends at the Kafka topic, and a consumer that writes into an external store is back to at-least-once unless it applies by source position, as described under the apply-if-newer rule on the CDC page. The general transactional mechanism is covered in [Exactly-Once Semantics](/distributed-systems/en/case-studies/apache-kafka/exactly-once-semantics/).
+
+### Worked Example: Duplicates, Retention Lag, and Queue Memory
+
+The numbers below are illustrative. Assume a PostgreSQL connector capturing 5,000 row changes per second, with an average serialized event of 2 KB including the envelope and a before-image, and with the source writing 20 MB/s of WAL across all its databases.
+
+With the default 60-second offset flush interval, the offsets topic lags publication by up to 60 seconds plus however long the flush itself waits for acknowledgments. A crash just before a flush replays up to `5,000 * 60 = 300,000` events, about 600 MB, which every consumer must absorb as duplicates. It also means that the slot is confirmed up to a minute behind what Kafka already holds, so the source retains about `20 MB/s * 60 s = 1.2 GB` of WAL beyond what the pipeline actually needs; on a healthy pipeline that is noise against the disk, but it is also the floor on what any alert threshold for retained WAL must tolerate. Shortening the interval to 10 seconds cuts the worst-case replay to 50,000 events and the extra retention to 200 MB, at the cost of six times as many offset writes, which for one connector is negligible.
+
+The in-memory queue bounds the task's buffering. At 8,192 events of about 2 KB each, a full queue holds roughly 16 MB per task, which is harmless; but a table with large text or JSON columns can raise the average event to 200 KB, and then a full queue is 1.6 GB inside one JVM. Debezium's `max.queue.size.in.bytes` caps the queue by size instead of count, and is the setting to use for wide rows.
+
+Throughput has a ceiling set by the single task. If serialization, SMTs, and production together cost 100 microseconds per event on one thread, the task tops out near 10,000 events per second, twice the assumed load: comfortable in steady state, but a bulk update that commits five million rows at once takes about 500 seconds to drain, during which `MilliSecondsBehindSource` climbs toward eight minutes and every consumer sees the same delay.
+
+## The Change Event: Envelope, Keys, Topics, and Types
+
+Every Debezium connector emits the same envelope, which is what lets consumers handle tables from different databases with one code path. The record key is the row's primary key, as a structure with one field per key column; tables without a primary key produce records with a null key unless `message.key.columns` names columns to use, and a null key means Kafka spreads that table's changes across partitions with no per-row ordering at all. The record value is the envelope.
+
+| Field | Content | Notes |
+|---|---|---|
+| `before` | Row state before the change | Present only as far as the source logs old values (replica identity in PostgreSQL, `binlog_row_image` in MySQL) |
+| `after` | Row state after the change | Null for deletes |
+| `source` | Connector name, database, schema, table, source position, commit timestamp, snapshot flag | The position fields differ per database: `lsn` and `txId` in PostgreSQL, `file`, `pos`, `gtid` in MySQL |
+| `op` | `c` create, `u` update, `d` delete, `r` snapshot read, `t` truncate, `m` logical decoding message | Truncates are skipped by default (`skipped.operations=t`) |
+| `ts_ms` | Time the connector processed the event | Not the commit time; that is `source.ts_ms` |
+| `transaction` | Transaction id, total order, order within the table | Only with `provide.transaction.metadata=true` |
+
+Two details in the table cause most consumer bugs. The top-level `ts_ms` is the connector's processing time and `source.ts_ms` is the database's commit time; their difference is the capture lag, and using the wrong one for event-time windows is the error described in [Event Time vs. Processing Time](/distributed-systems/en/data-processing/stream-processing/event-time-vs-processing-time/). And a delete produces two records: the delete event with `before` populated and `after` null, followed, while `tombstones.on.delete` is true (the default), by a tombstone, a record with the same key and a null value. The tombstone exists so that a compacted topic can eventually drop every record for that key; its mechanics are on the [Log Compaction](/distributed-systems/en/data-processing/hybrid-architectures/log-compaction/) page. Consumers that deserialize every value without a null check crash on the first tombstone.
+
+### Topic Layout and Schemas
+
+Each captured table gets its own topic, named `topic.prefix` plus the schema (or database) and table, for example `orders.public.order_lines`. `topic.prefix` also names the connector's logical server in offsets, metrics, and the heartbeat topic, so it must be unique per source and must never change for a running pipeline; Debezium 2.0 introduced the name, replacing the older `database.server.name`. Because each event is keyed by primary key, all changes to one row land in one partition in commit order, which is the per-key ordering the CDC contract promises; there is no order across tables or across partitions of one table.
+
+The envelope's shape is derived from the table's columns, so every schema change in the database changes the event schema. With Kafka Connect's JSON converter and schemas enabled, every message carries its full schema inline, often larger than the data; production pipelines use Avro, Protobuf, or JSON Schema with a schema registry, which stores each version once and enforces compatibility rules, as described in [Schema Evolution and Schema Registry](/distributed-systems/en/communication/async-messaging/schema-evolution-registry/). Registry compatibility checks are also the earliest warning that a migration is about to break consumers.
+
+Type mapping is where Debezium's fidelity becomes a surprise. By default `decimal.handling.mode=precise` encodes `NUMERIC` and `DECIMAL` columns as Connect's `Decimal` logical type, which is a byte array holding the unscaled value plus the scale in the schema; a consumer that reads the JSON without the schema sees a base64 string instead of a number. The `double` mode loses precision and the `string` mode is exact but untyped. Temporal columns have their own `time.precision.mode`. Choose these per pipeline before the first consumer is written, because changing them later changes the schema of every event.
+
+### Transaction Boundaries and Heartbeats
+
+With `provide.transaction.metadata=true`, the connector writes a `BEGIN` and an `END` event for every transaction to a topic named `topic.prefix.transaction`, and the `END` event lists how many change events the transaction produced per table. Every change event also carries the transaction id, its position within the whole transaction (`total_order`), and its position among that transaction's events for its table (`data_collection_order`). A consumer that needs transactional atomicity across tables buffers events by transaction id until the counts in the `END` event are reached, then applies the whole transaction. This is the mechanism the CDC page refers to when it says that atomicity does not survive fan-out unless something carries boundaries explicitly; Debezium carries them, but the buffering, and the decision of what to do when one topic is far behind another, remain the consumer's job.
+
+Heartbeats solve the idle-source retention problem. With `heartbeat.interval.ms` greater than zero (the default of 0 disables them), the connector periodically emits a record to `__debezium-heartbeat.` plus the topic prefix, which carries the current offset and so lets Connect commit offsets, and the connector confirm a slot position, even when no captured table changes. That alone does not help when the captured database is idle and other databases on the same PostgreSQL server write WAL, because the slot sees no decodable change at all. For that case `heartbeat.action.query` runs a statement, typically an update to a one-row heartbeat table that is part of the publication, on every heartbeat, which creates a change in the captured database and lets the slot move forward.
+
+:::tip[Heartbeats are also a freshness probe]
+A heartbeat table updated by the connector itself gives a cheap end-to-end lag measurement: the age of the latest heartbeat row visible in each downstream store is the pipeline's real staleness, including every consumer stage, which `MilliSecondsBehindSource` cannot show because it stops at the connector.
+:::
+
+## Snapshots in Practice: Modes, Locks, and Signals
+
+Debezium's snapshot behavior decides what happens on first start, on restart after a long outage, and when a table is added, and most of it is controlled by `snapshot.mode` and by the signaling mechanism.
+
+### Startup Decisions and Snapshot Modes
+
+On start, a connector looks in the offsets topic for an offset under its connector name and logical server, then decides whether to snapshot and where to begin streaming. The PostgreSQL connector accepts `initial` (the default: snapshot if no offset exists, then stream), `always` (snapshot on every start), `initial_only` (snapshot and stop), `no_data` (record the schema and position but emit no rows; it replaced the deprecated `never`), and `when_needed` (snapshot if no offset exists or if the stored position is no longer available on the server). The MySQL connector has the same family plus a recovery mode that rebuilds a lost schema history, named `schema_only_recovery` in older releases and `recovery` in newer ones. A `custom` mode lets an implementation class decide.
+
+```mermaid
+flowchart TD
+    S["Connector starts"] --> O{"Offset stored for this connector?"}
+    O -->|"no"| M1{"snapshot.mode"}
+    M1 -->|"initial, when_needed, always"| SNAP["Snapshot tables, then stream from snapshot position"]
+    M1 -->|"no_data"| NOW["Stream from current position, no existing rows"]
+    O -->|"yes"| A{"Position still retained by source?"}
+    A -->|"yes"| M2{"snapshot.mode"}
+    M2 -->|"always"| SNAP
+    M2 -->|"others"| RES["Resume streaming from stored offset"]
+    A -->|"no"| M3{"snapshot.mode"}
+    M3 -->|"when_needed"| SNAP
+    M3 -->|"others"| FAIL["Fail with position unavailable error"]
+```
+*How a Debezium connector chooses between snapshot, resume, and failure on startup. The branch that matters in incidents is the bottom right.*
+
+The bottom-right branch is deliberate: with the default `initial` mode, a connector whose position has been purged fails loudly rather than silently skipping a gap, which is the right default. `when_needed` converts the same situation into an automatic full resnapshot, which is safe for consumers that apply idempotently by key and expensive for a large database, so it is a choice about who gets woken up, not about correctness. The `no_data` branch is the dangerous one when used on an existing pipeline: a connector that has lost its offsets and starts in `no_data` streams from the current position with no error, the same silent gap that a recreated replication slot causes on the CDC page.
+
+The initial snapshot itself follows the consistent-snapshot handoff. On MySQL, the connector takes a global read lock only long enough to read the binary log position and the table structures, then releases it and scans rows inside a consistent-snapshot transaction; where global read locks are not permitted, as on Amazon RDS and Aurora, it falls back to table-level locks, which are held until the row scan finishes and therefore block writes to the captured tables for much longer. On PostgreSQL, the connector reads in a transaction whose snapshot matches the slot's starting position, with no table locks beyond what reading requires. `snapshot.max.threads` greater than one reads several tables in parallel, which shortens the snapshot but multiplies its load on the source.
+
+### Incremental Snapshots and the Signal Channel
+
+Incremental snapshots are Debezium's implementation of the watermark-chunked handoff described on the CDC page: tables are read in primary-key order in chunks of `incremental.snapshot.chunk.size` rows (1,024 by default), each chunk bracketed by two watermark writes that the connector later recognizes in the log, and chunk rows that conflict with a change inside the window are dropped. What Debezium adds is the control plane. Operators send signals, and the primary channel is a signaling table in the source database, named by `signal.data.collection`, with columns for an id, a signal type, and a JSON payload; the connector sees inserts into it in the log, so the table must be part of the capture (for PostgreSQL, part of the publication). Other channels can be enabled with `signal.enabled.channels`: a Kafka topic, a file, or JMX.
+
+```sql
+-- Ask the connector to incrementally re-snapshot two tables.
+-- Rows are read in primary-key order, chunk by chunk, while streaming continues.
+INSERT INTO public.debezium_signal (id, type, data)
+VALUES ('repair-2027-01-01', 'execute-snapshot',
+        '{"data-collections": ["public.orders", "public.order_lines"], "type": "incremental"}');
+-- Other signal types include stop-snapshot, pause-snapshot and resume-snapshot.
+```
+
+The same signal serves three production purposes: adding a table to an existing connector without a full restart, repairing a derived store after a suspected gap, and backfilling a new consumer that subscribes to an existing topic. Incremental snapshot progress is stored in the connector's offsets, so a restart resumes from the last completed chunk. The watermark writes require write access to the signaling table; for MySQL sources that must stay read-only, Debezium offers a read-only variant that uses GTID sets read from the server as watermarks instead of table writes, with signals delivered through the Kafka channel.
+
+:::note[Incremental snapshot events are reads, not history]
+Rows emitted by an incremental snapshot carry `op = r`, exactly like initial snapshot rows, and interleave with live `c`, `u`, and `d` events on the same topic. Consumers must treat `r` as an upsert of current state. A consumer that ignores `r`, or that counts it as a creation, undercounts or double-counts every row the snapshot touches.
+:::
+
+An illustrative sizing: a 400-million-row table at the default chunk size needs `400,000,000 / 1,024`, about 390,600 chunks. If each chunk costs 40 ms of query, watermark, and log round trip, the snapshot takes about 15,600 seconds, a little over 4.3 hours, regardless of how fast Kafka is. At 8,192 rows per chunk the count drops to about 48,800 chunks; if a chunk then costs 120 ms, the snapshot takes about 98 minutes. Larger chunks widen each watermark window, so more live changes are buffered against the chunk, and each range query holds resources longer; measure the per-chunk cost on the real table before choosing.
+
+```mermaid
+xychart-beta
+    title "Incremental snapshot duration, 400M rows (illustrative)"
+    x-axis "Chunk size (rows)" [1024, 2048, 4096, 8192, 16384]
+    y-axis "Duration (hours)" 0 --> 5
+    line [4.34, 2.44, 1.49, 1.63, 1.36]
+    line [4.34, 2.17, 1.09, 0.54, 0.27]
+```
+*Lower line: duration if per-chunk cost stayed at 40 ms. Upper line: an assumed cost of 40, 45, 55, 120, and 200 ms per chunk as range queries grow. All costs are assumptions.*
+
+The two lines diverge because chunk cost is not constant: beyond some size, range scans stop fitting in cache, the buffered live changes grow, and the curve flattens or turns up. The assumed costs here put the practical optimum around 4,096 to 16,384 rows; real tables put it elsewhere, which is the point of measuring.
+
+## Configuring a Production Connector
+
+The settings that decide correctness are few; most of the connector's dozens of options tune formats and filters. The example below is a PostgreSQL connector as submitted to Kafka Connect's REST API, trimmed to the keys that matter in production.
+
+```json
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "database.hostname": "orders-db.internal",
+  "database.dbname": "orders",
+  "topic.prefix": "orders",
+  "plugin.name": "pgoutput",
+  "slot.name": "debezium_orders",
+  "publication.name": "dbz_orders",
+  "publication.autocreate.mode": "filtered",
+  "table.include.list": "public.orders,public.order_lines,public.debezium_signal,public.debezium_heartbeat",
+  "snapshot.mode": "initial",
+  "signal.data.collection": "public.debezium_signal",
+  "heartbeat.interval.ms": "10000",
+  "heartbeat.action.query": "UPDATE public.debezium_heartbeat SET ts = now() WHERE id = 1",
+  "provide.transaction.metadata": "true",
+  "max.queue.size.in.bytes": "268435456",
+  "event.processing.failure.handling.mode": "fail"
+}
+```
+
+`slot.name` and `topic.prefix` are identities: changing either on a running pipeline creates a new slot or a new offset namespace, and the connector behaves as if it were starting for the first time. `publication.autocreate.mode=filtered` creates a publication for exactly the included tables instead of the default `all_tables`, which publishes every table in the database and requires elevated privileges; in tightly controlled databases set it to `disabled` and have the database owner create the publication. `plugin.name=pgoutput` uses the logical decoding plugin built into PostgreSQL 10 and later, so nothing needs to be installed on the server. The remaining keys are covered above: heartbeats with an action query for idle databases, transaction metadata when consumers need atomicity, a byte bound on the queue for wide rows, and `fail` on unprocessable events, whose alternatives are discussed below.
+
+Kafka Connect settings matter as much as connector settings. `offset.flush.interval.ms` sets the duplicate window computed earlier. The offsets, configs, and status topics must be replicated (replication factor 3 in production) and compacted, because Connect stores only the latest value per key. The schema history topic, used by the MySQL, SQL Server, Oracle, and Db2 connectors and configured under `schema.history.internal.kafka.topic` (the `database.history.*` keys before Debezium 2.0), must have exactly one partition, because it is replayed in order at startup, and must never lose data, so it needs infinite retention and must not depend on the broker's default retention. Producer overrides such as `max.request.size` need raising for tables with large rows, together with the brokers' `message.max.bytes`.
+
+:::caution[The schema history topic is not a normal topic]
+A MySQL connector rebuilds its in-memory schema of every table by replaying the DDL statements recorded in the schema history topic, then decodes binary log events against that schema. If the topic was auto-created with the broker's default time-based retention, the oldest DDL is deleted after a week and the next restart cannot reconstruct tables whose `CREATE` statement is gone. Create the topic yourself with one partition, `retention.ms=-1`, and replication factor 3, and keep it out of any cleanup tooling.
+:::
+
+## Failure Modes and Operations
+
+Debezium pipelines fail in two families: the connector stops, which is loud and usually recoverable, or it keeps running while its output silently diverges, which is quiet and needs reconciliation. The database-side retention and failover failures are on the CDC page; the ones below are specific to Debezium and Kafka Connect.
+
+The core signals are Debezium's JMX metrics per connector and phase (snapshot or streaming), exposed under an MBean named after the connector type and `topic.prefix`: `MilliSecondsBehindSource` (commit time to processing time), `MilliSecondsSinceLastEvent`, `QueueRemainingCapacity`, `Connected`, and for snapshots `SnapshotRunning`, `SnapshotCompleted`, and `RemainingTableCount`. Alongside them, Kafka Connect's REST status endpoint reports connector and task state separately, and the source database reports retained log per slot.
+
+### A Failed Task Behind a Running Connector
+
+Trigger: an exception in the task, such as a lost database connection that exceeded retries, a serialization error, or an oversized record. Symptoms: Connect marks the task `FAILED` while the connector itself stays `RUNNING`, so dashboards that watch connector state stay green; change topics stop growing and the replication slot stops advancing. Detection: task state from the status endpoint, `MilliSecondsSinceLastEvent` rising on a source known to be busy, retained WAL rising on the source. Mitigation: alert on task state, not connector state; Kafka Connect does not restart failed tasks on its own, so automation or an operator must call the restart endpoint after fixing the cause. Recovery: restart the task; it resumes from the last committed offset and replays the duplicate window.
+
+### Schema History Lost or Truncated
+
+Trigger: the schema history topic was created with finite retention, was partitioned, was deleted during a cluster migration, or was left behind when offsets were moved to a new Connect cluster. Symptoms: the connector fails at startup because it cannot reconcile stored offsets with the recorded schema, or, worse, it decodes binary log events against the wrong column list.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Op as Operator
+    participant C as MySQL connector
+    participant H as Schema history topic
+    participant B as MySQL binlog
+    C->>H: record CREATE TABLE orders on day 0
+    Note over H: topic auto-created with 7 day retention
+    C->>B: stream for weeks without restart
+    Note over H: day 7, segment with CREATE TABLE deleted
+    Op->>C: routine restart on day 30
+    C->>H: replay history to rebuild schemas
+    H-->>C: only DDL newer than day 23
+    C->>B: resume at stored binlog position
+    B-->>C: row event for table orders
+    rect rgba(200, 0, 0, 0.12)
+        Note over C: no schema for orders, connector fails
+    end
+    Op->>C: stop, delete history topic, start in recovery mode
+    C->>H: rewrite history from current table definitions
+    C->>B: resume streaming from stored offset
+```
+*A schema history topic with default retention breaks on the first restart after its oldest DDL expires, weeks after the misconfiguration.*
+
+The gap between cause and symptom is what makes this failure expensive: in steps 2 to 4 nothing is wrong that any metric shows, because the history is read only at startup, and the failure appears in step 10 during an unrelated restart. Recovery (steps 11 to 13) uses the recovery snapshot mode, which rewrites the history from the current table definitions and then resumes streaming from the stored offset. That is correct only if no schema change happened between the stored offset and now; if one did, events older than the change are decoded with the newer schema, and the safe path is a new snapshot of the affected tables. Detection is preventive: check the history topic's partition count and `retention.ms` as part of deployment, and test connector restarts regularly so that a broken history is discovered in a maintenance window rather than during an incident.
+
+:::danger[Skipping unprocessable events loses data silently]
+`event.processing.failure.handling.mode=warn` or `skip` makes the connector drop any change it cannot process and continue, and Kafka Connect's `errors.tolerance=all` does the same for records that fail in the converter or a transform. Both keep the pipeline green while derived stores permanently miss those rows, with nothing to replay later because the offset has moved past them. Keep `fail` for the connector, route converter and transform errors to a dead letter topic only where a process drains it, and treat any skipped event as a reconciliation trigger.
+:::
+
+### Lost or Orphaned Offsets
+
+Trigger: the connector is renamed, `topic.prefix` is changed, the pipeline is moved to a Connect cluster with a different offsets topic, or the offsets topic itself is lost. Offsets are keyed by connector name and logical server, so any of these looks to Debezium like a first start. Symptoms depend on `snapshot.mode`: with `initial` a full resnapshot floods every topic with `r` events, with `no_data` the connector streams from now and silently skips every change since the last committed offset, and on PostgreSQL a new slot name creates a second slot while the old one keeps pinning WAL. Detection: a snapshot starting on a connector that has run before, a new slot in `pg_replication_slots`, or an inactive old slot with growing retained bytes. Mitigation: treat connector name, `topic.prefix`, and `slot.name` as immutable, and when migrating Connect clusters, copy offsets explicitly (recent Kafka Connect versions expose REST endpoints to read and alter connector offsets, added by KIP-875; older versions require writing to the offsets topic directly). Recovery: for a skipped range, an incremental snapshot signal for the affected tables; for an orphaned slot, drop it once the new pipeline is verified.
+
+### TOAST Placeholders Overwriting Real Values
+
+Trigger: a PostgreSQL table with large values stored out of line (TOAST, PostgreSQL's mechanism for storing oversized column values in a side table) and the default replica identity. When an update does not modify the large column, PostgreSQL does not write its value to the WAL, so Debezium cannot include it and emits the placeholder `__debezium_unavailable_value` instead. Symptoms: a downstream store that applies the `after` image as a full row replaces a document body or JSON blob with the placeholder string. Detection: search derived stores for the placeholder, or count it in a consumer. Mitigation: either make consumers treat the placeholder as "unchanged, keep the previous value", or set `REPLICA IDENTITY FULL` on the affected tables so the old values are logged, at the WAL cost quantified on the CDC page. Recovery: an incremental snapshot of the affected tables rewrites the true values.
+
+### Rebalances and Single-Task Stalls
+
+Trigger: a Connect worker joins, leaves, or restarts, or a connector configuration is updated. The group rebalances and some tasks stop and restart on another worker. Because a PostgreSQL or MySQL connector has one task, a rebalance stops its entire pipeline until the task is running again and has reconnected to the database. Symptoms: periodic lag spikes across many connectors at once, aligned with deployments. Detection: rebalance events in worker logs, task restarts, and `Connected` dropping briefly. Mitigation: Kafka Connect's incremental cooperative rebalancing (the default since Kafka 2.3) moves only the affected tasks, but deploys still move tasks; run large connectors on dedicated Connect clusters so unrelated deployments do not restart them. Recovery: automatic, followed by a replay of the duplicate window.
+
+| Failure | Symptom | Detection | Mitigation |
+|---|---|---|---|
+| Failed task | Topics stop growing, connector still `RUNNING` | Task state, `MilliSecondsSinceLastEvent`, retained WAL | Alert on task state, automated restart after fixing the cause |
+| Schema history lost | Startup failure or misdecoded events | History topic partitions and retention, restart tests | One partition, infinite retention, recovery mode or resnapshot |
+| Skipped events | None visible, rows missing downstream | Warnings in connector logs, DLQ depth, reconciliation | `fail` mode, drained DLQ, incremental snapshot |
+| Lost offsets | Unexpected snapshot, or silent gap with `no_data` | New slot, snapshot metrics on an old connector | Immutable identities, explicit offset migration |
+| TOAST placeholder | Placeholder strings in derived stores | Placeholder scan | Placeholder-aware consumers or `REPLICA IDENTITY FULL` |
+| Rebalance stall | Lag spikes aligned with deploys | Rebalance logs, task restarts | Dedicated Connect clusters, cooperative rebalancing |
+| Oversized record | Task fails with a record-too-large error | Task trace in status endpoint | Raise producer `max.request.size` and broker `message.max.bytes`, or exclude the column |
+
+## When to Use Debezium, and Which Runtime
+
+Use Debezium when a database must remain the system of record and other systems need a complete, commit-ordered stream of its changes, and when the team is prepared to operate three pieces of state in step: the source's replication slot or log retention, the offsets store, and, for MySQL, SQL Server, Oracle, and Db2, the schema history. Choose Kafka Connect as the host when Kafka is already the integration backbone, because Connect gives task failover, replicated offsets, sink connectors, and a shared operational model. Choose Debezium Server when the destination is another messaging system and running one process per source is acceptable, and the embedded engine only when one application is the sole consumer and can persist offsets at least as durably as its own side effects. Debezium is also the usual transport for the [Outbox Pattern](/distributed-systems/en/coordination/distributed-transactions/outbox-pattern/): its outbox event router SMT reads rows from an outbox table and routes each to a topic chosen from one of its columns, so services publish designed events instead of raw table diffs.
+
+Do not use Debezium when the target is another instance of the same database engine and no event stream is needed; native logical replication or physical replication is simpler and has fewer moving parts. Do not expose raw Debezium table topics as the contract between teams, for the coupling reasons given on the CDC page; capture an outbox instead. Do not run it where nobody will monitor task state, slot retention, and schema history, because its quiet failure modes (skipped events, offsets lost under `no_data`, placeholders) produce wrong data without errors. Do not expect it to scale a single hot table by adding workers: one source log is one task. And do not build consumers that assume exactly-once delivery from Debezium unless the specific connector, version, and phase document it, and even then keep them idempotent, because the guarantee ends at the Kafka topic; delivery semantics in general are covered in [At-Least-Once, At-Most-Once, and Exactly-Once Semantics](/distributed-systems/en/communication/async-messaging/delivery-semantics/).
+
+Neighbors commonly confused with Debezium: the CDC mechanism and its guarantees belong to the CDC page; Kafka's own partition, offset, and consumer-group model is on [Kafka Architecture](/distributed-systems/en/communication/async-messaging/kafka-architecture/); the consumer-side deduplication that turns Debezium's at-least-once stream into correct state is covered in [The Inbox Pattern and Idempotent Consumers](/distributed-systems/en/coordination/distributed-transactions/inbox-pattern-idempotent-consumers/); and using CDC streams to keep a new store in sync during a cutover is part of [Zero-Downtime Database Migrations](/distributed-systems/en/deployment/deployment-patterns/zero-downtime-db-migrations/).
+
+### Debezium Against Other Ways of Running CDC
+
+Debezium runs in three hosts, and competing tools make different choices about where state lives and what the output is.
+
+| Option | Where positions and history live | Output | Operational cost | When to prefer |
+|---|---|---|---|---|
+| Debezium on Kafka Connect | Connect offsets topic, schema history topic, source slot | Kafka topics | A Connect cluster, its internal topics, converters and registry | Kafka is already the integration backbone and many consumers share the streams |
+| Debezium Server | Configurable offset and history stores (file, Kafka, Redis and others) | Kinesis, Pub/Sub, Pulsar, Redis Streams, NATS, HTTP and other sinks | One standalone process per pipeline, no Connect cluster | The target is not Kafka and one process per source is acceptable |
+| Debezium Engine embedded in an application | Whatever offset store the application provides | Callbacks inside the JVM | The application owns restart, offset durability, and failover | A single service needs the changes in-process, or a framework embeds it (Flink CDC builds its sources on it) |
+| Native logical replication (PostgreSQL to PostgreSQL) | Subscription state in the target database | Rows applied to target tables | Lowest, no middleware | Same-engine replicas or migrations where no event stream is needed |
+| Query-based source connector (for example, the JDBC source) | Last timestamp or id in Connect offsets | Kafka topics of current rows | Read access only | Deletes and intermediate states do not matter and log access is impossible |
+
+The first three rows share one codebase and one event format, so a team can move a pipeline between them without touching consumers; the difference is who owns durability of offsets. On Kafka Connect, offsets and history are replicated Kafka topics and tasks fail over between workers automatically. In Debezium Server with a file offset store, the offsets are on one disk, and losing that disk means a resnapshot. In the embedded engine, the application must persist offsets somewhere at least as durable as the downstream effect, or it will replay or skip on restart. The last two rows are what Debezium is measured against: native replication is simpler when the target is another copy of the same database, and polling is the fallback whose blind spots the CDC page enumerates.
+
+## Further Reading
+
+- Debezium Project, *Debezium Reference Documentation* (connector pages for PostgreSQL, MySQL, and MongoDB; incremental snapshots; signaling; transformations), version 3.x, debezium.io.
+- Chris Egerton, *KIP-618: Exactly-Once Support for Source Connectors*, Apache Kafka Improvement Proposal, released in Kafka 3.3, 2022.
+- Apache Software Foundation, *Kafka Connect*, Apache Kafka documentation.
+- Andreas Andreakis and Ioannis Papapanagiotou, *DBLog: A Watermark Based Change-Data-Capture Framework*, arXiv:2010.12597, 2020.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017, chapter 11.
