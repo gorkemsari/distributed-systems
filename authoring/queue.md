@@ -6,7 +6,7 @@ Depth is chosen by each run for topic pages (`standard` or `deep`, see
 project-instruction.md section 2.1); `-` means not yet generated or not a topic page.
 Each scheduled run takes the first `todo` row from the top.
 
-Progress: 112 / 346 done.
+Progress: 113 / 346 done.
 
 | # | Status | Type | Depth | Slug | Title | Note |
 |---|---|---|---|---|---|---|
@@ -122,7 +122,7 @@ Progress: 112 / 346 done.
 | 110 | done | topic | deep | `data-processing/hybrid-architectures/log-compaction` | Log Compaction: Kafka Compacted Topics and Tombstones | 2026-12-30, 6480 words |
 | 111 | done | topic | deep | `data-processing/hybrid-architectures/change-data-capture` | Change Data Capture (CDC): Real-Time Synchronization | 2026-12-31, 6688 words |
 | 112 | done | topic | deep | `data-processing/hybrid-architectures/debezium` | Debezium: Practical Database CDC Implementation | 2027-01-01, 5173 words |
-| 113 | todo | chapter-overview | - | `data-processing/hybrid-architectures` | Hybrid Architectures and the Log Abstraction |  |
+| 113 | done | chapter-overview | - | `data-processing/hybrid-architectures` | Hybrid Architectures and the Log Abstraction | 2027-01-02, 1795 words |
 | 114 | todo | part-overview | - | `data-processing` | Data Processing Architectures |  |
 | 115 | todo | topic | - | `coordination/distributed-transactions/acid-vs-base` | ACID vs. BASE: Guarantees and Trade-offs |  |
 | 116 | todo | topic | - | `coordination/distributed-transactions/two-phase-commit` | Two-Phase Commit (2PC): Blocking Nature and Risks |  |
